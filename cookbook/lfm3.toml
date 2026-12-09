@@ -1,0 +1,66 @@
+# Tested LFM3 combination. The parent supplies engine mechanics and source policy.
+# Installation source: https://github.com/vllm-project/vllm-metal/blob/v0.34.0/install.sh
+extends = "vllm-metal.toml"
+
+[runtime]
+python = "3.12"
+minimum-macos = 15
+# This release's CPU wheel declares Linux-only Triton artifacts.
+exclude-triton = true
+
+[runtime.vllm]
+version = "0.34.0"
+wheel = "vllm-0.34.0+cpu-cp38-abi3-macosx_11_0_arm64.whl"
+sha256 = "cd0abe2a9d698bc0bef36ac9aa38da34307c53572ddee60ca35faef280af99d2"
+
+[runtime.vllm-metal]
+version = "0.34.0"
+wheel = "vllm_metal-0.34.0-cp312-cp312-macosx_15_0_arm64.whl"
+sha256 = "27141e0134e92358b494b3609df3a3f4be611852a9201b34ad7dbc0cbad8029f"
+
+# The upstream 0.34.0 installer replaces its core's Torch pins with this set.
+[runtime.pytorch]
+index = "nightly-cpu"
+torch = "2.16.0.dev20261013"
+torchvision = "0.30.0.dev20261013"
+torchaudio = "2.11.0.dev20261013"
+
+[model]
+id = "LiquidAI/LFM3-1.7B-MLX-4bit"
+revision = "91f34088d6946482cbcae11b85d4657093618c34"
+
+# Model facts: https://models.dev/models/liquid/lfm3-1.7b/
+# Capabilities and APIs describe this recipe's serving configuration.
+[model.metadata]
+display-name = "LFM3-1.7B"
+family = "lfm"
+lab = "Liquid AI"
+license = "LFM Open License v1.0"
+release-date = "2026-10-27"
+# knowledge-cutoff is unpublished; omit unknown values (JSON null).
+supported-apis = ["completions", "chat-completions", "responses", "messages"]
+
+[model.metadata.modalities]
+input = ["text"]
+output = ["text"]
+
+[model.metadata.capabilities]
+# The model supports tools, but this recipe does not configure a tool parser.
+tools = false
+reasoning = true
+temperature = true
+top-p = true
+top-k = true
+# structured-output is unverified for this engine/recipe; leave it unknown.
+
+[model.metadata.limits]
+# Model maximum; the effective serving context comes from server.max-model-len.
+context = 262144
+# Separate input/output caps are unpublished; omit them rather than guessing.
+
+[server]
+reasoning-parser = "qwen3"
+thinking = false
+max-model-len = 8192
+max-num-seqs = 1
+gpu-memory-utilization = 0.3

@@ -1,0 +1,1223 @@
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+use std::{
+    fs,
+    net::TcpListener,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Output, Stdio},
+    time::Duration,
+};
+
+use tempfile::TempDir;
+use tokio::{
+    process::{Child, Command},
+    time::{sleep, timeout},
+};
+
+struct Fixture {
+    home: TempDir,
+    port: u16,
+    controller: Child,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let home = tempfile::Builder::new()
+            .prefix("cook-test-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        fs::create_dir_all(home.path().join("cookbook")).unwrap();
+        fs::write(
+            home.path().join("cookbook/lfm3.toml"),
+            include_str!("../cookbook/lfm3.toml"),
+        )
+        .unwrap();
+        // An HTTP fixture with a child process exercises real process ownership,
+        // readiness, concurrent CLI clients, and cancellation without model downloads.
+        fs::write(
+            home.path().join("engine.py"),
+            include_str!("support/engine.py"),
+        )
+        .unwrap();
+        for (repo, revision) in [
+            (
+                "LiquidAI/LFM3-1.7B-MLX-4bit",
+                "91f34088d6946482cbcae11b85d4657093618c34".to_owned(),
+            ),
+            ("test/another-checkpoint", "b".repeat(40)),
+        ] {
+            let snapshot = home
+                .path()
+                .join("hub")
+                .join(format!("models--{}", repo.replace('/', "--")))
+                .join("snapshots")
+                .join(revision);
+            fs::create_dir_all(&snapshot).unwrap();
+            fs::write(
+                snapshot.join("config.json"),
+                r#"{"model_type":"lfm3","architectures":["Lfm3ForCausalLM"],"max_position_embeddings":262144,"quantization":{"bits":4,"group_size":64,"mode":"affine"}}"#,
+            )
+            .unwrap();
+            for name in [
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "generation_config.json",
+                "special_tokens_map.json",
+                "added_tokens.json",
+                "vocab.json",
+            ] {
+                fs::write(snapshot.join(name), "{}").unwrap();
+            }
+            for name in [
+                "chat_template.jinja",
+                "merges.txt",
+                "tokenizer.model",
+                "model.safetensors",
+            ] {
+                fs::write(snapshot.join(name), "fixture artifact").unwrap();
+            }
+            fs::write(
+                snapshot.join("model.safetensors.index.json"),
+                r#"{"weight_map":{"weight":"model.safetensors"}}"#,
+            )
+            .unwrap();
+        }
+        let template = format!(
+            "#!/bin/sh\nexec /usr/bin/python3 '{}' \"$@\"\n",
+            home.path().join("engine.py").display()
+        );
+        fs::write(home.path().join("python-template"), template).unwrap();
+        let tools = home.path().join("tools");
+        fs::create_dir(&tools).unwrap();
+        fs::write(tools.join("uv"), include_str!("support/uv.py")).unwrap();
+        fs::set_permissions(tools.join("uv"), fs::Permissions::from_mode(0o755)).unwrap();
+        let controller = Command::new(env!("CARGO_BIN_EXE_cook"))
+            .args(["start", "--foreground"])
+            .env("COOK_HOME", home.path())
+            .env("COOK_PORT", port.to_string())
+            .env("HF_HUB_CACHE", home.path().join("hub"))
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env("PYTHONPATH", "/untrusted-python")
+            .env("UV_INDEX", "https://untrusted-index.invalid/simple")
+            .env("VLLM_PLUGINS", "untrusted-plugin")
+            .env("VLLM_API_KEY", "untrusted-key")
+            .env("HF_ENDPOINT", "https://untrusted-hub.invalid")
+            .env("HF_TOKEN", "download-only-test-token")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let fixture = Self {
+            home,
+            port,
+            controller,
+        };
+        wait_for(|| fixture.home.path().join("control.sock").exists()).await;
+        fixture
+    }
+
+    fn command(&self, verb: &str) -> Command {
+        let mut command = self.server_command(verb);
+        command.arg("lfm3");
+        command
+    }
+
+    fn server_command(&self, verb: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cook"));
+        command
+            .arg(verb)
+            .env("COOK_HOME", self.home.path())
+            .env("COOK_PORT", self.port.to_string())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn run(&self, verb: &str) -> Output {
+        timeout(Duration::from_secs(20), self.command(verb).output())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn runtime(&self) -> std::path::PathBuf {
+        fs::read_to_string(self.home.path().join("runtime-path"))
+            .unwrap()
+            .into()
+    }
+
+    fn snapshot(&self) -> std::path::PathBuf {
+        self.home.path().join("hub/models--LiquidAI--LFM3-1.7B-MLX-4bit/snapshots/91f34088d6946482cbcae11b85d4657093618c34")
+    }
+
+    async fn finish(mut self) {
+        assert!(self.run("stop").await.status.success());
+        unsafe {
+            libc::kill(self.controller.id().unwrap() as i32, libc::SIGTERM);
+        }
+        timeout(Duration::from_secs(15), self.controller.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!self.home.path().join("control.sock").exists());
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(pid) = self.controller.id() {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
+        }
+        if let Ok(pid) = fs::read_to_string(self.home.path().join("engine.pid")) {
+            unsafe {
+                libc::kill(-pid.trim().parse::<i32>().unwrap(), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+async fn wait_for(condition: impl Fn() -> bool) {
+    timeout(Duration::from_secs(10), async {
+        while !condition() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn pid(path: &Path) -> i32 {
+    fs::read_to_string(path).unwrap().trim().parse().unwrap()
+}
+
+fn alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[tokio::test]
+async fn starts_once_waits_for_health_and_stops_the_process_group() {
+    let fixture = Fixture::new().await;
+    assert!(fixture.run("stop").await.status.success());
+    let (first, second) = tokio::join!(fixture.run("run"), fixture.run("run"));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(second.status.success());
+    assert!(String::from_utf8_lossy(&first.stdout).contains("/v1"));
+    assert_eq!(
+        fs::read_to_string(fixture.home.path().join("launches")).unwrap(),
+        "start\n"
+    );
+    let engine = pid(&fixture.home.path().join("engine.pid"));
+    let worker = pid(&fixture.home.path().join("worker.pid"));
+    assert!(alive(engine) && alive(worker));
+    assert!(fixture.run("stop").await.status.success());
+    wait_for(|| !alive(engine) && !alive(worker)).await;
+    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("stop").await.status.success());
+
+    // Cook continues to own the API endpoint after a model is unloaded.
+    assert!(TcpListener::bind(("127.0.0.1", fixture.port)).is_err());
+    assert!(fixture.run("run").await.status.success());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn server_start_pull_run_and_shutdown_have_separate_lifecycles() {
+    let fixture = Fixture::new().await;
+    // Starting Cook does not even parse a model recipe or require uv.
+    let recipe = fixture.home.path().join("cookbook/lfm3.toml");
+    fs::write(&recipe, "invalid recipe").unwrap();
+    let started = fixture.server_command("start").output().await.unwrap();
+    assert!(started.status.success());
+    assert!(String::from_utf8_lossy(&started.stdout).contains("Cook is running"));
+    assert!(!fixture.home.path().join("runtimes").exists());
+    assert!(!fixture.home.path().join("models").exists());
+    assert!(!fixture.home.path().join("syncs").exists());
+    assert!(!fixture.home.path().join("engine.sock").exists());
+    fs::write(&recipe, include_str!("../cookbook/lfm3.toml")).unwrap();
+    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{}", fixture.port);
+    assert_eq!(
+        client
+            .get(format!("{base}/health"))
+            .bearer_auth(key.trim())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(key.trim())
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap(),
+        serde_json::json!({"object":"list","data":[]})
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/messages"))
+            .header("x-api-key", key.trim())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+
+    let pulled = fixture.run("pull").await;
+    assert!(
+        pulled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pulled.stderr)
+    );
+    assert!(String::from_utf8_lossy(&pulled.stdout).contains("Pulled lfm3"));
+    assert!(!fixture.home.path().join("runtimes").exists());
+    assert!(!fixture.home.path().join("syncs").exists());
+    assert!(!fixture.home.path().join("launches").exists());
+    let snapshot = fixture
+        .home
+        .path()
+        .join("models/LiquidAI/LFM3-1.7B-MLX-4bit/91f34088d6946482cbcae11b85d4657093618c34");
+    assert!(snapshot.join("model.safetensors").exists());
+    assert!(snapshot.join("complete.json").exists());
+
+    let names = fixture.server_command("models").output().await.unwrap();
+    assert!(names.status.success());
+    assert_eq!(String::from_utf8(names.stdout).unwrap(), "lfm3\n");
+    let catalog = client
+        .get(format!("{base}/models"))
+        .bearer_auth(key.trim())
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(catalog[0]["name"], "lfm3");
+    assert_eq!(catalog[0]["engine"], "vllm-metal");
+    assert_eq!(catalog[0]["context_length"], 8192);
+    assert_eq!(catalog[0]["display_name"], "LFM3-1.7B");
+    assert_eq!(catalog[0]["family"], "lfm");
+    assert_eq!(catalog[0]["lab"], "Liquid AI");
+    assert_eq!(catalog[0]["license"], "LFM Open License v1.0");
+    assert_eq!(catalog[0]["release_date"], "2026-10-27");
+    assert_eq!(catalog[0]["knowledge_cutoff"], serde_json::Value::Null);
+    assert_eq!(
+        catalog[0]["modalities"],
+        serde_json::json!({"input":["text"],"output":["text"]})
+    );
+    assert_eq!(
+        catalog[0]["capabilities"],
+        serde_json::json!({"tools":false,"structured_output":null,"reasoning":true,"temperature":true,"top_p":true,"top_k":true})
+    );
+    assert_eq!(
+        catalog[0]["limits"],
+        serde_json::json!({"context":8192,"model_context":262144,"input":null,"output":null})
+    );
+    assert_eq!(
+        catalog[0]["supported_apis"],
+        serde_json::json!(["completions", "chat-completions", "responses", "messages"])
+    );
+    assert_eq!(
+        catalog[0]["quantization"],
+        serde_json::json!({"bits":4,"group_size":64,"method":"affine"})
+    );
+    assert!(catalog[0]["size_bytes"].as_u64().unwrap() > 0);
+    assert!(catalog[0]["created"].as_u64().unwrap() > 0);
+    assert!(catalog[0]["updated"].as_u64().unwrap() >= catalog[0]["created"].as_u64().unwrap());
+    assert_eq!(catalog[0]["loaded"], false);
+    assert!(catalog[0]["last_used"].is_null());
+    assert!(catalog[0].get("root").is_none());
+    let standard_model = serde_json::json!({"id":"lfm3","object":"model","created":catalog[0]["created"],"owned_by":"LiquidAI","shutdown_date":null});
+    let oai = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(key.trim())
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        oai,
+        serde_json::json!({"object":"list","data":[standard_model.clone()]})
+    );
+    let model = client
+        .get(format!("{base}/v1/models/lfm3"))
+        .bearer_auth(key.trim())
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(model, standard_model);
+    assert_eq!(
+        client
+            .get(format!("{base}/v1/models/unknown"))
+            .bearer_auth(key.trim())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    assert!(fixture.run("run").await.status.success());
+    let engine = pid(&fixture.home.path().join("engine.pid"));
+    let worker = pid(&fixture.home.path().join("worker.pid"));
+    assert!(alive(engine) && alive(worker));
+    let loaded = client
+        .get(format!("{base}/models"))
+        .bearer_auth(key.trim())
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(loaded[0]["loaded"], true);
+    assert!(loaded[0]["last_used"].is_number());
+    assert_eq!(loaded[0]["updated"], catalog[0]["updated"]);
+    assert!(fixture.run("stop").await.status.success());
+    assert!(!alive(engine) && !alive(worker));
+    assert!(snapshot.join("complete.json").exists());
+    assert_eq!(
+        client
+            .get(format!("{base}/health"))
+            .bearer_auth(key.trim())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(key.trim())
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap(),
+        serde_json::json!({"object":"list","data":[standard_model]})
+    );
+    assert!(TcpListener::bind(("127.0.0.1", fixture.port)).is_err());
+
+    assert!(
+        fixture
+            .server_command("stop")
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!fixture.home.path().join("control.sock").exists());
+    assert!(TcpListener::bind(("127.0.0.1", fixture.port)).is_ok());
+    let names = fixture.server_command("models").output().await.unwrap();
+    assert!(names.status.success());
+    assert_eq!(String::from_utf8(names.stdout).unwrap(), "lfm3\n");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn concurrent_bare_start_launches_one_server_without_recipes_or_uv() {
+    let home = tempfile::Builder::new()
+        .prefix("cook-start-test-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let command = |verb: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cook"));
+        command
+            .arg(verb)
+            .env("COOK_HOME", home.path())
+            .env("COOK_PORT", port.to_string())
+            .env("PATH", "/usr/bin:/bin")
+            .kill_on_drop(true);
+        command
+    };
+    let (first, second) = tokio::join!(command("start").output(), command("start").output());
+    let first = first.unwrap();
+    let second = second.unwrap();
+    let empty = !home.path().join("models").exists() && !home.path().join("runtimes").exists();
+    // Always clean up the detached server before asserting either client's result.
+    let stopped = timeout(Duration::from_secs(20), command("stop").output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(empty);
+    assert!(stopped.status.success());
+    assert!(!home.path().join("control.sock").exists());
+}
+
+#[tokio::test]
+async fn failed_start_can_retry_and_stop_cancels_pending_readiness() {
+    let fixture = Fixture::new().await;
+    fs::write(fixture.home.path().join("fail"), "").unwrap();
+    let failed = fixture.run("run").await;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Inference server exited"));
+    fs::remove_file(fixture.home.path().join("fail")).unwrap();
+    fs::write(fixture.home.path().join("not-ready"), "").unwrap();
+    let mut starting = fixture
+        .command("run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(|| fixture.home.path().join("engine.pid").exists()).await;
+    sleep(Duration::from_millis(500)).await;
+    assert!(starting.try_wait().unwrap().is_none());
+    assert!(fixture.run("stop").await.status.success());
+    let cancelled = timeout(Duration::from_secs(10), starting.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!cancelled.status.success());
+    fs::remove_file(fixture.home.path().join("not-ready")).unwrap();
+    assert!(fixture.run("run").await.status.success());
+    let engine = pid(&fixture.home.path().join("engine.pid"));
+    let worker = pid(&fixture.home.path().join("worker.pid"));
+    // Controller termination must also clean up a running engine and worker.
+    unsafe {
+        libc::kill(fixture.controller.id().unwrap() as i32, libc::SIGTERM);
+    }
+    wait_for(|| !alive(engine) && !alive(worker)).await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn runtime_setup_retries_caches_success_and_can_be_cancelled() {
+    let fixture = Fixture::new().await;
+    fs::write(fixture.home.path().join("fail-setup"), "").unwrap();
+    assert!(!fixture.run("run").await.status.success());
+    let runtime = fixture.runtime();
+    assert!(!runtime.join("uv.lock").exists());
+    fs::remove_file(fixture.home.path().join("fail-setup")).unwrap();
+    assert!(fixture.run("run").await.status.success());
+    let lock = fs::read(runtime.join("uv.lock")).unwrap();
+    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("stop").await.status.success());
+    // uv audits every start while reusing the lock resolved on this machine.
+    assert_eq!(
+        fs::read_to_string(fixture.home.path().join("syncs")).unwrap(),
+        "sync\nsync\nsync\n"
+    );
+    assert_eq!(fs::read(runtime.join("uv.lock")).unwrap(), lock);
+    assert_eq!(
+        fs::read_to_string(fixture.home.path().join("resolves")).unwrap(),
+        "resolve\n"
+    );
+
+    fs::remove_file(runtime.join(".venv/bin/python")).unwrap();
+    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("stop").await.status.success());
+    assert!(runtime.join(".venv/bin/python").exists());
+
+    fs::write(fixture.home.path().join("block-setup"), "").unwrap();
+    let starting = fixture
+        .command("run")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(|| fixture.home.path().join("setup.pid").exists()).await;
+    let setup_pid = pid(&fixture.home.path().join("setup.pid"));
+    assert!(fixture.run("stop").await.status.success());
+    assert!(!starting.wait_with_output().await.unwrap().status.success());
+    assert!(!alive(setup_pid));
+    assert_eq!(fs::read(runtime.join("uv.lock")).unwrap(), lock);
+    fs::remove_file(fixture.home.path().join("block-setup")).unwrap();
+    assert!(fixture.run("run").await.status.success());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
+    let fixture = Fixture::new().await;
+    let parent_path = fixture.home.path().join("cookbook/vllm-metal.toml");
+    let recipe_path = fixture.home.path().join("cookbook/lfm3.toml");
+    let mut parent: toml::Value =
+        toml::from_str(include_str!("../cookbook/vllm-metal.toml")).unwrap();
+    parent["tool"]["cook"]["server"]
+        .as_table_mut()
+        .unwrap()
+        .insert("max-model-len".into(), 6144.into());
+    parent["tool"]["cook"]["server"]
+        .as_table_mut()
+        .unwrap()
+        .insert("gpu-memory-utilization".into(), 0.25.into());
+    fs::write(&parent_path, toml::to_string(&parent).unwrap()).unwrap();
+    let mut recipe: toml::Value =
+        toml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+    recipe["server"]
+        .as_table_mut()
+        .unwrap()
+        .insert("max-model-len".into(), 4096.into());
+    recipe["server"]
+        .as_table_mut()
+        .unwrap()
+        .remove("gpu-memory-utilization");
+    fs::write(&recipe_path, toml::to_string(&recipe).unwrap()).unwrap();
+    assert!(fixture.run("run").await.status.success());
+    let original_runtime = fixture.runtime();
+    let args: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(fixture.home.path().join("engine-args.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(args.starts_with(&["-I".into(), "-m".into(), "vllm.entrypoints.cli.main".into()]));
+    let option = |name: &str| args[args.iter().position(|arg| arg == name).unwrap() + 1].clone();
+    assert_eq!(option("--max-model-len"), "4096");
+    assert_eq!(option("--gpu-memory-utilization"), "0.25");
+    assert_eq!(option("--load-format"), "safetensors");
+    assert!(args.contains(&"--no-trust-remote-code".into()));
+    assert!(args.contains(&"--language-model-only".into()));
+    assert!(!args.contains(&"--trust-remote-code".into()));
+    let project: toml::Value =
+        toml::from_str(&fs::read_to_string(original_runtime.join("pyproject.toml")).unwrap())
+            .unwrap();
+    assert!(project["tool"].get("cook").is_none());
+    assert!(parent["project"].get("dependencies").is_none());
+    assert!(parent["project"].get("requires-python").is_none());
+    let dependencies = project["project"]["dependencies"].as_array().unwrap();
+    assert!(dependencies[0].as_str().unwrap().contains("/v0.34.0/"));
+    assert!(
+        dependencies[0]
+            .as_str()
+            .unwrap()
+            .ends_with(recipe["runtime"]["vllm"]["sha256"].as_str().unwrap())
+    );
+    assert_eq!(
+        project["tool"]["uv"]["index"][0]["explicit"].as_bool(),
+        Some(true)
+    );
+    let observed: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(fixture.home.path().join("observed-env.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(observed["PYTHONPATH"], serde_json::Value::Null);
+    assert_eq!(observed["HF_ENDPOINT"], serde_json::Value::Null);
+    assert_eq!(observed["UV_INDEX"], serde_json::Value::Null);
+    assert_eq!(observed["VLLM_PLUGINS"], "metal,metal_model_metadata");
+    assert_eq!(observed["VLLM_METAL_BACKEND"], "mlx");
+    assert!(fixture.run("stop").await.status.success());
+
+    recipe["model"]["id"] = "test/another-checkpoint".into();
+    recipe["model"]["revision"] = "b".repeat(40).into();
+    recipe["server"]
+        .as_table_mut()
+        .unwrap()
+        .insert("thinking".into(), true.into());
+    fs::write(&recipe_path, toml::to_string(&recipe).unwrap()).unwrap();
+    assert!(fixture.run("run").await.status.success());
+    assert_eq!(fixture.runtime(), original_runtime);
+    let args: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(fixture.home.path().join("engine-args.json")).unwrap(),
+    )
+    .unwrap();
+    let snapshot = fixture
+        .home
+        .path()
+        .join("models/test/another-checkpoint")
+        .join("b".repeat(40));
+    assert!(args.contains(&snapshot.to_string_lossy().into_owned()));
+    assert!(!args.contains(&"--revision".into()));
+    assert!(args.contains(&r#"{"enable_thinking":true}"#.into()));
+    assert!(fixture.run("stop").await.status.success());
+    // A new tested combination belongs in the child and selects a new runtime.
+    recipe["runtime"]["python"] = "3.13".into();
+    for name in ["vllm", "vllm-metal"] {
+        recipe["runtime"][name]["version"] = "0.35.0".into();
+        let wheel = recipe["runtime"][name]["wheel"]
+            .as_str()
+            .unwrap()
+            .replace("0.34.0", "0.35.0")
+            .replace("cp312", "cp313");
+        recipe["runtime"][name]["wheel"] = wheel.into();
+        recipe["runtime"][name]["sha256"] = "c".repeat(64).into();
+    }
+    fs::write(&recipe_path, toml::to_string(&recipe).unwrap()).unwrap();
+    assert!(fixture.run("run").await.status.success());
+    assert_ne!(fixture.runtime(), original_runtime);
+    let project: toml::Value =
+        toml::from_str(&fs::read_to_string(fixture.runtime().join("pyproject.toml")).unwrap())
+            .unwrap();
+    assert_eq!(
+        project["project"]["requires-python"].as_str(),
+        Some("==3.13.*")
+    );
+    assert!(
+        project["project"]["dependencies"][0]
+            .as_str()
+            .unwrap()
+            .contains("/v0.35.0/")
+    );
+    let versions: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(fixture.home.path().join("runtime-versions.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(versions, ["0.35.0", "0.35.0"]);
+    assert!(fixture.run("stop").await.status.success());
+    fs::remove_file(&parent_path).unwrap();
+    recipe["runtime"].as_table_mut().unwrap().remove("pytorch");
+    recipe["runtime"]["exclude-triton"] = false.into();
+    recipe["server"] = toml::Table::new().into();
+    fs::write(&recipe_path, toml::to_string(&recipe).unwrap()).unwrap();
+    assert!(fixture.run("run").await.status.success());
+    let project: toml::Value =
+        toml::from_str(&fs::read_to_string(fixture.runtime().join("pyproject.toml")).unwrap())
+            .unwrap();
+    assert!(project["tool"]["uv"].get("override-dependencies").is_none());
+    assert!(project["tool"]["uv"].get("exclude-dependencies").is_none());
+    assert!(project["tool"]["uv"].get("sources").is_none());
+    let args: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(fixture.home.path().join("engine-args.json")).unwrap(),
+    )
+    .unwrap();
+    for flag in [
+        "--max-model-len",
+        "--max-num-seqs",
+        "--gpu-memory-utilization",
+        "--default-chat-template-kwargs",
+        "--reasoning-parser",
+    ] {
+        assert!(
+            !args.contains(&flag.into()),
+            "model-specific option should be omitted: {flag}"
+        );
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn recipes_cannot_choose_executable_code_or_escape_the_parent() {
+    let fixture = Fixture::new().await;
+    let path = fixture.home.path().join("cookbook/lfm3.toml");
+    let baseline: toml::Value = toml::from_str(include_str!("../cookbook/lfm3.toml")).unwrap();
+    let mut cases = vec![];
+    for field in [
+        "args",
+        "module",
+        "env",
+        "host",
+        "trust-remote-code",
+        "middleware",
+        "reasoning-parser-plugin",
+        "allowed-local-media-path",
+    ] {
+        let mut invalid = baseline.clone();
+        invalid["server"]
+            .as_table_mut()
+            .unwrap()
+            .insert(field.into(), "untrusted".into());
+        cases.push(invalid);
+    }
+    for parent in [
+        "../vllm-metal.toml",
+        "/tmp/untrusted.toml",
+        "https://untrusted.invalid/engine",
+    ] {
+        let mut invalid = baseline.clone();
+        invalid["extends"] = parent.into();
+        cases.push(invalid);
+    }
+    for id in [
+        "../local-model",
+        "https://untrusted.invalid/model",
+        "--trust-remote-code",
+        "owner/../model",
+    ] {
+        let mut invalid = baseline.clone();
+        invalid["model"]["id"] = id.into();
+        cases.push(invalid);
+    }
+    let mut invalid = baseline.clone();
+    invalid["model"]["revision"] = "main".into();
+    cases.push(invalid);
+    for (field, value) in [
+        ("version", "0.34.0;untrusted"),
+        ("wheel", "../../untrusted.whl"),
+        ("wheel", "https://untrusted.invalid/vllm.whl"),
+        ("sha256", "unverified"),
+    ] {
+        let mut invalid = baseline.clone();
+        invalid["runtime"]["vllm"][field] = value.into();
+        cases.push(invalid);
+    }
+    let mut invalid = baseline.clone();
+    invalid["runtime"]["pytorch"]["index"] = "https://untrusted.invalid/simple".into();
+    cases.push(invalid);
+    for (name, value) in [
+        ("gpu-memory-utilization", f64::NAN.into()),
+        ("gpu-memory-utilization", 1.0.into()),
+        ("max-model-len", 0.into()),
+        ("startup-timeout-secs", 99999.into()),
+    ] {
+        let mut invalid = baseline.clone();
+        invalid["server"]
+            .as_table_mut()
+            .unwrap()
+            .insert(name.into(), value);
+        cases.push(invalid);
+    }
+    let mut invalid = baseline.clone();
+    invalid
+        .as_table_mut()
+        .unwrap()
+        .insert("project".into(), toml::Table::new().into());
+    cases.push(invalid);
+    for recipe in cases {
+        fs::write(&path, toml::to_string(&recipe).unwrap()).unwrap();
+        let result = fixture.run("run").await;
+        assert!(!result.status.success(), "{recipe}");
+    }
+    assert!(!fixture.home.path().join("syncs").exists());
+    fs::write(&path, toml::to_string(&baseline).unwrap()).unwrap();
+    let parent_path = fixture.home.path().join("cookbook/vllm-metal.toml");
+    let mut parent: toml::Value =
+        toml::from_str(include_str!("../cookbook/vllm-metal.toml")).unwrap();
+    parent["project"].as_table_mut().unwrap().insert(
+        "dependencies".into(),
+        vec![toml::Value::from("untrusted-package")].into(),
+    );
+    fs::write(&parent_path, toml::to_string(&parent).unwrap()).unwrap();
+    let result = fixture.run("run").await;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("protected"));
+    assert!(!fixture.home.path().join("syncs").exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn local_api_requires_a_private_key_and_rejects_unsafe_recipe_files() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new().await;
+    let path = fixture.home.path().join("cookbook/lfm3.toml");
+    let target = fixture.home.path().join("other.toml");
+    fs::rename(&path, &target).unwrap();
+    symlink(&target, &path).unwrap();
+    assert!(!fixture.run("run").await.status.success());
+    fs::remove_file(&path).unwrap();
+    fs::rename(&target, &path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(!fixture.run("run").await.status.success());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(fixture.run("run").await.status.success());
+    let key_path = fixture.home.path().join("api-key");
+    assert_eq!(
+        fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(fixture.home.path().join("control.sock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let key = fs::read_to_string(&key_path).unwrap();
+    assert_eq!(key.trim().len(), 64);
+    let endpoint = format!("http://127.0.0.1:{}/v1/models", fixture.port);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(
+        client.get(&endpoint).send().await.unwrap().status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert!(
+        client
+            .get(&endpoint)
+            .bearer_auth(key.trim())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        client
+            .get(&endpoint)
+            .bearer_auth("wrong-key")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(&endpoint)
+            .bearer_auth(key.trim())
+            .header("Origin", "https://untrusted.invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    for path in [
+        "/metrics",
+        "/version",
+        "/collective_rpc",
+        "/tokenize",
+        "/docs",
+        "/v1/load_lora_adapter",
+    ] {
+        let url = format!("http://127.0.0.1:{}{path}", fixture.port);
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth(key.trim())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .post(&url)
+                .bearer_auth(key.trim())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+    }
+    assert!(
+        client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                fixture.port
+            ))
+            .bearer_auth(key.trim())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn checkpoint_metadata_cannot_load_custom_python_or_external_weight_paths() {
+    let fixture = Fixture::new().await;
+    let baseline = serde_json::json!({"model_type":"lfm3", "architectures":["Lfm3ForCausalLM"]});
+    let mut cases = vec![];
+    let mut config = baseline.clone();
+    config["model_file"] = "malicious.py".into();
+    cases.push(config);
+    let mut config = baseline.clone();
+    config["text_config"] = serde_json::json!({"model_file":"malicious.py"});
+    cases.push(config);
+    let mut config = baseline.clone();
+    config["architectures"] = serde_json::json!(["CustomModel"]);
+    cases.push(config);
+    for config in cases {
+        fs::write(fixture.snapshot().join("config.json"), config.to_string()).unwrap();
+        assert!(!fixture.run("run").await.status.success());
+        assert!(!fixture.home.path().join("launches").exists());
+    }
+    fs::write(fixture.snapshot().join("config.json"), baseline.to_string()).unwrap();
+    fs::write(
+        fixture.snapshot().join("model.safetensors.index.json"),
+        serde_json::json!({"weight_map":{"weight":"../../outside.safetensors"}}).to_string(),
+    )
+    .unwrap();
+    assert!(!fixture.run("run").await.status.success());
+    assert!(!fixture.home.path().join("launches").exists());
+    fs::write(
+        fixture.snapshot().join("model.safetensors.index.json"),
+        serde_json::json!({"weight_map":{"weight":"model.safetensors"}}).to_string(),
+    )
+    .unwrap();
+    assert!(fixture.run("run").await.status.success());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_injection() {
+    let fixture = Fixture::new().await;
+    assert!(fixture.run("run").await.status.success());
+    let socket = fixture.home.path().join("engine.sock");
+    assert_eq!(
+        fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let site = fixture.runtime().join(".venv/lib/python3.12/site-packages");
+    assert!(!site.join("cook_guard.py").exists());
+    assert!(!site.join("cook_model.py").exists());
+    let args: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(fixture.home.path().join("engine-args.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(args.contains(&"--uds".into()));
+    assert!(!args.contains(&"--port".into()));
+    assert!(!args.contains(&"--host".into()));
+    assert!(!args.contains(&"--middleware".into()));
+    let key = fs::read_to_string(fixture.home.path().join("api-key"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let direct = reqwest::Client::builder()
+        .unix_socket(socket.as_path())
+        .no_proxy()
+        .build()
+        .unwrap();
+    // The public Cook credential is not the engine credential.
+    assert_eq!(
+        direct
+            .get("http://engine/v1/models")
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let base = format!("http://127.0.0.1:{}", fixture.port);
+    let body = "{ \"model\": \"lfm3\", \"messages\": [], \"max_tokens\": 10 }\n";
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+    ] {
+        let mut request = client
+            .post(format!("{base}{path}?test=unchanged"))
+            .header("content-type", "application/json")
+            .header("anthropic-version", "2023-06-01")
+            .header("anthropic-beta", "test-feature")
+            .header("cookie", "private-client-cookie")
+            .header("x-forwarded-for", "untrusted")
+            .header("connection", "x-client-hop")
+            .header("x-client-hop", "do-not-forward")
+            .body(body);
+        request = if path.starts_with("/v1/messages") {
+            request.header("x-api-key", &key)
+        } else {
+            request.bearer_auth(&key)
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(response.headers()["x-request-id"], "engine-request");
+        assert!(!response.headers().contains_key("x-private-hop"));
+        assert!(!response.headers().contains_key("set-cookie"));
+        let echoed: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(echoed["body"], body);
+        assert_eq!(echoed["path"], format!("{path}?test=unchanged"));
+        let headers = echoed["headers"].as_object().unwrap();
+        assert_eq!(headers["anthropic-version"], "2023-06-01");
+        assert_eq!(headers["anthropic-beta"], "test-feature");
+        assert!(!headers.contains_key("x-api-key"));
+        assert!(!headers.contains_key("cookie"));
+        assert!(!headers.contains_key("x-forwarded-for"));
+        assert!(!headers.contains_key("x-client-hop"));
+        assert_ne!(headers["authorization"], format!("Bearer {key}"));
+    }
+    let denied = client
+        .post(format!("{base}/v1/messages"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+    assert_eq!(
+        denied.json::<serde_json::Value>().await.unwrap()["error"]["type"],
+        "authentication_error"
+    );
+    // Conflicting and duplicate credentials must fail instead of being ambiguous.
+    for request in [
+        client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(&key)
+            .header("x-api-key", "wrong"),
+        client
+            .get(format!("{base}/v1/models"))
+            .header("x-api-key", &key)
+            .header("x-api-key", "wrong"),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), 401);
+    }
+    let error = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", &key)
+        .header("x-test-status", "429")
+        .body("original")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(error.status(), 429);
+    assert_eq!(
+        error.json::<serde_json::Value>().await.unwrap()["body"],
+        "original"
+    );
+    let redirect = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", &key)
+        .header("x-test-status", "302")
+        .header("x-test-redirect", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redirect.status(), 302);
+    for path in [
+        "/v1/messages/../load_lora_adapter",
+        "/v1/messages%2fcount_tokens",
+        "/v1/messages/",
+        "/openapi.json",
+    ] {
+        assert_eq!(
+            client
+                .post(format!("{base}{path}"))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+    fixture.finish().await;
+    assert!(!socket.exists());
+}
+
+#[tokio::test]
+async fn native_inference_json_is_forwarded_byte_for_byte_including_nulls() {
+    let fixture = Fixture::new().await;
+    assert!(fixture.run("run").await.status.success());
+    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (path, expected) in [
+        (
+            "/v1/chat/completions",
+            "{ \"id\":\"chatcmpl_test\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"lfm3\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"refusal\":null},\"finish_reason\":\"stop\",\"logprobs\":null}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6} }\n",
+        ),
+        (
+            "/v1/messages",
+            "{ \"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"lfm3\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1} }\n",
+        ),
+    ] {
+        let response = client
+            .post(format!("http://127.0.0.1:{}{path}", fixture.port))
+            .bearer_auth(key.trim())
+            .header("x-test-native", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.text().await.unwrap(), expected);
+    }
+    let response = client
+        .post(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            fixture.port
+        ))
+        .bearer_auth(key.trim())
+        .header("x-test-native", "error")
+        .header("x-test-status", "400")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.text().await.unwrap(),
+        "{ \"error\": {\"message\":\"native problem\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_parameter\"} }\n"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn gateway_streams_events_before_the_engine_finishes() {
+    let fixture = Fixture::new().await;
+    assert!(fixture.run("run").await.status.success());
+    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        let mut response = client
+            .post(format!("http://127.0.0.1:{}{path}", fixture.port))
+            .header("x-api-key", key.trim())
+            .header("x-test-stream", "1")
+            .body(r#"{"model":"lfm3","stream":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let first = timeout(Duration::from_secs(2), response.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.as_ref(),
+            b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n"
+        );
+        fs::write(fixture.home.path().join("release-stream"), "").unwrap();
+        assert_eq!(
+            response.bytes().await.unwrap().as_ref(),
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        fs::remove_file(fixture.home.path().join("release-stream")).unwrap();
+    }
+    // Stop must also close a stream which has not finished.
+    let mut response = client
+        .post(format!("http://127.0.0.1:{}/v1/messages", fixture.port))
+        .header("x-api-key", key.trim())
+        .header("x-test-stream", "1")
+        .send()
+        .await
+        .unwrap();
+    response.chunk().await.unwrap().unwrap();
+    assert!(fixture.run("stop").await.status.success());
+    let result = timeout(Duration::from_secs(2), response.bytes()).await;
+    assert!(result.is_ok(), "stop left an active stream hanging");
+    fixture.finish().await;
+}

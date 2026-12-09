@@ -1,0 +1,253 @@
+# Cookbook entries
+
+`cook start` starts the Rust server at `http://127.0.0.1:3500` without selecting,
+downloading, or loading a model. Use `cook pull lfm3` to acquire model files only,
+or `cook run lfm3` to acquire files, prepare the runtime, and load inference.
+These model commands start Cook automatically if needed. `cook stop lfm3`
+unloads inference; `cook stop` stops the server and all model work.
+
+[vllm-metal.toml](../cookbook/vllm-metal.toml) contains the reusable Apple
+Silicon engine mechanics. [lfm3.toml](../cookbook/lfm3.toml) contains the tested
+runtime and model combination.
+
+| Parent: common engine behavior | Child: tested recipe choices |
+| --- | --- |
+| Engine identity and Apple Silicon target | Python version and minimum macOS version |
+| Approved vLLM and vLLM-Metal release origins | Exact release versions, wheel filenames, and SHA-256 hashes |
+| Default PyPI index and isolated uv project | Optional PyTorch version overrides and approved index selection |
+| General operational defaults: automatic dtype and startup timeout | Release-specific workarounds such as the Triton exclusion |
+| Known vLLM execution handler and security boundary | Model revision, context, concurrency, memory use, thinking, and reasoning parser |
+| | Model identity, license, dates, modalities, capabilities, limits, and supported APIs |
+
+The parent's `project.version` is virtual uv project metadata, not an engine
+version. There are no Python, vLLM, Metal, or PyTorch deployment pins in the
+parent. Security policy lives in the known engine handler and is enforced
+independently of the selected release versions.
+
+## Runtime pins
+
+The child declares its exact combination in `[runtime]`, `[runtime.vllm]`,
+`[runtime.vllm-metal]`, and optionally `[runtime.pytorch]`. Each engine package
+has a version, wheel basename, and SHA-256 hash. Cook constructs download URLs
+under the parent's approved GitHub release origins. The child cannot supply
+arbitrary source URLs, package names, commands, or Python modules.
+
+The current handler accepts Python 3.12 or 3.13. Wheels must match the named
+release, Apple Silicon target, and selected Python ABI; the recipe's minimum
+macOS version cannot be below the wheel requirements. Optional PyTorch pins
+are limited to torch, torchvision, and torchaudio with `pypi` or `nightly-cpu`
+index selection. The nightly index is explicit and unavailable to other
+packages. Installed vLLM and Metal versions are checked against the child's
+pins before startup, rather than against versions hard-coded in Cook.
+
+A different set of pins selects a different cached runtime without rebuilding
+Cook. Recipe authors must choose a compatible, supported combination. If a
+release changes the known CLI or plugin interfaces, the handler may need an
+update; incompatible installations fail rather than falling back silently.
+
+## Local overrides
+
+Cook loads a local `COOK_HOME/cookbook/lfm3.toml` when present, otherwise the
+bundled entry. `COOK_HOME` defaults to `~/Library/Application Support/Cook`.
+
+```sh
+mkdir -p "$HOME/Library/Application Support/Cook/cookbook"
+cp cookbook/lfm3.toml "$HOME/Library/Application Support/Cook/cookbook/lfm3.toml"
+```
+
+Edit that file's runtime pins or serving settings, then stop and start the
+model. A local copy of `vllm-metal.toml` can override `[tool.cook.server]`
+defaults; its engine identity and source policy must match the bundled parent.
+Server precedence is bundled defaults, local parent defaults, then the child.
+
+| Server setting | Accepted values |
+| --- | --- |
+| `max-model-len` | 1–262144 tokens |
+| `max-num-seqs` | 1–128 |
+| `gpu-memory-utilization` | Greater than 0 and at most 0.9 |
+| `dtype` | `auto`, `float16`, or `bfloat16` |
+| `thinking` | `true` or `false` |
+| `reasoning-parser` | Built-in `qwen3` parser |
+| `startup-timeout-secs` | 1–1800 seconds |
+
+Context, concurrency, memory, and thinking settings are optional. When absent
+from both parent and child, Cook leaves them to vLLM or the model's defaults.
+LFM3 declares its conservative settings explicitly in its child recipe.
+
+## Model metadata
+
+The child declares catalog metadata under `[model.metadata]`. Cook reads it
+locally; listing models does not contact models.dev or another metadata service.
+The bundled LFM3 entry uses [models.dev's model facts](https://models.dev/models/liquid/lfm3-1.7b/)
+and conservative declarations for the selected engine and recipe.
+
+| Cookbook key | Meaning |
+| --- | --- |
+| `display-name`, `family`, `lab` | Human-readable name, model family, and originating lab. |
+| `license` | License name or identifier. |
+| `release-date`, `knowledge-cutoff` | Calendar dates in `YYYY-MM-DD` format. |
+| `supported-apis` | A list drawn from `completions`, `chat-completions`, `responses`, and `messages`. |
+| `modalities.input`, `modalities.output` | Lists of supported types, such as `text`, `image`, or MIME types. |
+| `capabilities.tools`, `capabilities.structured-output`, `capabilities.reasoning` | Whether the selected engine and recipe support these features. |
+| `capabilities.temperature`, `capabilities.top-p`, `capabilities.top-k` | Supported sampling controls. |
+| `limits.context`, `limits.input`, `limits.output` | Published model token limits. Context includes input and output together. |
+
+All metadata fields are optional. TOML has no null value: omit an unknown field
+and Cook returns JSON null. Use `false` only for a feature known to be unavailable.
+Unpublished input/output caps are left unknown rather than copied from the context
+limit. Token limits must be positive; declared input/output caps cannot exceed a
+declared model context. Unknown keys, invalid dates, and unrecognized API names
+are rejected.
+
+Capabilities and API names describe the selected serving configuration. They do
+not enable features, change routes, install packages, or add engine arguments.
+LFM3 advertises tools, but the bundled recipe declares `tools = false` because it
+does not configure a tool parser. Structured output remains unknown until verified
+for this combination. `reasoning = true` describes support; `[server].thinking`
+sets the default generation preference.
+
+Cook exposes the configured context as `limits.context` and the cookbook's model
+maximum as `limits.model_context`. Declared input/output caps are bounded by the
+configured context. The bundled LFM3 model has a 262144-token maximum and an
+8192-token serving context. Omitted input/output caps stay null. Metadata does
+not select a different runtime or alter the uv project.
+
+## Runtime preparation
+
+Cook combines the common engine mechanics with validated child pins into a
+private cached `pyproject.toml` and runs uv on the user's machine. A private
+`uv.toml` supplies the approved indexes instead of discovering unrelated uv
+configuration. Model identity and serving overrides do not affect installation.
+
+First use resolves dependencies into a local `uv.lock` and installs the
+managed Python environment. Later starts use `uv sync --locked`. Recipes with
+the same runtime requirements share an environment. Model acquisition is a
+separate Rust operation owned by Cook.
+
+The current CLI supports `lfm3` and the built-in LFM3 text architecture. Cook
+validates checkpoint metadata before startup and checks the engine's versions
+and plugin registrations. It runs the known vLLM module with isolated Python,
+safetensors loading, and remote code loading disabled.
+
+## Model acquisition
+
+Before launching inference, Cook prepares a local snapshot at
+`COOK_HOME/models/<owner>/<repository>/<commit>`. It downloads the model config,
+tokenizer assets, and safetensors weights from the recipe's exact Hugging Face
+revision. A sharded checkpoint's index determines the required weight files;
+Cook validates the metadata and shard names before fetching weights. The
+current LFM3 handler uses a fixed list of supported tokenizer and config assets
+and does not acquire Python model files or pickle weights.
+
+Cook reuses compatible artifacts from the existing Hugging Face cache where
+possible, using hard links to resolved regular files on the same filesystem.
+Otherwise it downloads them directly in Rust. Download credentials such as
+`HF_TOKEN` are used only during acquisition. Progress is recorded in `lfm3.log`.
+
+Downloads go through temporary files and are renamed only after completion.
+A `complete.json` manifest records model identity, revision, filenames, and
+sizes once all required artifacts are present and metadata validation passes.
+Later starts check the manifest and reuse that snapshot without Hub requests.
+Cancellation and failed downloads do not publish a complete snapshot; finished
+files remain available for a retry. Stopping a model retains its files.
+
+vLLM receives the local snapshot as both its model and tokenizer path. Cook sets
+Hugging Face and Transformers offline mode and removes download credentials
+from the inference environment. Model acquisition is completed by Cook rather
+than delegated to the inference server. These offline settings are library
+configuration, not an OS network sandbox.
+
+## Local API
+
+The Rust Cook API binds to loopback. The underlying vLLM HTTP API listens only
+on a private Unix socket and is reached through Cook. A generated API key is saved in
+`COOK_HOME/api-key` with permissions 0600; the CLI prints the file's location.
+Clients use that key as a Bearer token. For example:
+
+```python
+from pathlib import Path
+from openai import OpenAI
+
+key = (Path.home() / "Library/Application Support/Cook/api-key").read_text().strip()
+client = OpenAI(base_url="http://127.0.0.1:3500/v1", api_key=key)
+```
+
+To list known model names using the default Cook home:
+
+```sh
+read -r COOK_API_KEY < ~/Library/"Application Support"/Cook/api-key
+curl http://127.0.0.1:3500/v1/models \
+  -H "Authorization: Bearer $COOK_API_KEY"
+```
+
+Keep the key-reading command on one line. A newline inside a quoted path becomes
+part of the filename.
+
+`cook models` prints model names in most-recently-used order. The native
+`GET /models` endpoint returns an array of model records in that same order:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Cook model name, such as `lfm3`. |
+| `created` | When this model was first cached locally, as Unix seconds. |
+| `updated` | When cached artifacts or selected model metadata last changed, as Unix seconds. |
+| `last_used` | Most recent successful load or accepted inference, as Unix seconds; null if unknown or unused. |
+| `context_length` | Serving context limit in tokens: the recipe override when present, otherwise the checkpoint limit. |
+| `size_bytes` | Total logical size of downloaded model assets, including tokenizer/config files. |
+| `quantization` | Quantization bits, group size, and method from the checkpoint; null when unavailable. |
+| `engine` | Engine identifier, currently `vllm-metal`. |
+| `display_name`, `family`, `lab` | Model identity declared in the cookbook. |
+| `license` | Declared model license. |
+| `release_date`, `knowledge_cutoff` | Upstream model dates, separate from local cache timestamps. |
+| `modalities` | `input` and `output` type lists. |
+| `capabilities` | `tools`, `structured_output`, `reasoning`, `temperature`, `top_p`, and `top_k`; each may be null. |
+| `limits` | Effective `context`, advertised `model_context`, and effective `input`/`output` token caps when known. |
+| `supported_apis` | Declared inference protocols exposed through Cook. |
+| `source` | Hugging Face repository ID. |
+| `revision` | Pinned model commit. |
+| `loaded` | Whether the model is currently loaded in this Cook server. |
+
+Unknown metadata is null. Updated timestamps do not change just because a model
+is used or listed. Pulling an existing model does not reorder it. Catalog records
+persist in `COOK_HOME/models.json`; older catalogs are enriched using the selected
+cookbook and matching cached snapshot on restart or pull, without downloading
+files or preparing an engine. MRU order and use timestamps are preserved.
+CLI listing also works with Cook stopped.
+No local paths or engine permission records are exposed.
+
+`GET /v1/models` is a separate OpenAI-compatible response, using the standard
+`{"object":"list","data":[...]}` envelope. Each model contains only `id`,
+`object: "model"`, `created`, `owned_by`, and the optional standard
+`shutdown_date` field (null). `GET /v1/models/lfm3` returns that same model object;
+unknown IDs return 404. Cook-specific fields stay in `/models`.
+See the [OpenAI model schema](https://developers.openai.com/api/reference/resources/models)
+for the compatibility contract.
+
+Both listings include cached models that are not loaded. Use `cook run lfm3`
+before inference. Model timestamps describe local registration, rather than the
+publisher's original model-release date. Legacy entries with no cached metadata
+use zero for unknown creation/update times.
+
+Cook accepts either `Authorization: Bearer <key>` or `x-api-key: <key>` and
+authenticates every exposed route, including health. The route allowlist is:
+
+- `GET /health`, `GET /models`, `GET /v1/models`, and `GET /v1/models/<id>`.
+- `POST /v1/completions`, `POST /v1/chat/completions`, and `POST /v1/responses`.
+- `POST /v1/messages` and `POST /v1/messages/count_tokens`.
+
+Anthropic clients use `http://127.0.0.1:3500` as their base URL, the same key,
+and model name `lfm3`. Cook forwards requests to vLLM's native API handlers,
+including streaming responses, without translating bodies. Compatibility is
+limited to the selected engine's support; Cook does not emulate unsupported
+features. Responses retrieval/cancellation and other engine routes are not
+currently exposed. Browser-origin requests are rejected.
+
+Inference response JSON, error bodies, and SSE events are forwarded unchanged
+from the engine's native OpenAI and Anthropic handlers. Cook does not remove
+fields, nulls, tool calls, usage, or other protocol data from inference responses.
+
+Access checks and preflight validation run in Rust. Cook does not add Python
+modules or middleware to the prepared runtime.
+
+The default Cook port is 3500. Set `COOK_PORT` when starting the Cook server to
+use a different port. Changing it requires restarting the server.

@@ -1,0 +1,32 @@
+# Shared vLLM-Metal mechanics for Apple Silicon.
+# Versions, compatibility workarounds, and model tuning belong in child recipes.
+[project]
+name = "cook-vllm-metal"
+# Virtual project metadata, not a vLLM deployment version.
+version = "0.0.0"
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+
+[tool.cook]
+engine = "vllm-metal"
+
+# Package identities and release origins are protected; children choose artifacts.
+[tool.cook.sources]
+vllm = "https://github.com/vllm-project/vllm/releases/download"
+vllm-metal = "https://github.com/vllm-project/vllm-metal/releases/download"
+
+[tool.cook.target]
+os = "macos"
+arch = "aarch64"
+
+# Shared defaults. A model recipe can override these typed values.
+[tool.cook.server]
+dtype = "auto"
+startup-timeout-secs = 1800

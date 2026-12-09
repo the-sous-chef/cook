@@ -1,0 +1,564 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    preflight,
+    recipe::{Api, Capabilities, Modalities, Recipe},
+    security,
+};
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ModelRecord {
+    pub name: String,
+    pub created: u64,
+    pub updated: u64,
+    pub last_used: Option<u64>,
+    pub source: Option<String>,
+    pub revision: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub context_length: Option<u32>,
+    pub quantization: Option<Quantization>,
+    pub engine: Option<String>,
+    pub display_name: Option<String>,
+    pub family: Option<String>,
+    pub lab: Option<String>,
+    pub license: Option<String>,
+    pub release_date: Option<String>,
+    pub knowledge_cutoff: Option<String>,
+    pub modalities: Modalities,
+    pub capabilities: Capabilities,
+    pub limits: TokenLimits,
+    pub supported_apis: Option<Vec<Api>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TokenLimits {
+    pub context: Option<u32>,
+    pub model_context: Option<u32>,
+    pub input: Option<u32>,
+    pub output: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Quantization {
+    pub bits: Option<u32>,
+    pub group_size: Option<u32>,
+    pub method: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ModelDetails {
+    #[serde(flatten)]
+    model: ModelRecord,
+    loaded: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Records(Vec<ModelRecord>),
+    Names(Vec<String>),
+}
+
+/// Records are stored in most-recently-used order, with unused pulls at the end.
+#[derive(Clone)]
+pub(crate) struct History {
+    path: PathBuf,
+    records: Arc<Mutex<Vec<ModelRecord>>>,
+}
+
+impl History {
+    pub fn load(home: &Path) -> Result<Self> {
+        let path = home.join("models.json");
+        let (records, legacy) = match security::read(&path)? {
+            Some(text) => match serde_json::from_str(&text).context("Invalid model catalog")? {
+                Stored::Records(records) => (records, false),
+                Stored::Names(names) => (
+                    names
+                        .into_iter()
+                        .map(|name| ModelRecord {
+                            name,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    true,
+                ),
+            },
+            None => (Vec::new(), false),
+        };
+        ensure!(records.len() <= 1024, "Model catalog is too large");
+        for record in &records {
+            ensure!(valid_name(&record.name), "Invalid model name in catalog");
+        }
+        let history = Self {
+            path,
+            records: Arc::new(Mutex::new(records)),
+        };
+        if legacy {
+            history.refresh(home)?;
+            history.save(&history.records.lock().unwrap())?;
+        }
+        Ok(history)
+    }
+
+    pub fn refresh(&self, home: &Path) -> Result<()> {
+        // Refresh cookbook metadata for the cached revision, including older
+        // catalogs. The controller calls this under its lifetime lock; ordinary
+        // CLI listing must not write over a running controller's use history.
+        // Bad/missing recipes and snapshots never prevent server startup.
+        if self.names().iter().any(|name| name == "lfm3")
+            && let Ok(recipe) = Recipe::load(home)
+        {
+            let same_revision = self.records.lock().unwrap().iter().any(|record| {
+                record.name == "lfm3"
+                    && (record.source.is_none()
+                        || (record.source.as_deref() == Some(&recipe.model.id)
+                            && record.revision.as_deref() == Some(&recipe.model.revision)))
+            });
+            let snapshot = home
+                .join("models")
+                .join(&recipe.model.id)
+                .join(&recipe.model.revision);
+            if same_revision && let Ok(metadata) = snapshot_metadata("lfm3", &recipe, &snapshot) {
+                self.register(metadata)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|model| model.name.clone())
+            .collect()
+    }
+
+    pub fn details(&self, loaded: Option<&str>) -> Vec<ModelDetails> {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .map(|model| ModelDetails {
+                loaded: loaded == Some(model.name.as_str()),
+                model,
+            })
+            .collect()
+    }
+
+    pub fn openai_models(&self) -> serde_json::Value {
+        let data: Vec<_> = self
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(openai_model)
+            .collect();
+        serde_json::json!({"object":"list", "data":data})
+    }
+
+    pub fn openai_model(&self, name: &str) -> Option<serde_json::Value> {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|model| model.name == name)
+            .map(openai_model)
+    }
+
+    pub fn pulled(&self, name: &str, recipe: &Recipe, snapshot: &Path) -> Result<()> {
+        ensure!(valid_name(name), "Invalid model name");
+        self.register(snapshot_metadata(name, recipe, snapshot)?)
+    }
+
+    fn register(&self, metadata: ModelRecord) -> Result<()> {
+        let mut current = self.records.lock().unwrap();
+        let mut records = current.clone();
+        if let Some(existing) = records.iter_mut().find(|model| model.name == metadata.name) {
+            let created = if existing.created == 0 {
+                metadata.created
+            } else {
+                existing.created
+            };
+            let mut updated = metadata.updated.max(existing.updated);
+            if existing.source.is_some() && metadata_changed(existing, &metadata) {
+                updated = updated.max(now());
+            }
+            *existing = ModelRecord {
+                created,
+                updated,
+                last_used: existing.last_used,
+                ..metadata
+            };
+        } else {
+            records.push(metadata);
+        }
+        if records != *current {
+            self.save(&records)?;
+            *current = records;
+        }
+        Ok(())
+    }
+
+    pub fn used(&self, name: &str) -> Result<()> {
+        let mut current = self.records.lock().unwrap();
+        let index = current
+            .iter()
+            .position(|model| model.name == name)
+            .context("Model is missing from catalog")?;
+        let time = now();
+        if index == 0 && current[index].last_used == Some(time) {
+            return Ok(());
+        }
+        let mut records = current.clone();
+        let mut record = records.remove(index);
+        record.last_used = Some(time);
+        records.insert(0, record);
+        self.save(&records)?;
+        *current = records;
+        Ok(())
+    }
+
+    fn save(&self, records: &[ModelRecord]) -> Result<()> {
+        let text = serde_json::to_string(records)?;
+        ensure!(
+            records.len() <= 1024 && text.len() <= 64 * 1024,
+            "Model catalog is too large"
+        );
+        let temporary = self
+            .path
+            .with_file_name(format!(".models-{}.tmp", security::random_key()?));
+        let result: Result<()> = (|| {
+            security::write(&temporary, &text)?;
+            fs::rename(&temporary, &self.path)?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(&temporary);
+        result
+    }
+}
+
+fn snapshot_metadata(name: &str, recipe: &Recipe, snapshot: &Path) -> Result<ModelRecord> {
+    let path = snapshot.join("complete.json");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&security::read(&path)?.context("Model snapshot is incomplete")?)?;
+    ensure!(
+        manifest["model"] == recipe.model.id && manifest["revision"] == recipe.model.revision,
+        "Model snapshot identity mismatch"
+    );
+    let size = manifest["files"]
+        .as_array()
+        .context("Invalid model manifest")?
+        .iter()
+        .try_fold(0u64, |sum, file| {
+            sum.checked_add(file["size"].as_u64().context("Invalid artifact size")?)
+                .context("Model size overflow")
+        })?;
+    let config: serde_json::Value =
+        serde_json::from_str(&preflight::read_text(&snapshot.join("config.json"))?)?;
+    let metadata = fs::metadata(&path)?;
+    let modified = metadata.modified()?;
+    let created = seconds(metadata.created().unwrap_or(modified));
+    let updated = seconds(modified).max(created);
+    let quantization = config
+        .get("quantization")
+        .or_else(|| config.get("quantization_config"))
+        .filter(|value| value.is_object())
+        .map(|value| Quantization {
+            bits: number(value.get("bits")),
+            group_size: number(value.get("group_size")),
+            method: value
+                .get("mode")
+                .or_else(|| value.get("quant_method"))
+                .and_then(serde_json::Value::as_str)
+                .map(String::from),
+        });
+    let declared = &recipe.model.metadata;
+    let context = recipe
+        .context_length()
+        .or_else(|| number(config.get("max_position_embeddings")));
+    let effective_limit =
+        |limit: Option<u32>| limit.map(|value| context.map_or(value, |context| value.min(context)));
+    Ok(ModelRecord {
+        name: name.into(),
+        created,
+        updated,
+        last_used: None,
+        source: Some(recipe.model.id.clone()),
+        revision: Some(recipe.model.revision.clone()),
+        size_bytes: Some(size),
+        context_length: context,
+        quantization,
+        engine: Some("vllm-metal".into()),
+        display_name: declared.display_name.clone(),
+        family: declared.family.clone(),
+        lab: declared.lab.clone(),
+        license: declared.license.clone(),
+        release_date: declared.release_date.clone(),
+        knowledge_cutoff: declared.knowledge_cutoff.clone(),
+        modalities: declared.modalities.clone(),
+        capabilities: declared.capabilities.clone(),
+        limits: TokenLimits {
+            context,
+            model_context: declared.limits.context,
+            input: effective_limit(declared.limits.input),
+            output: effective_limit(declared.limits.output),
+        },
+        supported_apis: declared.supported_apis.clone(),
+    })
+}
+
+fn metadata_changed(a: &ModelRecord, b: &ModelRecord) -> bool {
+    a.source != b.source
+        || a.revision != b.revision
+        || a.size_bytes != b.size_bytes
+        || a.context_length != b.context_length
+        || a.quantization != b.quantization
+        || a.engine != b.engine
+        || a.display_name != b.display_name
+        || a.family != b.family
+        || a.lab != b.lab
+        || a.license != b.license
+        || a.release_date != b.release_date
+        || a.knowledge_cutoff != b.knowledge_cutoff
+        || a.modalities != b.modalities
+        || a.capabilities != b.capabilities
+        || a.limits != b.limits
+        || a.supported_apis != b.supported_apis
+}
+
+fn openai_model(model: &ModelRecord) -> serde_json::Value {
+    let owner = model
+        .source
+        .as_deref()
+        .and_then(|source| source.split('/').next())
+        .unwrap_or("cook");
+    serde_json::json!({"id":model.name, "object":"model", "created":model.created, "owned_by":owner, "shutdown_date":null})
+}
+
+fn number(value: Option<&serde_json::Value>) -> Option<u32> {
+    value
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|number| u32::try_from(number).ok())
+}
+
+fn now() -> u64 {
+    seconds(SystemTime::now())
+}
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.:/".contains(&c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(home: &Path) -> Recipe {
+        let recipe = Recipe::load(home).unwrap();
+        security::write(&home.join("complete.json"), &serde_json::json!({"model":recipe.model.id,"revision":recipe.model.revision,"files":[{"name":"model.safetensors","size":123}]}).to_string()).unwrap();
+        security::write(&home.join("config.json"), r#"{"model_type":"lfm3","max_position_embeddings":262144,"quantization":{"bits":4,"group_size":64,"mode":"affine"}}"#).unwrap();
+        recipe
+    }
+
+    #[test]
+    fn metadata_ordering_and_last_use_survive_restart_without_changing_updated() {
+        let home = tempfile::tempdir().unwrap();
+        let recipe = snapshot(home.path());
+        let history = History::load(home.path()).unwrap();
+        history.pulled("first", &recipe, home.path()).unwrap();
+        history.pulled("second", &recipe, home.path()).unwrap();
+        history.used("second").unwrap();
+        history.pulled("first", &recipe, home.path()).unwrap();
+        assert_eq!(history.names(), ["second", "first"]);
+        let updated = history.records.lock().unwrap()[1].updated;
+        history.used("first").unwrap();
+        assert_eq!(history.names(), ["first", "second"]);
+        let reloaded = History::load(home.path()).unwrap();
+        assert_eq!(reloaded.names(), ["first", "second"]);
+        let details = serde_json::to_value(reloaded.details(Some("first"))).unwrap();
+        assert_eq!(details[0]["updated"], updated);
+        assert!(details[0]["last_used"].is_number());
+        assert_eq!(details[0]["size_bytes"], 123);
+        assert_eq!(details[0]["context_length"], 8192);
+        assert_eq!(details[0]["quantization"]["bits"], 4);
+        assert_eq!(details[0]["engine"], "vllm-metal");
+        assert_eq!(details[0]["loaded"], true);
+        assert_eq!(details[1]["loaded"], false);
+        let oai = reloaded.openai_models();
+        assert_eq!(oai["object"], "list");
+        assert_eq!(oai["data"][0]["owned_by"], "LiquidAI");
+        assert_eq!(oai["data"][0].as_object().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn legacy_lfm3_catalog_is_enriched_from_the_existing_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let recipe = Recipe::load(home.path()).unwrap();
+        let directory = home
+            .path()
+            .join("models")
+            .join(&recipe.model.id)
+            .join(&recipe.model.revision);
+        security::private_dir(&directory).unwrap();
+        snapshot(&directory);
+        security::write(&home.path().join("models.json"), r#"["lfm3"]"#).unwrap();
+        let history = History::load(home.path()).unwrap();
+        let details = serde_json::to_value(history.details(None)).unwrap();
+        assert_eq!(details[0]["name"], "lfm3");
+        assert_eq!(details[0]["size_bytes"], 123);
+        assert_eq!(details[0]["quantization"]["bits"], 4);
+        assert_eq!(details[0]["loaded"], false);
+        assert!(details[0]["created"].as_u64().unwrap() > 0);
+        assert_eq!(History::load(home.path()).unwrap().names(), ["lfm3"]);
+    }
+
+    #[test]
+    fn names_only_catalog_migrates_without_losing_order() {
+        let home = tempfile::tempdir().unwrap();
+        security::write(&home.path().join("models.json"), r#"["older","newer"]"#).unwrap();
+        let history = History::load(home.path()).unwrap();
+        assert_eq!(history.names(), ["older", "newer"]);
+        assert_eq!(
+            History::load(home.path()).unwrap().names(),
+            ["older", "newer"]
+        );
+    }
+
+    #[test]
+    fn older_records_refresh_cookbook_fields_without_changing_order_or_local_history() {
+        let home = tempfile::tempdir().unwrap();
+        let recipe = Recipe::load(home.path()).unwrap();
+        let directory = home
+            .path()
+            .join("models")
+            .join(&recipe.model.id)
+            .join(&recipe.model.revision);
+        security::private_dir(&directory).unwrap();
+        snapshot(&directory);
+        // This is the catalog shape before cookbook metadata was introduced.
+        security::write(
+            &home.path().join("models.json"),
+            &serde_json::json!([
+                {"name":"other","created":1,"updated":2,"last_used":12},
+                {"name":"lfm3","created":3,"updated":4,"last_used":11,
+                 "source":recipe.model.id,"revision":recipe.model.revision,
+                 "size_bytes":123,"context_length":8192,"engine":"vllm-metal"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let history = History::load(home.path()).unwrap();
+        history.refresh(home.path()).unwrap();
+        let original = serde_json::to_value(history.details(None)).unwrap();
+        assert_eq!(history.names(), ["other", "lfm3"]);
+        assert_eq!(original[1]["created"], 3);
+        assert_eq!(original[1]["last_used"], 11);
+        assert_eq!(original[1]["display_name"], "LFM3-1.7B");
+        assert_eq!(original[1]["limits"]["model_context"], 262144);
+        assert_eq!(original[0]["display_name"], serde_json::Value::Null);
+        assert_eq!(
+            original[0]["capabilities"]["tools"],
+            serde_json::Value::Null
+        );
+        let updated = history.records.lock().unwrap()[1].updated;
+        // Deterministic timestamp so this checks metadata changes without sleeps.
+        history.records.lock().unwrap()[1].updated = 10;
+        history.save(&history.records.lock().unwrap()).unwrap();
+        security::private_dir(&home.path().join("cookbook")).unwrap();
+        let mut cookbook: toml::Value =
+            toml::from_str(include_str!("../cookbook/lfm3.toml")).unwrap();
+        let metadata = cookbook["model"]["metadata"].as_table_mut().unwrap();
+        metadata.insert("display-name".into(), "My LFM3".into());
+        metadata.insert("knowledge-cutoff".into(), "2026-01-01".into());
+        cookbook["model"]["metadata"]["capabilities"]
+            .as_table_mut()
+            .unwrap()
+            .insert("structured-output".into(), true.into());
+        cookbook["model"]["metadata"]["limits"]
+            .as_table_mut()
+            .unwrap()
+            .insert("input".into(), 16384.into());
+        cookbook["model"]["metadata"]["limits"]
+            .as_table_mut()
+            .unwrap()
+            .insert("output".into(), 2048.into());
+        security::write(
+            &home.path().join("cookbook/lfm3.toml"),
+            &toml::to_string(&cookbook).unwrap(),
+        )
+        .unwrap();
+        let refreshed = History::load(home.path()).unwrap();
+        refreshed.refresh(home.path()).unwrap();
+        let details = serde_json::to_value(refreshed.details(None)).unwrap();
+        assert_eq!(refreshed.names(), ["other", "lfm3"]);
+        assert_eq!(details[1]["display_name"], "My LFM3");
+        assert_eq!(details[1]["knowledge_cutoff"], "2026-01-01");
+        assert_eq!(details[1]["capabilities"]["structured_output"], true);
+        assert_eq!(details[1]["limits"]["input"], 8192);
+        assert_eq!(details[1]["limits"]["output"], 2048);
+        assert_eq!(details[1]["created"], 3);
+        assert_eq!(details[1]["last_used"], 11);
+        assert!(details[1]["updated"].as_u64().unwrap() >= updated);
+        assert_eq!(
+            serde_json::to_value(History::load(home.path()).unwrap().details(None)).unwrap(),
+            details
+        );
+        assert!(!home.path().join("runtimes").exists());
+    }
+
+    #[test]
+    fn omitted_recipe_metadata_stays_unknown_instead_of_becoming_false() {
+        let home = tempfile::tempdir().unwrap();
+        let mut recipe = snapshot(home.path());
+        recipe.model.metadata = Default::default();
+        let history = History::load(home.path()).unwrap();
+        history.pulled("custom", &recipe, home.path()).unwrap();
+        let reloaded = History::load(home.path()).unwrap();
+        let details = serde_json::to_value(reloaded.details(None)).unwrap();
+        for field in [
+            "display_name",
+            "family",
+            "lab",
+            "license",
+            "release_date",
+            "knowledge_cutoff",
+            "supported_apis",
+        ] {
+            assert_eq!(details[0][field], serde_json::Value::Null, "{field}");
+        }
+        assert_eq!(
+            details[0]["modalities"],
+            serde_json::json!({"input":null,"output":null})
+        );
+        assert_eq!(
+            details[0]["capabilities"],
+            serde_json::json!({"tools":null,"structured_output":null,"reasoning":null,"temperature":null,"top_p":null,"top_k":null})
+        );
+        assert_eq!(
+            details[0]["limits"],
+            serde_json::json!({"context":8192,"model_context":null,"input":null,"output":null})
+        );
+    }
+}
