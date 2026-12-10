@@ -3,6 +3,7 @@ mod controller;
 mod gateway;
 mod history;
 mod model;
+mod models;
 mod preflight;
 mod recipe;
 mod security;
@@ -37,8 +38,12 @@ enum Action {
     Pull { model: Model },
     /// Download, prepare, and load a model in the Cook server
     Run { model: Model },
-    /// List model names, most recently used first
-    Models,
+    /// List models and basic info, most recently used first
+    Models {
+        /// Output the raw Cook model catalog as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop Cook, or unload one model while keeping Cook running
     Stop { model: Option<Model> },
 }
@@ -133,12 +138,7 @@ async fn run() -> Result<()> {
             let stream = connect_or_launch(&config).await?;
             exchange(stream, Request::Ping).await
         }
-        Action::Models => {
-            for name in history::History::load(&config.home)?.names() {
-                println!("{name}");
-            }
-            Ok(())
-        }
+        Action::Models { json } => models::list(&config, json).await,
         Action::Pull { .. } | Action::Run { .. } => {
             let pull = matches!(cli.command, Action::Pull { .. });
             let recipe = recipe::Recipe::load(&config.home)?;

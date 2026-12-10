@@ -183,8 +183,29 @@ curl http://127.0.0.1:3500/v1/models \
 Keep the key-reading command on one line. A newline inside a quoted path becomes
 part of the filename.
 
-`cook models` prints model names in most-recently-used order. The native
-`GET /models` endpoint returns an array of model records in that same order:
+`cook models` shows a table in most-recently-used order, with name, human-readable
+size, quantization, serving context, engine, status (`loaded` or `cached`), and
+last use. Unknown values appear as `-`; a model with no recorded use shows
+`never`. An empty catalog prints only the column headings.
+
+The table adapts to stdout's terminal width. Narrow views hide engine, last use,
+context, and quantization first, keeping name, size, and status where space allows.
+Long values are truncated with `…`; very small widths show just the name. A
+positive `COLUMNS` environment variable overrides detected width. Piped output
+keeps all columns unless `COLUMNS` is set. `--json` always returns the full data.
+
+```sh
+cook models
+cook models --json
+```
+
+When Cook is running, the command reads its authenticated `/models` endpoint.
+`--json` writes the raw response body to stdout with no formatting or status
+messages. With Cook stopped, either mode reads the saved catalog without starting
+Cook or downloading anything; JSON has the same full record schema, with
+`loaded: false`. Listing errors go to stderr and return a nonzero exit code.
+
+The native `GET /models` endpoint returns an array of model records in that same order:
 
 | Field | Meaning |
 | --- | --- |

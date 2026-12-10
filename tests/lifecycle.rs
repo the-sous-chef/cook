@@ -135,6 +135,7 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cook"));
         command
             .arg(verb)
+            .env_remove("COLUMNS")
             .env("COOK_HOME", self.home.path())
             .env("COOK_PORT", self.port.to_string())
             .kill_on_drop(true);
@@ -301,9 +302,27 @@ async fn server_start_pull_run_and_shutdown_have_separate_lifecycles() {
     assert!(snapshot.join("model.safetensors").exists());
     assert!(snapshot.join("complete.json").exists());
 
-    let names = fixture.server_command("models").output().await.unwrap();
-    assert!(names.status.success());
-    assert_eq!(String::from_utf8(names.stdout).unwrap(), "lfm3\n");
+    let listing = fixture.server_command("models").output().await.unwrap();
+    assert!(listing.status.success());
+    let table = String::from_utf8(listing.stdout).unwrap();
+    assert_eq!(table.lines().count(), 2);
+    for value in [
+        "NAME",
+        "SIZE",
+        "QUANT",
+        "CONTEXT",
+        "ENGINE",
+        "STATUS",
+        "LAST USED",
+        "lfm3",
+        "4-bit",
+        "8192",
+        "vllm-metal",
+        "cached",
+        "never",
+    ] {
+        assert!(table.contains(value), "{value}: {table}");
+    }
     let catalog = client
         .get(format!("{base}/models"))
         .bearer_auth(key.trim())
@@ -399,6 +418,39 @@ async fn server_start_pull_run_and_shutdown_have_separate_lifecycles() {
     assert_eq!(loaded[0]["loaded"], true);
     assert!(loaded[0]["last_used"].is_number());
     assert_eq!(loaded[0]["updated"], catalog[0]["updated"]);
+    let listing = fixture.server_command("models").output().await.unwrap();
+    assert!(listing.status.success());
+    assert!(
+        String::from_utf8(listing.stdout)
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("loaded")
+    );
+    let raw = client
+        .get(format!("{base}/models"))
+        .bearer_auth(key.trim())
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let json = fixture
+        .server_command("models")
+        .arg("--json")
+        .env("COLUMNS", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    assert!(json.stderr.is_empty());
+    assert_eq!(json.stdout, raw.as_ref());
     assert!(fixture.run("stop").await.status.success());
     assert!(!alive(engine) && !alive(worker));
     assert!(snapshot.join("complete.json").exists());
@@ -437,10 +489,107 @@ async fn server_start_pull_run_and_shutdown_have_separate_lifecycles() {
     );
     assert!(!fixture.home.path().join("control.sock").exists());
     assert!(TcpListener::bind(("127.0.0.1", fixture.port)).is_ok());
-    let names = fixture.server_command("models").output().await.unwrap();
-    assert!(names.status.success());
-    assert_eq!(String::from_utf8(names.stdout).unwrap(), "lfm3\n");
+    let listing = fixture.server_command("models").output().await.unwrap();
+    assert!(listing.status.success());
+    assert!(
+        String::from_utf8(listing.stdout)
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("cached")
+    );
+    let json = fixture
+        .server_command("models")
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    assert!(json.status.success());
+    let mut expected = loaded;
+    expected[0]["loaded"] = false.into();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json.stdout).unwrap(),
+        expected
+    );
     fixture.finish().await;
+}
+
+#[tokio::test]
+async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() {
+    let home = tempfile::Builder::new()
+        .prefix("cook-list-test-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cook"));
+        command
+            .arg("models")
+            .env_remove("COLUMNS")
+            .env("COOK_HOME", home.path())
+            .env("COOK_PORT", "3500");
+        command
+    };
+    let empty = command().arg("--json").output().await.unwrap();
+    assert!(empty.status.success());
+    assert_eq!(empty.stdout, b"[]");
+    assert!(empty.stderr.is_empty());
+    let listing = command().output().await.unwrap();
+    assert!(listing.status.success());
+    assert_eq!(
+        String::from_utf8(listing.stdout).unwrap().lines().count(),
+        1
+    );
+    let catalog = serde_json::json!([
+        {"name":"recent","size_bytes":991059565,"context_length":8192,"quantization":{"bits":4},"engine":"vllm-metal"},
+        {"name":"older"}
+    ]).to_string();
+    fs::write(home.path().join("models.json"), &catalog).unwrap();
+    let listing = command().output().await.unwrap();
+    assert!(listing.status.success());
+    let table = String::from_utf8(listing.stdout).unwrap();
+    let rows: Vec<_> = table.lines().collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[1].split_whitespace().collect::<Vec<_>>(),
+        [
+            "recent",
+            "991.1",
+            "MB",
+            "4-bit",
+            "8192",
+            "vllm-metal",
+            "cached",
+            "never"
+        ]
+    );
+    assert_eq!(
+        rows[2].split_whitespace().collect::<Vec<_>>(),
+        ["older", "-", "-", "-", "-", "cached", "never"]
+    );
+    let narrow = command().env("COLUMNS", "24").output().await.unwrap();
+    assert!(narrow.status.success());
+    let narrow = String::from_utf8(narrow.stdout).unwrap();
+    assert!(narrow.lines().all(|line| line.len() <= 24));
+    assert!(narrow.lines().next().unwrap().contains("STATUS"));
+    assert!(!narrow.lines().next().unwrap().contains("ENGINE"));
+    assert!(narrow.lines().nth(1).unwrap().starts_with("recent"));
+    assert!(narrow.lines().nth(2).unwrap().starts_with("older"));
+    let output = command().arg("--json").output().await.unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let models: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(models[0]["name"], "recent");
+    assert_eq!(models[1]["name"], "older");
+    assert_eq!(models[0]["loaded"], false);
+    assert_eq!(models[1]["size_bytes"], serde_json::Value::Null);
+    assert_eq!(
+        fs::read_to_string(home.path().join("models.json")).unwrap(),
+        catalog
+    );
+    for file in ["control.sock", "api-key", "models", "runtimes"] {
+        assert!(!home.path().join(file).exists(), "listing created {file}");
+    }
 }
 
 #[tokio::test]
