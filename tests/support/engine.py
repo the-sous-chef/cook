@@ -73,6 +73,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
         payload = json.dumps(request).encode()
+        status = int(self.headers.get("x-test-status", "200"))
         if self.headers.get("x-test-native") == "error":
             payload = b'{ "error": {"message":"native problem","type":"invalid_request_error","param":null,"code":"invalid_parameter"} }\n'
         elif self.headers.get("x-test-native"):
@@ -80,7 +81,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 payload = b'{ "id":"msg_test","type":"message","role":"assistant","model":"lfm3","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":1} }\n'
             else:
                 payload = b'{ "id":"chatcmpl_test","object":"chat.completion","created":1,"model":"lfm3","choices":[{"index":0,"message":{"role":"assistant","content":"hello","refusal":null},"finish_reason":"stop","logprobs":null}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6} }\n'
-        self.send_response(int(self.headers.get("x-test-status", "200")))
+        elif self.path == "/v1/chat/completions" and body:
+            completion = json.loads(body)
+            if completion.get("messages"):
+                payload = json.dumps({"choices": [{"message": {
+                    "role": "assistant",
+                    "content": "reply: " + completion["messages"][0]["content"],
+                    "reasoning_content": "private reasoning",
+                }}]}).encode()
+                if (home / "completion-body").exists():
+                    payload = (home / "completion-body").read_bytes()
+                if (home / "completion-status").exists():
+                    status = int((home / "completion-status").read_text())
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("x-request-id", "engine-request")

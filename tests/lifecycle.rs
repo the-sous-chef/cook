@@ -3,7 +3,7 @@
 use std::{
     fs,
     net::TcpListener,
-    os::unix::fs::PermissionsExt,
+    os::{fd::FromRawFd, unix::fs::PermissionsExt},
     path::Path,
     process::{Output, Stdio},
     time::Duration,
@@ -11,6 +11,7 @@ use std::{
 
 use tempfile::TempDir;
 use tokio::{
+    io::AsyncWriteExt,
     process::{Child, Command},
     time::{sleep, timeout},
 };
@@ -112,7 +113,7 @@ impl Fixture {
             .env("HF_TOKEN", "download-only-test-token")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(fs::File::create(home.path().join("controller.log")).unwrap())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -121,7 +122,17 @@ impl Fixture {
             port,
             controller,
         };
-        wait_for(|| fixture.home.path().join("control.sock").exists()).await;
+        let ready = timeout(Duration::from_secs(10), async {
+            while !fixture.home.path().join("control.sock").exists() {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        assert!(
+            ready.is_ok(),
+            "Controller failed to start: {}",
+            fs::read_to_string(fixture.home.path().join("controller.log")).unwrap()
+        );
         fixture
     }
 
@@ -206,10 +217,184 @@ fn alive(pid: i32) -> bool {
 }
 
 #[tokio::test]
+async fn run_generates_once_from_argument_or_stdin_and_reuses_the_loaded_model() {
+    let fixture = Fixture::new().await;
+    let prompt = "Say hello, 世界!\nKeep the whitespace.  ";
+    let mut first = fixture
+        .command("run")
+        .arg(prompt)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // An argument must take precedence even while stdin is still open.
+    let unused_stdin = first.stdin.take().unwrap();
+    let first = timeout(Duration::from_secs(20), first.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(unused_stdin);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(first.stdout).unwrap(),
+        format!("reply: {prompt}\n")
+    );
+    assert!(String::from_utf8_lossy(&first.stderr).contains("lfm3 is ready"));
+    let engine = pid(&fixture.home.path().join("engine.pid"));
+    assert!(alive(engine));
+
+    let mut second = fixture
+        .command("run")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    second
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Second prompt\n")
+        .await
+        .unwrap();
+    let second = timeout(Duration::from_secs(20), second.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(second.stdout, b"reply: Second prompt\n");
+    assert_eq!(
+        fs::read_to_string(fixture.home.path().join("launches")).unwrap(),
+        "start\n"
+    );
+    assert_eq!(pid(&fixture.home.path().join("engine.pid")), engine);
+
+    let requests: Vec<serde_json::Value> =
+        fs::read_to_string(fixture.home.path().join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|request: &serde_json::Value| request["path"] == "/v1/chat/completions")
+            .collect();
+    assert_eq!(requests.len(), 2);
+    for (request, prompt) in requests.iter().zip([prompt, "Second prompt\n"]) {
+        assert_eq!(request["method"], "POST");
+        let body: serde_json::Value =
+            serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "model": "lfm3", "messages": [{"role": "user", "content": prompt}],
+                "stream": false, "n": 1,
+            })
+        );
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn run_rejects_missing_or_blank_prompts_without_loading_a_model() {
+    let fixture = Fixture::new().await;
+    for prompt in [None, Some(""), Some(" \n\t")] {
+        let mut command = fixture.command("run");
+        if let Some(prompt) = prompt {
+            command.arg(prompt);
+        }
+        let output = timeout(
+            Duration::from_secs(2),
+            command.stdin(Stdio::null()).output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("prompt"));
+    }
+    // A terminal with no input must fail immediately, without a prompt or REPL.
+    let (mut master, mut slave) = (-1, -1);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let _terminal = unsafe { fs::File::from_raw_fd(master) };
+    let stdin = unsafe { fs::File::from_raw_fd(slave) };
+    let output = timeout(
+        Duration::from_secs(2),
+        fixture.command("run").stdin(stdin).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("A prompt is required"));
+    assert!(!fixture.home.path().join("launches").exists());
+    assert!(!fixture.home.path().join("runtimes").exists());
+    assert!(!fixture.home.path().join("models").exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn run_reports_startup_and_inference_errors_only_on_stderr() {
+    let fixture = Fixture::new().await;
+    fs::write(fixture.home.path().join("fail"), "").unwrap();
+    let failed = fixture.command("run").arg("hello").output().await.unwrap();
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Inference server exited"));
+    fs::remove_file(fixture.home.path().join("fail")).unwrap();
+
+    for (status, body, expected) in [
+        (
+            400,
+            r#"{"error":{"message":"native problem"}}"#,
+            "native problem",
+        ),
+        (200, "not json", "Invalid text response"),
+        (200, r#"{"choices":[]}"#, "contains no text"),
+        (
+            200,
+            r#"{"choices":[{"message":{"content":null}}]}"#,
+            "contains no text",
+        ),
+    ] {
+        fs::write(
+            fixture.home.path().join("completion-status"),
+            status.to_string(),
+        )
+        .unwrap();
+        fs::write(fixture.home.path().join("completion-body"), body).unwrap();
+        let output = fixture.command("run").arg("hello").output().await.unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn starts_once_waits_for_health_and_stops_the_process_group() {
     let fixture = Fixture::new().await;
     assert!(fixture.run("stop").await.status.success());
-    let (first, second) = tokio::join!(fixture.run("run"), fixture.run("run"));
+    let (first, second) = tokio::join!(fixture.run("load"), fixture.run("load"));
     assert!(
         first.status.success(),
         "{}",
@@ -226,17 +411,17 @@ async fn starts_once_waits_for_health_and_stops_the_process_group() {
     assert!(alive(engine) && alive(worker));
     assert!(fixture.run("stop").await.status.success());
     wait_for(|| !alive(engine) && !alive(worker)).await;
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     assert!(fixture.run("stop").await.status.success());
 
     // Cook continues to own the API endpoint after a model is unloaded.
     assert!(TcpListener::bind(("127.0.0.1", fixture.port)).is_err());
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     fixture.finish().await;
 }
 
 #[tokio::test]
-async fn server_start_pull_run_and_shutdown_have_separate_lifecycles() {
+async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     let fixture = Fixture::new().await;
     // Starting Cook does not even parse a model recipe or require uv.
     let recipe = fixture.home.path().join("cookbook/lfm3.toml");
@@ -402,7 +587,7 @@ async fn server_start_pull_run_and_shutdown_have_separate_lifecycles() {
         404
     );
 
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     let engine = pid(&fixture.home.path().join("engine.pid"));
     let worker = pid(&fixture.home.path().join("worker.pid"));
     assert!(alive(engine) && alive(worker));
@@ -642,13 +827,13 @@ async fn concurrent_bare_start_launches_one_server_without_recipes_or_uv() {
 async fn failed_start_can_retry_and_stop_cancels_pending_readiness() {
     let fixture = Fixture::new().await;
     fs::write(fixture.home.path().join("fail"), "").unwrap();
-    let failed = fixture.run("run").await;
+    let failed = fixture.run("load").await;
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("Inference server exited"));
     fs::remove_file(fixture.home.path().join("fail")).unwrap();
     fs::write(fixture.home.path().join("not-ready"), "").unwrap();
     let mut starting = fixture
-        .command("run")
+        .command("load")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -663,7 +848,7 @@ async fn failed_start_can_retry_and_stop_cancels_pending_readiness() {
         .unwrap();
     assert!(!cancelled.status.success());
     fs::remove_file(fixture.home.path().join("not-ready")).unwrap();
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     let engine = pid(&fixture.home.path().join("engine.pid"));
     let worker = pid(&fixture.home.path().join("worker.pid"));
     // Controller termination must also clean up a running engine and worker.
@@ -678,14 +863,14 @@ async fn failed_start_can_retry_and_stop_cancels_pending_readiness() {
 async fn runtime_setup_retries_caches_success_and_can_be_cancelled() {
     let fixture = Fixture::new().await;
     fs::write(fixture.home.path().join("fail-setup"), "").unwrap();
-    assert!(!fixture.run("run").await.status.success());
+    assert!(!fixture.run("load").await.status.success());
     let runtime = fixture.runtime();
     assert!(!runtime.join("uv.lock").exists());
     fs::remove_file(fixture.home.path().join("fail-setup")).unwrap();
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     let lock = fs::read(runtime.join("uv.lock")).unwrap();
     assert!(fixture.run("stop").await.status.success());
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     assert!(fixture.run("stop").await.status.success());
     // uv audits every start while reusing the lock resolved on this machine.
     assert_eq!(
@@ -699,13 +884,13 @@ async fn runtime_setup_retries_caches_success_and_can_be_cancelled() {
     );
 
     fs::remove_file(runtime.join(".venv/bin/python")).unwrap();
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     assert!(fixture.run("stop").await.status.success());
     assert!(runtime.join(".venv/bin/python").exists());
 
     fs::write(fixture.home.path().join("block-setup"), "").unwrap();
     let starting = fixture
-        .command("run")
+        .command("load")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -717,7 +902,7 @@ async fn runtime_setup_retries_caches_success_and_can_be_cancelled() {
     assert!(!alive(setup_pid));
     assert_eq!(fs::read(runtime.join("uv.lock")).unwrap(), lock);
     fs::remove_file(fixture.home.path().join("block-setup")).unwrap();
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     fixture.finish().await;
 }
 
@@ -748,7 +933,7 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
         .unwrap()
         .remove("gpu-memory-utilization");
     fs::write(&recipe_path, toml::to_string(&recipe).unwrap()).unwrap();
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     let original_runtime = fixture.runtime();
     let args: Vec<String> = serde_json::from_str(
         &fs::read_to_string(fixture.home.path().join("engine-args.json")).unwrap(),
@@ -798,7 +983,7 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
         .unwrap()
         .insert("thinking".into(), true.into());
     fs::write(&recipe_path, toml::to_string(&recipe).unwrap()).unwrap();
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     assert_eq!(fixture.runtime(), original_runtime);
     let args: Vec<String> = serde_json::from_str(
         &fs::read_to_string(fixture.home.path().join("engine-args.json")).unwrap(),
@@ -826,7 +1011,7 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
         recipe["runtime"][name]["sha256"] = "c".repeat(64).into();
     }
     fs::write(&recipe_path, toml::to_string(&recipe).unwrap()).unwrap();
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     assert_ne!(fixture.runtime(), original_runtime);
     let project: toml::Value =
         toml::from_str(&fs::read_to_string(fixture.runtime().join("pyproject.toml")).unwrap())
@@ -852,7 +1037,7 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
     recipe["runtime"]["exclude-triton"] = false.into();
     recipe["server"] = toml::Table::new().into();
     fs::write(&recipe_path, toml::to_string(&recipe).unwrap()).unwrap();
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     let project: toml::Value =
         toml::from_str(&fs::read_to_string(fixture.runtime().join("pyproject.toml")).unwrap())
             .unwrap();
@@ -957,7 +1142,7 @@ async fn recipes_cannot_choose_executable_code_or_escape_the_parent() {
     cases.push(invalid);
     for recipe in cases {
         fs::write(&path, toml::to_string(&recipe).unwrap()).unwrap();
-        let result = fixture.run("run").await;
+        let result = fixture.run("load").await;
         assert!(!result.status.success(), "{recipe}");
     }
     assert!(!fixture.home.path().join("syncs").exists());
@@ -970,7 +1155,7 @@ async fn recipes_cannot_choose_executable_code_or_escape_the_parent() {
         vec![toml::Value::from("untrusted-package")].into(),
     );
     fs::write(&parent_path, toml::to_string(&parent).unwrap()).unwrap();
-    let result = fixture.run("run").await;
+    let result = fixture.run("load").await;
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("protected"));
     assert!(!fixture.home.path().join("syncs").exists());
@@ -985,13 +1170,13 @@ async fn local_api_requires_a_private_key_and_rejects_unsafe_recipe_files() {
     let target = fixture.home.path().join("other.toml");
     fs::rename(&path, &target).unwrap();
     symlink(&target, &path).unwrap();
-    assert!(!fixture.run("run").await.status.success());
+    assert!(!fixture.run("load").await.status.success());
     fs::remove_file(&path).unwrap();
     fs::rename(&target, &path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
-    assert!(!fixture.run("run").await.status.success());
+    assert!(!fixture.run("load").await.status.success());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     let key_path = fixture.home.path().join("api-key");
     assert_eq!(
         fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
@@ -1106,7 +1291,7 @@ async fn checkpoint_metadata_cannot_load_custom_python_or_external_weight_paths(
     cases.push(config);
     for config in cases {
         fs::write(fixture.snapshot().join("config.json"), config.to_string()).unwrap();
-        assert!(!fixture.run("run").await.status.success());
+        assert!(!fixture.run("load").await.status.success());
         assert!(!fixture.home.path().join("launches").exists());
     }
     fs::write(fixture.snapshot().join("config.json"), baseline.to_string()).unwrap();
@@ -1115,21 +1300,21 @@ async fn checkpoint_metadata_cannot_load_custom_python_or_external_weight_paths(
         serde_json::json!({"weight_map":{"weight":"../../outside.safetensors"}}).to_string(),
     )
     .unwrap();
-    assert!(!fixture.run("run").await.status.success());
+    assert!(!fixture.run("load").await.status.success());
     assert!(!fixture.home.path().join("launches").exists());
     fs::write(
         fixture.snapshot().join("model.safetensors.index.json"),
         serde_json::json!({"weight_map":{"weight":"model.safetensors"}}).to_string(),
     )
     .unwrap();
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     fixture.finish().await;
 }
 
 #[tokio::test]
 async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_injection() {
     let fixture = Fixture::new().await;
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     let socket = fixture.home.path().join("engine.sock");
     assert_eq!(
         fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
@@ -1281,7 +1466,7 @@ async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_inj
 #[tokio::test]
 async fn native_inference_json_is_forwarded_byte_for_byte_including_nulls() {
     let fixture = Fixture::new().await;
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     for (path, expected) in [
@@ -1326,7 +1511,7 @@ async fn native_inference_json_is_forwarded_byte_for_byte_including_nulls() {
 #[tokio::test]
 async fn gateway_streams_events_before_the_engine_finishes() {
     let fixture = Fixture::new().await;
-    assert!(fixture.run("run").await.status.success());
+    assert!(fixture.run("load").await.status.success());
     let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     for path in ["/v1/chat/completions", "/v1/messages"] {
