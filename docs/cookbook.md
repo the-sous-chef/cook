@@ -2,10 +2,10 @@
 
 `cook start` starts the Rust server at `http://127.0.0.1:3500` without selecting,
 downloading, or loading a model. Use `cook pull lfm3` to acquire model files only,
-or `cook load lfm3` to acquire files, prepare the runtime, and load inference.
+or `cook up lfm3` to acquire files, prepare the runtime, and load inference.
 `cook run lfm3 "prompt"` also loads the model if needed, then generates one
 text response and exits. These model commands start Cook automatically if needed.
-`cook stop lfm3` unloads inference; `cook stop` stops the server and all model work.
+`cook down lfm3` unloads inference; `cook stop` stops the server and all model work.
 
 [vllm-metal.toml](../cookbook/vllm-metal.toml) contains the reusable Apple
 Silicon engine mechanics. [lfm3.toml](../cookbook/lfm3.toml) contains the tested
@@ -246,7 +246,7 @@ unknown IDs return 404. Cook-specific fields stay in `/models`.
 See the [OpenAI model schema](https://developers.openai.com/api/reference/resources/models)
 for the compatibility contract.
 
-Both listings include cached models that are not loaded. Use `cook load lfm3`
+Both listings include cached models that are not loaded. Use `cook up lfm3`
 before inference. Model timestamps describe local registration, rather than the
 publisher's original model-release date. Legacy entries with no cached metadata
 use zero for unknown creation/update times.
@@ -283,7 +283,7 @@ prevent expiry. The full idle interval starts when the last active operation
 finishes, including a streamed response completing or its client disconnecting.
 Health checks and model listings do not reset the timer.
 
-Use `--ttl` with `cook start`, `cook load` / `cook serve`, or `cook run` to
+Use `--ttl` with `cook start`, `cook up`, or `cook run` to
 configure the timeout. API clients can override it on an authenticated inference
 request without changing the OpenAI or Anthropic request body:
 
@@ -305,4 +305,4 @@ idle timeout. Omitting the value retains that setting; restarting Cook resets it
 to five minutes unless an explicit startup value is supplied. TTL headers on
 health and model-listing requests are ignored. Cook removes the header before
 forwarding inference to the engine. Cached models and runtimes survive expiry;
-a later `cook run`, `cook load`, or `cook serve` starts Cook again as needed.
+a later `cook run` or `cook up` starts Cook again as needed.

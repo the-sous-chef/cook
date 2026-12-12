@@ -24,7 +24,7 @@ use tokio::{
 use lifetime::Ttl;
 
 #[derive(Parser)]
-#[command(version, about = "Run a local inference server on Apple Silicon")]
+#[command(version, about = "Run models from cookbooks. Use them anywhere.")]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -32,26 +32,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Start the Cook server without downloading or loading a model
-    Start {
-        /// Keep the server in this terminal
-        #[arg(long)]
-        foreground: bool,
-        /// Idle timeout (default: 5m); seconds, or s/m/h suffix; 0 disables it
-        #[arg(long)]
-        ttl: Option<Ttl>,
-    },
-    /// Download a model without preparing or starting its inference engine
-    Pull { model: Model },
-    /// Download, prepare, and load a model for API clients
-    #[command(visible_alias = "serve")]
-    Load {
+    /// Serve a model
+    #[command(aliases = ["load", "serve"])]
+    Up {
         model: Model,
         /// Idle timeout (default: 5m); seconds, or s/m/h suffix; 0 disables it
         #[arg(long)]
         ttl: Option<Ttl>,
     },
-    /// Generate one text response and exit (prompt argument or stdin)
+    /// Stop serving a model immediately
+    Down { model: Model },
+    /// Download a model
+    Pull { model: Model },
+    /// Generate a response
     Run {
         model: Model,
         /// Prompt text; if omitted, read stdin to EOF without prompting
@@ -60,14 +53,28 @@ enum Action {
         #[arg(long)]
         ttl: Option<Ttl>,
     },
-    /// List models and basic info, most recently used first
+    /// List models available on this Cook server
     Models {
         /// Output the raw Cook model catalog as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Stop Cook, or unload one model while keeping Cook running
-    Stop { model: Option<Model> },
+    /// Find cookbooks to download
+    Search {
+        /// Cookbook name or keyword
+        query: Option<String>,
+    },
+    /// Start the Cook server
+    Start {
+        /// Keep the server in this terminal
+        #[arg(long)]
+        foreground: bool,
+        /// Idle timeout (default: 5m); seconds, or s/m/h suffix; 0 disables it
+        #[arg(long)]
+        ttl: Option<Ttl>,
+    },
+    /// Stop the Cook server
+    Stop,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -187,7 +194,7 @@ async fn run() -> Result<()> {
             println!("{}", prepare_model(&config, true, None).await?);
             Ok(())
         }
-        Action::Load { ttl, .. } => {
+        Action::Up { ttl, .. } => {
             println!("{}", prepare_model(&config, false, ttl).await?);
             Ok(())
         }
@@ -196,44 +203,42 @@ async fn run() -> Result<()> {
             eprintln!("{}", prepare_model(&config, false, ttl).await?);
             inference::run(&config, model.name(), &prompt, ttl).await
         }
-        Action::Stop { model } => match UnixStream::connect(config.socket()).await {
-            Ok(stream) => {
-                let shutdown = model.is_none();
-                let message = exchange(
-                    stream,
-                    if shutdown {
-                        Request::Shutdown
-                    } else {
-                        Request::StopModel
-                    },
-                )
-                .await?;
-                println!("{message}");
-                if shutdown {
-                    timeout(Duration::from_secs(15), async {
-                        while config.socket().exists() {
-                            sleep(Duration::from_millis(25)).await;
-                        }
-                    })
-                    .await
-                    .context("Cook is still shutting down; check controller.log")?;
-                }
-                Ok(())
+        Action::Down { .. } => stop(&config, Request::StopModel).await,
+        Action::Search { .. } => bail!("Cookbook search is not available yet"),
+        Action::Stop => stop(&config, Request::Shutdown).await,
+    }
+}
+
+async fn stop(config: &Config, request: Request) -> Result<()> {
+    let shutdown = matches!(request, Request::Shutdown);
+    match UnixStream::connect(config.socket()).await {
+        Ok(stream) => {
+            let message = exchange(stream, request).await?;
+            println!("{message}");
+            if shutdown {
+                timeout(Duration::from_secs(15), async {
+                    while config.socket().exists() {
+                        sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .context("Cook is still shutting down; check controller.log")?;
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                println!(
-                    "{} is already stopped",
-                    if model.is_some() { "lfm3" } else { "Cook" }
-                );
-                Ok(())
-            }
-            Err(error) => Err(error).context("Cannot connect to the Cook controller"),
-        },
+            Ok(())
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            println!(
+                "{} is already stopped",
+                if shutdown { "Cook" } else { "lfm3" }
+            );
+            Ok(())
+        }
+        Err(error) => Err(error).context("Cannot connect to the Cook controller"),
     }
 }
 
@@ -333,7 +338,7 @@ async fn exchange(mut stream: UnixStream, request: Request) -> Result<String> {
         BufReader::new(stream).take(64 * 1024).read_line(&mut line),
     )
     .await
-    .context("Timed out waiting for Cook; check lfm3.log and use cook stop lfm3 to cancel")??;
+    .context("Timed out waiting for Cook; check lfm3.log and use cook down lfm3 to cancel")??;
     let response: Response =
         serde_json::from_str(&line).context("Controller disconnected; check controller.log")?;
     if !response.ok {

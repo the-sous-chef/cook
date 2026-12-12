@@ -171,7 +171,7 @@ impl Fixture {
     }
 
     async fn finish(mut self) {
-        assert!(self.run("stop").await.status.success());
+        assert!(self.run("down").await.status.success());
         unsafe {
             libc::kill(self.controller.id().unwrap() as i32, libc::SIGTERM);
         }
@@ -665,8 +665,8 @@ async fn run_reports_startup_and_inference_errors_only_on_stderr() {
 #[tokio::test]
 async fn starts_once_waits_for_health_and_stops_the_process_group() {
     let fixture = Fixture::new().await;
-    assert!(fixture.run("stop").await.status.success());
-    let (first, second) = tokio::join!(fixture.run("load"), fixture.run("load"));
+    assert!(fixture.run("down").await.status.success());
+    let (first, second) = tokio::join!(fixture.run("up"), fixture.run("up"));
     assert!(
         first.status.success(),
         "{}",
@@ -681,20 +681,23 @@ async fn starts_once_waits_for_health_and_stops_the_process_group() {
     let engine = pid(&fixture.home.path().join("engine.pid"));
     let worker = pid(&fixture.home.path().join("worker.pid"));
     assert!(alive(engine) && alive(worker));
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("down").await.status.success());
     wait_for(|| !alive(engine) && !alive(worker)).await;
-    assert!(fixture.run("load").await.status.success());
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("up").await.status.success());
+    assert!(fixture.run("down").await.status.success());
 
     // Cook continues to own the API endpoint after a model is unloaded.
     assert!(TcpListener::bind(("127.0.0.1", fixture.port)).is_err());
-    assert!(fixture.run("load").await.status.success());
+    assert!(fixture.run("up").await.status.success());
     fixture.finish().await;
 }
 
 #[tokio::test]
 async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     let fixture = Fixture::new().await;
+    let invalid_stop = fixture.command("stop").output().await.unwrap();
+    assert_eq!(invalid_stop.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid_stop.stderr).contains("unexpected argument 'lfm3'"));
     // Starting Cook does not even parse a model recipe or require uv.
     let recipe = fixture.home.path().join("cookbook/lfm3.toml");
     fs::write(&recipe, "invalid recipe").unwrap();
@@ -908,7 +911,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     );
     assert!(json.stderr.is_empty());
     assert_eq!(json.stdout, raw.as_ref());
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("down").await.status.success());
     assert!(!alive(engine) && !alive(worker));
     assert!(snapshot.join("complete.json").exists());
     assert_eq!(
@@ -1184,7 +1187,7 @@ async fn concurrent_bare_start_launches_one_server_without_recipes_or_uv() {
 }
 
 #[tokio::test]
-async fn failed_start_can_retry_and_stop_cancels_pending_readiness() {
+async fn failed_start_can_retry_and_down_cancels_pending_readiness() {
     let fixture = Fixture::new().await;
     fs::write(fixture.home.path().join("fail"), "").unwrap();
     let failed = fixture.run("load").await;
@@ -1201,7 +1204,7 @@ async fn failed_start_can_retry_and_stop_cancels_pending_readiness() {
     wait_for(|| fixture.home.path().join("engine.pid").exists()).await;
     sleep(Duration::from_millis(500)).await;
     assert!(starting.try_wait().unwrap().is_none());
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("down").await.status.success());
     let cancelled = timeout(Duration::from_secs(10), starting.wait_with_output())
         .await
         .unwrap()
@@ -1229,9 +1232,9 @@ async fn runtime_setup_retries_caches_success_and_can_be_cancelled() {
     fs::remove_file(fixture.home.path().join("fail-setup")).unwrap();
     assert!(fixture.run("load").await.status.success());
     let lock = fs::read(runtime.join("uv.lock")).unwrap();
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("down").await.status.success());
     assert!(fixture.run("load").await.status.success());
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("down").await.status.success());
     // uv audits every start while reusing the lock resolved on this machine.
     assert_eq!(
         fs::read_to_string(fixture.home.path().join("syncs")).unwrap(),
@@ -1245,7 +1248,7 @@ async fn runtime_setup_retries_caches_success_and_can_be_cancelled() {
 
     fs::remove_file(runtime.join(".venv/bin/python")).unwrap();
     assert!(fixture.run("load").await.status.success());
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("down").await.status.success());
     assert!(runtime.join(".venv/bin/python").exists());
 
     fs::write(fixture.home.path().join("block-setup"), "").unwrap();
@@ -1257,7 +1260,7 @@ async fn runtime_setup_retries_caches_success_and_can_be_cancelled() {
         .unwrap();
     wait_for(|| fixture.home.path().join("setup.pid").exists()).await;
     let setup_pid = pid(&fixture.home.path().join("setup.pid"));
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("down").await.status.success());
     assert!(!starting.wait_with_output().await.unwrap().status.success());
     assert!(!alive(setup_pid));
     assert_eq!(fs::read(runtime.join("uv.lock")).unwrap(), lock);
@@ -1334,7 +1337,7 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
     assert_eq!(observed["UV_INDEX"], serde_json::Value::Null);
     assert_eq!(observed["VLLM_PLUGINS"], "metal,metal_model_metadata");
     assert_eq!(observed["VLLM_METAL_BACKEND"], "mlx");
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("down").await.status.success());
 
     recipe["model"]["id"] = "test/another-checkpoint".into();
     recipe["model"]["revision"] = "b".repeat(40).into();
@@ -1357,7 +1360,7 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
     assert!(args.contains(&snapshot.to_string_lossy().into_owned()));
     assert!(!args.contains(&"--revision".into()));
     assert!(args.contains(&r#"{"enable_thinking":true}"#.into()));
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("down").await.status.success());
     // A new tested combination belongs in the child and selects a new runtime.
     recipe["runtime"]["python"] = "3.13".into();
     for name in ["vllm", "vllm-metal"] {
@@ -1391,7 +1394,7 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
     )
     .unwrap();
     assert_eq!(versions, ["0.35.0", "0.35.0"]);
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("down").await.status.success());
     fs::remove_file(&parent_path).unwrap();
     recipe["runtime"].as_table_mut().unwrap().remove("pytorch");
     recipe["runtime"]["exclude-triton"] = false.into();
@@ -1910,7 +1913,7 @@ async fn gateway_streams_events_before_the_engine_finishes() {
         .await
         .unwrap();
     response.chunk().await.unwrap().unwrap();
-    assert!(fixture.run("stop").await.status.success());
+    assert!(fixture.run("down").await.status.success());
     let result = timeout(Duration::from_secs(2), response.bytes()).await;
     assert!(result.is_ok(), "stop left an active stream hanging");
     fixture.finish().await;
