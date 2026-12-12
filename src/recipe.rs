@@ -1,6 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -11,7 +15,60 @@ const LFM3: &str = include_str!("../cookbook/lfm3.toml");
 pub(crate) const VLLM_MODULE: &str = "vllm.entrypoints.cli.main";
 pub(crate) const VLLM_PLUGINS: &str = "metal,metal_model_metadata";
 
+/// A local recipe stem, distinct from the upstream owner/repository ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) struct ModelName(String);
+
+impl ModelName {
+    pub const LFM3: &str = "lfm3";
+
+    pub fn lfm3() -> Self {
+        Self(Self::LFM3.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ModelName {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, String> {
+        // Names become filenames on a potentially case-insensitive volume.
+        if name.len() > 128
+            || !name
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_.".contains(&c))
+            || matches!(name.as_str(), "controller" | "vllm-metal")
+        {
+            return Err(format!("Invalid local model name: {name}"));
+        }
+        Ok(Self(name))
+    }
+}
+
+impl FromStr for ModelName {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, String> {
+        name.to_owned().try_into()
+    }
+}
+
+impl fmt::Display for ModelName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 pub(crate) struct Recipe {
+    pub name: ModelName,
     project: String,
     pub model: Model,
     pub runtime: Runtime,
@@ -91,20 +148,27 @@ pub(crate) enum Api {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct Server {
-    #[serde(default)]
     max_model_len: Option<u32>,
-    #[serde(default)]
-    max_num_seqs: Option<u32>,
-    #[serde(default)]
+    max_num_seqs: u32,
     gpu_memory_utilization: Option<f64>,
     dtype: Dtype,
-    #[serde(default)]
-    thinking: Option<bool>,
-    #[serde(default)]
     reasoning_parser: Option<ReasoningParser>,
     pub startup_timeout_secs: u64,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Self {
+            max_model_len: None,
+            max_num_seqs: 1,
+            gpu_memory_utilization: None,
+            dtype: Dtype::Auto,
+            reasoning_parser: None,
+            startup_timeout_secs: 1800,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -158,12 +222,17 @@ enum PytorchIndex {
     NightlyCpu,
 }
 
-fn without_server(mut document: toml::Value) -> toml::Value {
-    document["tool"]["cook"]
-        .as_table_mut()
-        .unwrap()
-        .remove("server");
-    document
+fn take_server_settings(parent: &mut toml::Value) -> Result<toml::Table> {
+    let settings = parent
+        .get_mut("tool")
+        .and_then(|tool| tool.get_mut("cook"))
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|cook| cook.remove("server"));
+    match settings {
+        Some(toml::Value::Table(table)) => Ok(table),
+        None => Ok(toml::Table::new()),
+        Some(_) => bail!("Engine server defaults must be a table"),
+    }
 }
 
 impl Recipe {
@@ -171,56 +240,36 @@ impl Recipe {
         self.server.max_model_len
     }
 
-    pub fn load(home: &Path) -> Result<Self> {
-        let trusted: toml::Value = toml::from_str(ENGINE)?;
+    pub fn load(home: &Path, name: &ModelName) -> Result<Self> {
+        let mut parent: toml::Value = toml::from_str(ENGINE)?;
+        let mut settings = take_server_settings(&mut parent)?;
         let parent_path = home.join("cookbook/vllm-metal.toml");
-        let local_parent: toml::Value = match security::read(&parent_path)? {
-            Some(contents) => toml::from_str(&contents).context("Invalid vllm-metal.toml")?,
-            None => trusted.clone(),
-        };
-        // No arbitrary ancestry, executable, package, index, or build configuration.
-        // A local parent can override defaults, but installation is reviewed code.
-        let mut protected = local_parent.clone();
-        if let Some(cook) = protected
-            .get_mut("tool")
-            .and_then(|tool| tool.get_mut("cook"))
-            .and_then(toml::Value::as_table_mut)
-        {
-            cook.remove("server");
-        }
-        ensure!(
-            protected == without_server(trusted.clone()),
-            "vllm-metal.toml may only override [tool.cook.server]; engine sources and security settings are protected"
-        );
-        let mut parent = trusted;
-        if let Some(settings) = local_parent["tool"]["cook"].get("server") {
-            for (key, value) in settings
-                .as_table()
-                .context("Engine server defaults must be a table")?
-            {
-                parent["tool"]["cook"]["server"]
-                    .as_table_mut()
-                    .unwrap()
-                    .insert(key.clone(), value.clone());
-            }
+        if let Some(contents) = security::read(&parent_path)? {
+            let mut local: toml::Value =
+                toml::from_str(&contents).context("Invalid vllm-metal.toml")?;
+            let overrides = take_server_settings(&mut local)?;
+            ensure!(
+                local == parent,
+                "vllm-metal.toml may only override [tool.cook.server]; engine sources and security settings are protected"
+            );
+            settings.extend(overrides);
         }
 
-        let path = home.join("cookbook/lfm3.toml");
-        let contents = security::read(&path)?.unwrap_or_else(|| LFM3.into());
-        let child: ModelRecipe = toml::from_str(&contents).context("Invalid lfm3.toml")?;
+        let path = home.join("cookbook").join(format!("{name}.toml"));
+        let contents = match security::read(&path)? {
+            Some(contents) => contents,
+            None if name.as_str() == ModelName::LFM3 => LFM3.into(),
+            None => bail!("No recipe for {name}; expected {}", path.display()),
+        };
+        let child: ModelRecipe =
+            toml::from_str(&contents).with_context(|| format!("Invalid {name}.toml"))?;
         ensure!(
             child.extends == "vllm-metal.toml",
             "Only the reviewed parent vllm-metal.toml is supported"
         );
 
-        let defaults = parent["tool"]["cook"]["server"]
-            .as_table_mut()
-            .context("Engine parent must define server defaults")?;
-        for (key, value) in child.server {
-            defaults.insert(key, value);
-        }
-        let server: Server = parent["tool"]["cook"]["server"]
-            .clone()
+        settings.extend(child.server);
+        let server: Server = settings
             .try_into()
             .context("Invalid vLLM server settings")?;
         server.validate()?;
@@ -231,6 +280,7 @@ impl Recipe {
         // Only validated runtime pins enter uv; model and server settings do not.
         parent["tool"].as_table_mut().unwrap().remove("cook");
         Ok(Self {
+            name: name.clone(),
             project: toml::to_string_pretty(&parent)?,
             model: child.model,
             runtime: child.runtime,
@@ -299,7 +349,7 @@ impl Recipe {
             "--tokenizer".into(),
             snapshot.to_string_lossy().into_owned(),
             "--served-model-name".into(),
-            "lfm3".into(),
+            self.name.to_string(),
             "--uds".into(),
             socket.to_string_lossy().into_owned(),
             "--no-trust-remote-code".into(),
@@ -316,6 +366,8 @@ impl Recipe {
                 Dtype::Bfloat16 => "bfloat16",
             }
             .into(),
+            "--max-num-seqs".into(),
+            self.server.max_num_seqs.to_string(),
         ];
         for (flag, value) in [
             (
@@ -323,20 +375,10 @@ impl Recipe {
                 self.server.max_model_len.map(|value| value.to_string()),
             ),
             (
-                "--max-num-seqs",
-                self.server.max_num_seqs.map(|value| value.to_string()),
-            ),
-            (
                 "--gpu-memory-utilization",
                 self.server
                     .gpu_memory_utilization
                     .map(|value| value.to_string()),
-            ),
-            (
-                "--default-chat-template-kwargs",
-                self.server
-                    .thinking
-                    .map(|value| format!(r#"{{"enable_thinking":{value}}}"#)),
             ),
         ] {
             if let Some(value) = value {
@@ -629,8 +671,7 @@ impl Server {
             "max-model-len must be between 1 and 262144"
         );
         ensure!(
-            self.max_num_seqs
-                .is_none_or(|value| (1..=128).contains(&value)),
+            (1..=128).contains(&self.max_num_seqs),
             "max-num-seqs must be between 1 and 128"
         );
         ensure!(
@@ -651,9 +692,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn server_defaults_and_overrides_have_the_same_runtime() {
+        let home = tempfile::tempdir().unwrap();
+        let cookbook = home.path().join("cookbook");
+        security::private_dir(&cookbook).unwrap();
+        let bundled = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
+        assert_eq!(bundled.server.startup_timeout_secs, 1800);
+        assert_eq!(bundled.server.max_num_seqs, 1);
+        assert!(matches!(bundled.server.dtype, Dtype::Auto));
+
+        security::write(
+            &cookbook.join("vllm-metal.toml"),
+            &format!("{ENGINE}\n[tool.cook.server]\nstartup-timeout-secs = 120\n"),
+        )
+        .unwrap();
+        let parent = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
+        assert_eq!(parent.server.startup_timeout_secs, 120);
+        assert_eq!(parent.server.max_num_seqs, 1);
+        assert!(matches!(parent.server.dtype, Dtype::Auto));
+        assert_eq!(parent.project(), bundled.project());
+
+        let mut child: toml::Value = toml::from_str(LFM3).unwrap();
+        let server = child["server"].as_table_mut().unwrap();
+        server.insert("startup-timeout-secs".into(), 60.into());
+        server.insert("max-num-seqs".into(), 4.into());
+        server.insert("dtype".into(), "float16".into());
+        security::write(
+            &cookbook.join("lfm3.toml"),
+            &toml::to_string(&child).unwrap(),
+        )
+        .unwrap();
+        let recipe = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
+        assert_eq!(recipe.server.startup_timeout_secs, 60);
+        assert_eq!(recipe.server.max_num_seqs, 4);
+        assert!(matches!(recipe.server.dtype, Dtype::Float16));
+        assert_eq!(recipe.project(), bundled.project());
+    }
+
+    #[test]
     fn cookbook_metadata_is_optional_and_does_not_change_installation_or_launch() {
         let home = tempfile::tempdir().unwrap();
-        let baseline = Recipe::load(home.path()).unwrap();
+        let baseline = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
         security::private_dir(&home.path().join("cookbook")).unwrap();
         let path = home.path().join("cookbook/lfm3.toml");
         let mut cookbook: toml::Value = toml::from_str(LFM3).unwrap();
@@ -663,7 +742,7 @@ mod tests {
             .unwrap()
             .insert("knowledge-cutoff".into(), "2024-02-29".into());
         security::write(&path, &toml::to_string(&cookbook).unwrap()).unwrap();
-        let changed = Recipe::load(home.path()).unwrap();
+        let changed = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
         assert_eq!(
             changed.model.metadata.display_name.as_deref(),
             Some("Locally named model")
@@ -683,7 +762,7 @@ mod tests {
         );
         cookbook["model"].as_table_mut().unwrap().remove("metadata");
         security::write(&path, &toml::to_string(&cookbook).unwrap()).unwrap();
-        let missing = Recipe::load(home.path()).unwrap();
+        let missing = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
         assert!(missing.model.metadata.display_name.is_none());
         assert!(missing.model.metadata.capabilities.tools.is_none());
         assert!(missing.model.metadata.supported_apis.is_none());
@@ -734,7 +813,10 @@ mod tests {
         }
         for invalid in cases {
             security::write(&path, &toml::to_string(&invalid).unwrap()).unwrap();
-            assert!(Recipe::load(home.path()).is_err(), "{invalid}");
+            assert!(
+                Recipe::load(home.path(), &crate::ModelName::lfm3()).is_err(),
+                "{invalid}"
+            );
         }
     }
 }

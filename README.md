@@ -1,35 +1,40 @@
 # Cook
 
 Cook runs AI models from cookbooks and serves them through an authenticated
-HTTP API and CLI. Clients can use its OpenAI and Anthropic endpoints or capture
-the output of `cook run`. Cook prepares missing dependencies and reuses model
-files and inference runtimes.
+HTTP API and CLI. Clients can use its OpenAI and Anthropic endpoints or pass
+a prompt to `cook up` and capture the answer. Cook prepares missing dependencies
+and reuses model files and inference runtimes.
 
 The current implementation supports the `lfm3` text model on Apple Silicon
 with macOS 15 or later. It requires Rust with Cargo and `uv` on your `PATH`.
 
-## Generate text
+## Load a model or generate text
 
 ```sh
-cook run lfm3 "Say hello"
+cook up lfm3              # Load the model for API requests
+cook up lfm3 "Say hello"  # Load if needed and print one answer
 ```
 
-Or supply a UTF-8 prompt through stdin:
+`cook up` starts Cook if needed, downloads missing model files, prepares the
+runtime, and waits for the model to be ready. Without a prompt it prints the
+API endpoint and exits. With a prompt it prints one answer and exits. Both
+forms leave the model loaded for later requests.
+
+Use `-` as the prompt to read UTF-8 text from stdin until EOF.
 
 ```sh
-printf 'Say hello' | cook run lfm3
-cook run lfm3 < prompt.txt > response.txt
+printf 'Say hello' | cook up lfm3 -
+cook up lfm3 - < prompt.txt > response.txt
 ```
 
-`run` starts Cook if needed, downloads missing model files, prepares the runtime,
-and waits for the model to be ready. It sends one inference request, writes the
-generated text, and exits. Later calls reuse the loaded model.
+LFM3 enables thinking by default. Use `cook up lfm3 "Say hello" --thinking false`
+to turn it off for one request or `--thinking true` to enable it explicitly.
+The flag requires a prompt. See [thinking](docs/cookbook.md#thinking) for API usage.
 
-The CLI contract for clients and scripts is:
+### Using prompts in scripts
 
-- A prompt argument takes precedence over stdin. Without an argument, Cook
-  reads stdin to EOF. Missing or blank input fails before loading the model.
-- `run` never asks questions, opens a chat session, or keeps conversation history.
+- Cook reads stdin only for `-`. Empty or whitespace-only prompts fail before loading the model.
+- `up` never asks questions, opens a chat session, or keeps conversation history.
 - On success, stdout contains only the generated text, with a final newline
   added if needed. The response is buffered until generation succeeds.
 - Status, log locations, and errors go to stderr. Input, startup, and inference
@@ -73,12 +78,12 @@ checks and model listings do not keep Cook running. Cached files remain on disk.
 Set the timeout when starting or reusing a server:
 
 ```sh
-cook run lfm3 "Say hello" --ttl 10m
+cook up lfm3 "Say hello" --ttl 10m
 cook up lfm3 --ttl 1h
 cook start --ttl 0                 # Keep running until explicitly stopped
 ```
 
-`--ttl` is supported by `start`, `up`, and `run`. Values are whole seconds or use
+`start` and both forms of `up` support `--ttl`. Values are whole seconds or use
 an `s`, `m`, or `h` suffix; `0` disables expiry. An explicit
 value changes the running server's timeout. Omitting it preserves an existing
 server's setting; a new server defaults to `5m`.
@@ -101,3 +106,6 @@ cook stop           # Stop Cook and all model work
 
 Cached model files and runtimes remain on disk after stopping Cook.
 `cook search` is unavailable in this build.
+
+The [cookbook guide](docs/cookbook.md) explains how to configure a recipe.
+The [field reference](docs/cookbook-fields.md) explains each field and its default value.

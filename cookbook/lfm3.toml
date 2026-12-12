@@ -18,12 +18,12 @@ version = "0.34.0"
 wheel = "vllm_metal-0.34.0-cp312-cp312-macosx_15_0_arm64.whl"
 sha256 = "27141e0134e92358b494b3609df3a3f4be611852a9201b34ad7dbc0cbad8029f"
 
-# The upstream 0.34.0 installer replaces its core's Torch pins with this set.
+# Use stable wheels so a new Cook home does not depend on expiring nightlies.
 [runtime.pytorch]
-index = "nightly-cpu"
-torch = "2.16.0.dev20261013"
-torchvision = "0.30.0.dev20261013"
-torchaudio = "2.11.0.dev20261013"
+index = "pypi"
+torch = "2.14.0"
+torchvision = "0.29.2"
+torchaudio = "2.11.1"
 
 [model]
 id = "LiquidAI/LFM3-1.7B-MLX-4bit"
@@ -60,7 +60,5 @@ context = 262144
 
 [server]
 reasoning-parser = "qwen3"
-thinking = false
 max-model-len = 8192
-max-num-seqs = 1
 gpu-memory-utilization = 0.3

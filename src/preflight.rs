@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn installed_packages_and_plugin_registrations_are_checked() {
         let home = tempfile::tempdir().unwrap();
-        let recipe = Recipe::load(home.path()).unwrap();
+        let recipe = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
         let site = home.path().join(".venv/lib/python3.12/site-packages");
         for (name, version) in [("vllm", "0.34.0+cpu"), ("vllm-metal", "0.34.0")] {
             let dist = site.join(format!("{name}.dist-info"));

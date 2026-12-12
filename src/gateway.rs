@@ -193,7 +193,7 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
     let Some(backend) = backend else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "No model is running; use cook up lfm3",
+            "No model is running; use cook up <model>",
             anthropic,
         );
     };

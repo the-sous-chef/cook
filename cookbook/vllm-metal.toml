@@ -25,8 +25,3 @@ vllm-metal = "https://github.com/vllm-project/vllm-metal/releases/download"
 [tool.cook.target]
 os = "macos"
 arch = "aarch64"
-
-# Shared defaults. A model recipe can override these typed values.
-[tool.cook.server]
-dtype = "auto"
-startup-timeout-secs = 1800

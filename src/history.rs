@@ -116,27 +116,30 @@ impl History {
         // catalogs. The controller calls this under its lifetime lock; ordinary
         // CLI listing must not write over a running controller's use history.
         // Bad/missing recipes and snapshots never prevent server startup.
-        if self.names().iter().any(|name| name == "lfm3")
-            && let Ok(recipe) = Recipe::load(home)
-        {
-            let same_revision = self.records.lock().unwrap().iter().any(|record| {
-                record.name == "lfm3"
-                    && (record.source.is_none()
-                        || (record.source.as_deref() == Some(&recipe.model.id)
-                            && record.revision.as_deref() == Some(&recipe.model.revision)))
-            });
+        let records = self.records.lock().unwrap().clone();
+        for record in records {
+            let Ok(name) = record.name.try_into() else {
+                continue;
+            };
+            let Ok(recipe) = Recipe::load(home, &name) else {
+                continue;
+            };
+            let same_revision = record.source.is_none()
+                || (record.source.as_deref() == Some(&recipe.model.id)
+                    && record.revision.as_deref() == Some(&recipe.model.revision));
             let snapshot = home
                 .join("models")
                 .join(&recipe.model.id)
                 .join(&recipe.model.revision);
-            if same_revision && let Ok(metadata) = snapshot_metadata("lfm3", &recipe, &snapshot) {
+            if same_revision && let Ok(metadata) = snapshot_metadata(&recipe, &snapshot) {
                 self.register(metadata)?;
             }
         }
         Ok(())
     }
 
-    pub fn names(&self) -> Vec<String> {
+    #[cfg(test)]
+    fn names(&self) -> Vec<String> {
         self.records
             .lock()
             .unwrap()
@@ -178,9 +181,8 @@ impl History {
             .map(openai_model)
     }
 
-    pub fn pulled(&self, name: &str, recipe: &Recipe, snapshot: &Path) -> Result<()> {
-        ensure!(valid_name(name), "Invalid model name");
-        self.register(snapshot_metadata(name, recipe, snapshot)?)
+    pub fn pulled(&self, recipe: &Recipe, snapshot: &Path) -> Result<()> {
+        self.register(snapshot_metadata(recipe, snapshot)?)
     }
 
     fn register(&self, metadata: ModelRecord) -> Result<()> {
@@ -250,7 +252,7 @@ impl History {
     }
 }
 
-fn snapshot_metadata(name: &str, recipe: &Recipe, snapshot: &Path) -> Result<ModelRecord> {
+fn snapshot_metadata(recipe: &Recipe, snapshot: &Path) -> Result<ModelRecord> {
     let path = snapshot.join("complete.json");
     let manifest: serde_json::Value =
         serde_json::from_str(&security::read(&path)?.context("Model snapshot is incomplete")?)?;
@@ -292,7 +294,7 @@ fn snapshot_metadata(name: &str, recipe: &Recipe, snapshot: &Path) -> Result<Mod
     let effective_limit =
         |limit: Option<u32>| limit.map(|value| context.map_or(value, |context| value.min(context)));
     Ok(ModelRecord {
-        name: name.into(),
+        name: recipe.name.to_string(),
         created,
         updated,
         last_used: None,
@@ -376,7 +378,7 @@ mod tests {
     use super::*;
 
     fn snapshot(home: &Path) -> Recipe {
-        let recipe = Recipe::load(home).unwrap();
+        let recipe = Recipe::load(home, &crate::ModelName::lfm3()).unwrap();
         security::write(&home.join("complete.json"), &serde_json::json!({"model":recipe.model.id,"revision":recipe.model.revision,"files":[{"name":"model.safetensors","size":123}]}).to_string()).unwrap();
         security::write(&home.join("config.json"), r#"{"model_type":"lfm3","max_position_embeddings":262144,"quantization":{"bits":4,"group_size":64,"mode":"affine"}}"#).unwrap();
         recipe
@@ -385,12 +387,15 @@ mod tests {
     #[test]
     fn metadata_ordering_and_last_use_survive_restart_without_changing_updated() {
         let home = tempfile::tempdir().unwrap();
-        let recipe = snapshot(home.path());
+        let mut recipe = snapshot(home.path());
         let history = History::load(home.path()).unwrap();
-        history.pulled("first", &recipe, home.path()).unwrap();
-        history.pulled("second", &recipe, home.path()).unwrap();
+        recipe.name = "first".parse().unwrap();
+        history.pulled(&recipe, home.path()).unwrap();
+        recipe.name = "second".parse().unwrap();
+        history.pulled(&recipe, home.path()).unwrap();
         history.used("second").unwrap();
-        history.pulled("first", &recipe, home.path()).unwrap();
+        recipe.name = "first".parse().unwrap();
+        history.pulled(&recipe, home.path()).unwrap();
         assert_eq!(history.names(), ["second", "first"]);
         let updated = history.records.lock().unwrap()[1].updated;
         history.used("first").unwrap();
@@ -415,7 +420,7 @@ mod tests {
     #[test]
     fn legacy_lfm3_catalog_is_enriched_from_the_existing_snapshot() {
         let home = tempfile::tempdir().unwrap();
-        let recipe = Recipe::load(home.path()).unwrap();
+        let recipe = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
         let directory = home
             .path()
             .join("models")
@@ -449,7 +454,7 @@ mod tests {
     #[test]
     fn older_records_refresh_cookbook_fields_without_changing_order_or_local_history() {
         let home = tempfile::tempdir().unwrap();
-        let recipe = Recipe::load(home.path()).unwrap();
+        let recipe = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
         let directory = home
             .path()
             .join("models")
@@ -534,7 +539,8 @@ mod tests {
         let mut recipe = snapshot(home.path());
         recipe.model.metadata = Default::default();
         let history = History::load(home.path()).unwrap();
-        history.pulled("custom", &recipe, home.path()).unwrap();
+        recipe.name = "custom".parse().unwrap();
+        history.pulled(&recipe, home.path()).unwrap();
         let reloaded = History::load(home.path()).unwrap();
         let details = serde_json::to_value(reloaded.details(None)).unwrap();
         for field in [

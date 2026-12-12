@@ -13,7 +13,7 @@ mod security;
 use std::{env, path::PathBuf, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -22,6 +22,7 @@ use tokio::{
 };
 
 use lifetime::Ttl;
+use recipe::ModelName;
 
 #[derive(Parser)]
 #[command(version, about = "Run models from cookbooks. Use them anywhere.")]
@@ -32,27 +33,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Serve a model
+    /// Load a model and optionally generate one response
     #[command(aliases = ["load", "serve"])]
     Up {
-        model: Model,
+        model: ModelName,
+        /// Prompt text or - to read stdin. Omit to load without generating
+        prompt: Option<String>,
+        /// Enable or disable thinking for this request (default: model preference)
+        #[arg(long, requires = "prompt")]
+        thinking: Option<bool>,
         /// Idle timeout (default: 5m); seconds, or s/m/h suffix; 0 disables it
         #[arg(long)]
         ttl: Option<Ttl>,
     },
     /// Stop serving a model immediately
-    Down { model: Model },
+    Down { model: ModelName },
     /// Download a model
-    Pull { model: Model },
-    /// Generate a response
-    Run {
-        model: Model,
-        /// Prompt text; if omitted, read stdin to EOF without prompting
-        prompt: Option<String>,
-        /// Idle timeout (default: 5m); seconds, or s/m/h suffix; 0 disables it
-        #[arg(long)]
-        ttl: Option<Ttl>,
-    },
+    Pull { model: ModelName },
     /// List models available on this Cook server
     Models {
         /// Output the raw Cook model catalog as JSON
@@ -75,19 +72,6 @@ enum Action {
     },
     /// Stop the Cook server
     Stop,
-}
-
-#[derive(Clone, ValueEnum)]
-enum Model {
-    Lfm3,
-}
-
-impl Model {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Lfm3 => "lfm3",
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -122,8 +106,8 @@ impl Config {
         self.home.join("control.sock")
     }
 
-    fn log(&self) -> PathBuf {
-        self.home.join("lfm3.log")
+    fn log(&self, model: &ModelName) -> PathBuf {
+        self.home.join(format!("{model}.log"))
     }
 
     fn engine_socket(&self) -> PathBuf {
@@ -144,13 +128,27 @@ impl Config {
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Request {
     Ping,
-    Start { ttl: Option<Ttl> },
-    Pull,
-    // Keep the existing private control protocol for load-only requests.
-    Run,
-    Load { ttl: Option<Ttl> },
-    StopModel,
+    Start {
+        ttl: Option<Ttl>,
+    },
+    Model {
+        model: ModelName,
+        action: ModelAction,
+    },
     Shutdown,
+}
+
+// Older controllers exchanged the action alone and served only LFM3.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum ModelAction {
+    Pull,
+    #[serde(rename = "run")]
+    LegacyLoad,
+    Load {
+        ttl: Option<Ttl>,
+    },
+    StopModel,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -186,34 +184,51 @@ async fn run() -> Result<()> {
                 Some(_) => Request::Start { ttl },
                 None => Request::Ping,
             };
-            println!("{}", exchange(stream, request).await?);
+            println!("{}", exchange(&config, stream, request).await?);
             Ok(())
         }
         Action::Models { json } => models::list(&config, json).await,
-        Action::Pull { .. } => {
-            println!("{}", prepare_model(&config, true, None).await?);
+        Action::Pull { model } => {
+            println!(
+                "{}",
+                prepare_model(&config, &model, ModelAction::Pull).await?
+            );
             Ok(())
         }
-        Action::Up { ttl, .. } => {
-            println!("{}", prepare_model(&config, false, ttl).await?);
-            Ok(())
+        Action::Up {
+            model,
+            prompt,
+            thinking,
+            ttl,
+        } => {
+            let prompt = prompt.map(inference::read_prompt).transpose()?;
+            let ready = prepare_model(&config, &model, ModelAction::Load { ttl }).await?;
+            if let Some(prompt) = prompt {
+                eprintln!("{ready}");
+                inference::generate(&config, model.as_str(), &prompt, thinking, ttl).await
+            } else {
+                println!("{ready}");
+                Ok(())
+            }
         }
-        Action::Run { model, prompt, ttl } => {
-            let prompt = inference::read_prompt(prompt)?;
-            eprintln!("{}", prepare_model(&config, false, ttl).await?);
-            inference::run(&config, model.name(), &prompt, ttl).await
-        }
-        Action::Down { .. } => stop(&config, Request::StopModel).await,
+        Action::Down { model } => stop(&config, Some(model)).await,
         Action::Search { .. } => bail!("Cookbook search is not available yet"),
-        Action::Stop => stop(&config, Request::Shutdown).await,
+        Action::Stop => stop(&config, None).await,
     }
 }
 
-async fn stop(config: &Config, request: Request) -> Result<()> {
-    let shutdown = matches!(request, Request::Shutdown);
+async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
     match UnixStream::connect(config.socket()).await {
         Ok(stream) => {
-            let message = exchange(stream, request).await?;
+            let shutdown = model.is_none();
+            let request = match model {
+                Some(model) => Request::Model {
+                    model,
+                    action: ModelAction::StopModel,
+                },
+                None => Request::Shutdown,
+            };
+            let message = exchange(config, stream, request).await?;
             println!("{message}");
             if shutdown {
                 timeout(Duration::from_secs(15), async {
@@ -234,7 +249,7 @@ async fn stop(config: &Config, request: Request) -> Result<()> {
         {
             println!(
                 "{} is already stopped",
-                if shutdown { "Cook" } else { "lfm3" }
+                model.as_ref().map_or("Cook", ModelName::as_str)
             );
             Ok(())
         }
@@ -242,26 +257,25 @@ async fn stop(config: &Config, request: Request) -> Result<()> {
     }
 }
 
-async fn prepare_model(config: &Config, pull: bool, ttl: Option<Ttl>) -> Result<String> {
-    let recipe = recipe::Recipe::load(&config.home)?;
+async fn prepare_model(config: &Config, model: &ModelName, action: ModelAction) -> Result<String> {
+    let recipe = recipe::Recipe::load(&config.home, model)?;
+    let pull = matches!(action, ModelAction::Pull);
     if !pull {
         recipe.check_platform()?;
     }
     eprintln!(
-        "{} lfm3; missing files will be downloaded.",
+        "{} {model}; missing files will be downloaded.",
         if pull { "Pulling" } else { "Loading" }
     );
-    eprintln!("Logs: {}", config.log().display());
+    eprintln!("Logs: {}", config.log(model).display());
     eprintln!("API key: {}", config.home.join("api-key").display());
     let stream = connect_or_launch(config).await?;
     exchange(
+        config,
         stream,
-        if pull {
-            Request::Pull
-        } else if ttl.is_some() {
-            Request::Load { ttl }
-        } else {
-            Request::Run
+        Request::Model {
+            model: model.clone(),
+            action,
         },
     )
     .await
@@ -324,12 +338,12 @@ async fn connect_or_launch(config: &Config) -> Result<UnixStream> {
     }
 }
 
-async fn exchange(mut stream: UnixStream, request: Request) -> Result<String> {
+async fn send_request(mut stream: UnixStream, request: &impl Serialize) -> Result<Response> {
     anyhow::ensure!(
         stream.peer_cred()?.uid() == unsafe { libc::geteuid() },
         "Controller belongs to another user"
     );
-    let mut bytes = serde_json::to_vec(&request)?;
+    let mut bytes = serde_json::to_vec(request)?;
     bytes.push(b'\n');
     stream.write_all(&bytes).await?;
     let mut line = String::new();
@@ -338,14 +352,40 @@ async fn exchange(mut stream: UnixStream, request: Request) -> Result<String> {
         BufReader::new(stream).take(64 * 1024).read_line(&mut line),
     )
     .await
-    .context("Timed out waiting for Cook; check lfm3.log and use cook down lfm3 to cancel")??;
-    let response: Response =
-        serde_json::from_str(&line).context("Controller disconnected; check controller.log")?;
+    .context("Timed out waiting for Cook; check the log and use cook down <model> to cancel")??;
+    serde_json::from_str(&line).context("Controller disconnected; check controller.log")
+}
+
+async fn exchange(config: &Config, stream: UnixStream, request: Request) -> Result<String> {
+    let mut response = send_request(stream, &request).await?;
+    // Retry only an explicit protocol rejection. Never send an unnamed request
+    // for a different model, even if the old server already has LFM3 loaded.
+    if !response.ok
+        && response
+            .message
+            .starts_with("Invalid control request: unknown variant `model`")
+        && let Request::Model { model, action } = &request
+    {
+        if model.as_str() != ModelName::LFM3 {
+            bail!("The running Cook server only supports LFM3. Run `cook stop`, then retry");
+        }
+        let legacy = match action {
+            ModelAction::Load { ttl: None } => ModelAction::LegacyLoad,
+            other => *other,
+        };
+        response = send_request(UnixStream::connect(config.socket()).await?, &legacy).await?;
+    }
     if !response.ok {
-        if matches!(request, Request::Start { .. } | Request::Load { .. })
-            && response
-                .message
-                .starts_with("Invalid control request: unknown variant ")
+        if matches!(
+            request,
+            Request::Start { .. }
+                | Request::Model {
+                    action: ModelAction::Load { ttl: Some(_) },
+                    ..
+                }
+        ) && response
+            .message
+            .starts_with("Invalid control request: unknown variant ")
         {
             bail!(
                 "The running Cook server does not support --ttl. Run `cook stop`, then retry to start the updated server"

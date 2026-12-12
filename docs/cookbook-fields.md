@@ -1,0 +1,267 @@
+# Cookbook field reference
+
+A cookbook contains recipes for Cook. A recipe tells Cook which model to
+download, which software to install, and how to run the model.
+
+Cook uses two TOML files for LFM3.
+
+| File | Purpose |
+| --- | --- |
+| [`lfm3.toml`](../cookbook/lfm3.toml) | The model recipe selects the model and the software versions. It also sets limits for the server. |
+| [`vllm-metal.toml`](../cookbook/vllm-metal.toml) | The parent file defines the engine, the platform, and the package sources. It can also set server defaults. |
+
+In TOML, a heading such as `[server]` starts a section. Each field has a name
+and a value. Cook rejects unknown fields.
+
+## Which section do I need?
+
+| Task | Section in the model recipe |
+| --- | --- |
+| Select the parent file | [`extends` before the first section](#parent-file) |
+| Select the model files | [`[model]`](#model-files) |
+| Change the context, memory use, or startup timeout | [`[server]`](#server-settings) |
+| Select Python and the engine packages | [`[runtime]`](#runtime) |
+| Describe the model in the catalog | [`[model.metadata]`](#model-metadata) |
+
+## Parent file
+
+The required field `extends` selects the parent file. Cook accepts only
+`"vllm-metal.toml"`.
+
+```toml
+extends = "vllm-metal.toml"
+```
+
+Cook reads local files from `COOK_HOME/cookbook/`. The default location is
+`~/Library/Application Support/Cook/cookbook/`.
+
+- A local `lfm3.toml` replaces the entire model recipe. A file with only a
+  `[server]` section is incomplete.
+- A local `vllm-metal.toml` can change only `[tool.cook.server]`. All
+  [other sections](#protected-parent-fields) must match the parent file that
+  comes with Cook.
+
+For each server field, Cook uses the first value it finds in this list.
+
+1. `[server]` in the selected model recipe
+2. `[tool.cook.server]` in the local parent file
+3. The [default value](#server-settings) for the field
+
+For example, Cook uses `max-num-seqs = 1` by default. If the local parent
+sets `max-num-seqs = 4`, Cook uses `4`. If the model recipe sets
+`max-num-seqs = 2`, Cook uses `2`.
+
+## Model files
+
+The `[model]` section requires both fields.
+
+| Field | Meaning | Required format |
+| --- | --- | --- |
+| `id` | The Hugging Face repository that contains the model files. | `"owner/repository"`, such as `"LiquidAI/LFM3-1.7B-MLX-4bit"` |
+| `revision` | The exact version of the files in that repository. | A commit ID with 40 hexadecimal characters. Cook rejects branch names such as `"main"`. |
+
+The recipe filename sets the [local name](cookbook.md#local-overrides).
+For example, `cook up small` reads `small.toml` and serves the checkpoint
+as `small`. Cook currently accepts only models with the LFM3 text architecture.
+
+## Server settings
+
+All fields in `[server]` are optional in the model recipe. The parent file
+accepts the same fields in `[tool.cook.server]`.
+
+This example shows the complete `[server]` section of the LFM3 recipe.
+
+```toml
+[server]
+reasoning-parser = "qwen3"
+max-model-len = 8192
+gpu-memory-utilization = 0.3
+```
+
+A token is a unit of text, such as a word or part of a word. For a single
+answer, the input tokens and the answer tokens form one sequence.
+
+| Field | Meaning | Accepted values | Default |
+| --- | --- | --- | --- |
+| `max-model-len` | The maximum number of tokens in one sequence. The input and the response share this limit. | Integer from `1` to `262144` | vLLM selects the limit. |
+| `max-num-seqs` | The maximum number of sequences that vLLM can process in one step. At `1`, other sequences wait. | Integer from `1` to `128` | Cook sets `1`. |
+| `gpu-memory-utilization` | The fraction of GPU memory that vLLM plans to use for the model and its cache. For example, `0.3` means 30%. | Greater than `0` and at most `0.9` | vLLM selects the fraction. |
+| `dtype` | The number format that vLLM uses for model weights and calculations. | `"auto"`, `"float16"`, or `"bfloat16"` | Cook sets `"auto"`. This lets vLLM choose the format. |
+| `reasoning-parser` | The parser separates the reasoning text from the answer. | `"qwen3"` | Cook selects no parser. |
+| `startup-timeout-secs` | The time limit for Cook to prepare the software, download the model, and wait for the engine. | Integer from `1` to `1800` seconds | Cook allows 1800 seconds (30 minutes). |
+
+The startup timeout also applies to `cook pull`. The [idle timeout](cookbook.md#idle-timeout)
+controls how long Cook stays active after the last request.
+
+The `thinking` option applies to one request. Cook rejects `thinking` in a
+recipe. The LFM3 chat template enables thinking by default.
+[The CLI and API examples](cookbook.md#thinking) show how to change this option.
+
+### Change a server setting
+
+1. If you have no local recipe, copy [`lfm3.toml`](../cookbook/lfm3.toml) to `COOK_HOME/cookbook/`.
+2. Open the local `lfm3.toml` file.
+3. In `[server]`, change `max-model-len = 8192` to `max-model-len = 4096`.
+4. Save the file.
+5. If the model is active, run `cook down lfm3`.
+6. Run `cook up lfm3`.
+7. Run `cook models --json`.
+8. Make sure that `context_length` for `lfm3` is `4096`.
+
+## Runtime
+
+The runtime is the Python environment that runs the engine. Cook uses
+`uv` to install Python and the packages. A change to a server field does
+not require a new runtime.
+
+### Python and macOS
+
+The `[runtime]` section contains these fields.
+
+| Field | Meaning | Accepted values |
+| --- | --- | --- |
+| `python` | The version of Python that the engine uses. | Required. `"3.12"` or `"3.13"`. |
+| `minimum-macos` | The oldest major version of macOS that can run this recipe. | Required. Integer from `11` to `99`. Both engine packages must support this version. |
+| `exclude-triton` | If the value is `true`, `uv` skips the Triton package. The vLLM release for LFM3 lists Triton files that work only on Linux. | Optional. `true` or `false`. The default is `false`. |
+
+### Engine packages
+
+The recipe requires `[runtime.vllm]` and `[runtime.vllm-metal]`. The first
+section selects vLLM. The second section selects the Metal plugin for
+Apple Silicon.
+
+A wheel is a Python package file. Each section requires all three fields.
+
+| Field | Meaning | Required format |
+| --- | --- | --- |
+| `version` | The exact package release. | A string in the format `"major.minor.patch"`, such as `"0.34.0"`. |
+| `wheel` | The name of the wheel for this release. | A macOS Arm64 filename that ends in `.whl`. Cook rejects paths and URLs. |
+| `sha256` | The SHA-256 hash that `uv` uses to check the wheel. | A string with 64 hexadecimal characters. |
+
+Cook builds each download URL from the parent file, the package version,
+and the wheel name. The vLLM wheel must be the CPU build. The Metal wheel
+must match the Python version. For example, `cp312` identifies Python 3.12.
+
+### PyTorch packages
+
+The optional `[runtime.pytorch]` section sets exact versions for three
+packages. Without this section, `uv` uses the requirements from the engine
+packages. If the section exists, Cook requires all four fields.
+
+| Field | Meaning |
+| --- | --- |
+| `index` | The source for these three packages. Cook accepts `"pypi"` or `"nightly-cpu"`. |
+| `torch` | The exact version of the main PyTorch package. |
+| `torchvision` | The exact version of the PyTorch package for images. |
+| `torchaudio` | The exact version of the PyTorch package for audio. |
+
+Each version is a string, such as `"2.14.0"`. The
+`"nightly-cpu"` source applies only to these three packages.
+
+## Model metadata
+
+Metadata describes the model in `cook models --json` and `GET /models`.
+Metadata does not change how Cook installs or runs the model.
+
+All metadata fields are optional. Cook reports an unknown value as JSON
+`null`. TOML has no `null` value.
+
+### Model details
+
+The `[model.metadata]` section describes the model and its APIs.
+
+| Field | Meaning | Example |
+| --- | --- | --- |
+| `display-name` | The model name in the catalog. | `"LFM3-1.7B"` |
+| `family` | The group of related models. | `"lfm"` |
+| `lab` | The organization that created the model. | `"Liquid AI"` |
+| `license` | The name or ID of the model license. | `"LFM Open License v1.0"` |
+| `release-date` | The date when the publisher released the model. | `"2026-10-27"` |
+| `knowledge-cutoff` | The last date that the training data covers. | LFM3 has no published date. |
+| `supported-apis` | The APIs that this recipe supports. | `["chat-completions", "messages"]` |
+
+Names and license text must contain 1 to 256 bytes. Cook rejects blank
+text and control characters. Dates use the string format `"YYYY-MM-DD"`.
+
+The API list must contain at least one name. Cook accepts each name only once.
+
+| API name | Request path |
+| --- | --- |
+| `"completions"` | `/v1/completions` |
+| `"chat-completions"` | `/v1/chat/completions` |
+| `"responses"` | `/v1/responses` |
+| `"messages"` | `/v1/messages` |
+
+### Input and output types
+
+The `[model.metadata.modalities]` section describes the types of data
+that the model accepts and returns. Each list can contain 1 to 32 names.
+
+| Field | Meaning | LFM3 value |
+| --- | --- | --- |
+| `input` | The types of data that the model accepts. | `["text"]` |
+| `output` | The types of data that the model returns. | `["text"]` |
+
+### Capabilities
+
+Each field in `[model.metadata.capabilities]` describes one feature.
+`true` means that the recipe supports the feature. `false` means that the
+recipe lacks support. An absent field means that support is unknown.
+
+| Field | What the recipe supports if the value is `true` |
+| --- | --- |
+| `tools` | The model can request a tool call. |
+| `structured-output` | The model can return data in a format that the request specifies. |
+| `reasoning` | The model can produce reasoning text before the answer. |
+| `temperature` | The caller can control how much randomness the model uses to select the next token. |
+| `top-p` | The caller can set a probability threshold. The model considers the most likely tokens until their combined probability reaches this threshold. |
+| `top-k` | The caller can set how many of the most likely tokens the model considers. |
+
+For example, the LFM3 recipe sets `tools = false` because it has no tool
+parser. The recipe omits `structured-output` because support is unknown.
+
+### Token limits
+
+The `[model.metadata.limits]` section describes the limits that the
+publisher specifies. Each value must be a positive integer.
+
+| Field | Meaning |
+| --- | --- |
+| `context` | The maximum number of input and output tokens together. |
+| `input` | The maximum number of input tokens. |
+| `output` | The maximum number of tokens in the response. |
+
+If the recipe specifies `context`, neither `input` nor `output` can exceed
+that value. Cook leaves unknown input and output limits at `null`.
+
+The LFM3 catalog shows two different context limits.
+
+| Catalog field | LFM3 value | Source |
+| --- | --- | --- |
+| `limits.model_context` | `262144` | The `context` field in `[model.metadata.limits]` gives the model maximum. |
+| `limits.context` and `context_length` | `8192` | The `max-model-len` field in `[server]` gives the server limit. |
+
+If both files omit `max-model-len`, Cook reads `max_position_embeddings`
+from `config.json` for the catalog. For each known input or output limit,
+the catalog shows the smaller of that limit and the server limit.
+
+## Protected parent fields
+
+Cook rejects changes to these fields in a local parent file. The
+[server settings](#server-settings) are the only fields that you can change
+in that file.
+
+| Section | Field | Meaning |
+| --- | --- | --- |
+| `[project]` | `name` | The name of the local `uv` project. |
+| `[project]` | `version` | The version of the local project. The engine packages have separate versions. |
+| `[tool.uv]` | `package` | With `false`, `uv` installs only the dependencies of the project. |
+| `[tool.uv]` | `environments` | The platforms for which `uv` selects dependencies. Cook specifies macOS on Apple Silicon. |
+| `[[tool.uv.index]]` | `name` | The name of the package index, `"pypi"`. |
+| `[[tool.uv.index]]` | `url` | The address of the package index. |
+| `[[tool.uv.index]]` | `default` | The value `true` makes PyPI the default package index. |
+| `[tool.cook]` | `engine` | The engine name, `"vllm-metal"`. |
+| `[tool.cook.sources]` | `vllm` | The base URL for vLLM releases. |
+| `[tool.cook.sources]` | `vllm-metal` | The base URL for Metal plugin releases. |
+| `[tool.cook.target]` | `os` | The operating system, `"macos"`. |
+| `[tool.cook.target]` | `arch` | The processor architecture, `"aarch64"`. |

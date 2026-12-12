@@ -20,29 +20,29 @@ use crate::{
 
 pub(crate) async fn run(
     config: Config,
+    recipe: &Recipe,
     cancel: CancellationToken,
     phase: &watch::Sender<Phase>,
     backend: &watch::Sender<Option<Backend>>,
     history: &History,
 ) -> Result<()> {
-    let recipe = Recipe::load(&config.home)?;
     recipe.check_platform()?;
     let deadline = Instant::now() + Duration::from_secs(recipe.server.startup_timeout_secs);
     let runtime = recipe.runtime_dir(&config.home);
-    prepare(&config, &recipe, &runtime, &cancel, deadline).await?;
-    preflight::runtime(&recipe, &runtime)?;
-    let log = config.log();
+    prepare(&config, recipe, &runtime, &cancel, deadline).await?;
+    preflight::runtime(recipe, &runtime)?;
+    let log = config.log(&recipe.name);
     let snapshot = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        result = timeout_at(deadline, artifacts::acquire(&recipe, &config.home, &log)) => result.context("Model acquisition timed out")??,
+        result = timeout_at(deadline, artifacts::acquire(recipe, &config.home, &log)) => result.context("Model acquisition timed out")??,
     };
     if cancel.is_cancelled() {
         return Ok(());
     }
-    history.pulled("lfm3", &recipe, &snapshot)?;
+    history.pulled(recipe, &snapshot)?;
     let socket = EngineSocket::new(&config.engine_socket())?;
     let engine_key = security::random_key()?;
-    let engine = Backend::new(&socket.0, engine_key.clone(), "lfm3")?;
+    let engine = Backend::new(&socket.0, engine_key.clone(), recipe.name.as_str())?;
     let mut command = security::command(runtime.join(".venv/bin/python"));
     command
         .args(recipe.arguments(&socket.0, &snapshot))
@@ -60,7 +60,7 @@ pub(crate) async fn run(
         .env_remove("HF_TOKEN")
         .env_remove("HUGGING_FACE_HUB_TOKEN")
         .current_dir(&runtime);
-    let mut process = Process::spawn(command, &config.log())?;
+    let mut process = Process::spawn(command, &log)?;
     let mut tick = interval(Duration::from_millis(500));
     let mut ready = false;
     let outcome = loop {
@@ -149,7 +149,7 @@ async fn prepare(
         .env_remove("HUGGING_FACE_HUB_TOKEN")
         .env_remove("VIRTUAL_ENV")
         .current_dir(runtime);
-    install_command(command, &config.log(), cancel, deadline).await?;
+    install_command(command, &config.log(&recipe.name), cancel, deadline).await?;
     anyhow::ensure!(
         runtime.join(".venv/bin/python").exists(),
         "uv did not create the runtime's Python executable"

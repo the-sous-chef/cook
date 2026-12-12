@@ -1,10 +1,14 @@
 # Cookbook entries
 
+The [cookbook field reference](cookbook-fields.md) explains each field.
+It also shows [how to change a server setting](cookbook-fields.md#change-a-server-setting).
+
 `cook start` starts the Rust server at `http://127.0.0.1:3500` without selecting,
 downloading, or loading a model. Use `cook pull lfm3` to acquire model files only,
 or `cook up lfm3` to acquire files, prepare the runtime, and load inference.
-`cook run lfm3 "prompt"` also loads the model if needed, then generates one
-text response and exits. These model commands start Cook automatically if needed.
+Add a prompt with `cook up lfm3 "Say hello"` to generate one text response.
+Use `cook up lfm3 -` to read the prompt from stdin. These model commands
+start Cook automatically if needed.
 `cook down lfm3` unloads inference; `cook stop` stops the server and all model work.
 
 [vllm-metal.toml](../cookbook/vllm-metal.toml) contains the reusable Apple
@@ -16,8 +20,8 @@ runtime and model combination.
 | Engine identity and Apple Silicon target | Python version and minimum macOS version |
 | Approved vLLM and vLLM-Metal release origins | Exact release versions, wheel filenames, and SHA-256 hashes |
 | Default PyPI index and isolated uv project | Optional PyTorch version overrides and approved index selection |
-| General operational defaults: automatic dtype and startup timeout | Release-specific workarounds such as the Triton exclusion |
-| Known vLLM execution handler and security boundary | Model revision, context, concurrency, memory use, thinking, and reasoning parser |
+| Optional server defaults | Release-specific workarounds such as the Triton exclusion |
+| Known vLLM execution handler and security boundary | Model revision, context, memory use, and reasoning parser |
 | | Model identity, license, dates, modalities, capabilities, limits, and supported APIs |
 
 The parent's `project.version` is virtual uv project metadata, not an engine
@@ -48,32 +52,47 @@ update; incompatible installations fail rather than falling back silently.
 
 ## Local overrides
 
-Cook loads a local `COOK_HOME/cookbook/lfm3.toml` when present, otherwise the
-bundled entry. `COOK_HOME` defaults to `~/Library/Application Support/Cook`.
+Cook looks for `COOK_HOME/cookbook/<model>.toml`. Only `lfm3` has a bundled
+recipe to use when the local file is missing. `COOK_HOME` defaults to
+`~/Library/Application Support/Cook`.
 
 ```sh
 mkdir -p "$HOME/Library/Application Support/Cook/cookbook"
 cp cookbook/lfm3.toml "$HOME/Library/Application Support/Cook/cookbook/lfm3.toml"
 ```
 
-Edit that file's runtime pins or serving settings, then stop and start the
-model. A local copy of `vllm-metal.toml` can override `[tool.cook.server]`
-defaults; its engine identity and source policy must match the bundled parent.
-Server precedence is bundled defaults, local parent defaults, then the child.
+Edit the runtime versions or server settings in the local file.
+Then restart the model.
+
+To keep a second configuration, save a complete LFM3 recipe as `small.toml`
+in the same directory. Use `cook down lfm3` before `cook up small`. Cook
+loads one model at a time. Use `small` as the API model name and look for
+`small.log` in the Cook home. The catalog keeps a separate entry for each
+name, even when two recipes share the same weights and runtime.
+
+Names start with a lowercase ASCII letter or digit and can contain up to 128
+lowercase letters, digits, periods, hyphens, and underscores. Cook reserves
+`controller` for its log and `vllm-metal` for the parent recipe.
+
+All server fields are optional. Cook uses the value in the model recipe
+first. If the recipe omits the field, Cook checks `[tool.cook.server]`
+in the local parent file. All other sections of the local parent file must
+match the parent file that comes with Cook.
 
 | Server setting | Accepted values |
 | --- | --- |
 | `max-model-len` | 1–262144 tokens |
-| `max-num-seqs` | 1–128 |
+| `max-num-seqs` | 1–128 sequences per step. Cook defaults to 1. |
 | `gpu-memory-utilization` | Greater than 0 and at most 0.9 |
-| `dtype` | `auto`, `float16`, or `bfloat16` |
-| `thinking` | `true` or `false` |
+| `dtype` | Cook defaults to `auto`. This lets vLLM choose the number format. Other options are `float16` and `bfloat16`. |
 | `reasoning-parser` | Built-in `qwen3` parser |
-| `startup-timeout-secs` | 1–1800 seconds |
+| `startup-timeout-secs` | Optional, 1–1800 seconds. Cook defaults to 1800 seconds. |
 
-Context, concurrency, memory, and thinking settings are optional. When absent
-from both parent and child, Cook leaves them to vLLM or the model's defaults.
-LFM3 declares its conservative settings explicitly in its child recipe.
+The LFM3 recipe sets the context and memory limits. If both files omit
+either limit, vLLM selects that limit.
+
+The startup timeout covers runtime preparation, model download, and the wait
+for the engine to become ready. It also applies to a standalone `cook pull`.
 
 ## Model metadata
 
@@ -104,8 +123,8 @@ Capabilities and API names describe the selected serving configuration. They do
 not enable features, change routes, install packages, or add engine arguments.
 LFM3 advertises tools, but the bundled recipe declares `tools = false` because it
 does not configure a tool parser. Structured output remains unknown until verified
-for this combination. `reasoning = true` describes support; `[server].thinking`
-sets the default generation preference.
+for this combination. `reasoning = true` describes support. The caller controls
+thinking [per request](#thinking).
 
 Cook exposes the configured context as `limits.context` and the cookbook's model
 maximum as `limits.model_context`. Declared input/output caps are bounded by the
@@ -125,7 +144,7 @@ managed Python environment. Later starts use `uv sync --locked`. Recipes with
 the same runtime requirements share an environment. Model acquisition is a
 separate Rust operation owned by Cook.
 
-The current CLI supports `lfm3` and the built-in LFM3 text architecture. Cook
+The current engine handler supports the LFM3 text architecture. Cook
 validates checkpoint metadata before startup and checks the engine's versions
 and plugin registrations. It runs the known vLLM module with isolated Python,
 safetensors loading, and remote code loading disabled.
@@ -143,7 +162,7 @@ and does not acquire Python model files or pickle weights.
 Cook reuses compatible artifacts from the existing Hugging Face cache where
 possible, using hard links to resolved regular files on the same filesystem.
 Otherwise it downloads them directly in Rust. Download credentials such as
-`HF_TOKEN` are used only during acquisition. Progress is recorded in `lfm3.log`.
+`HF_TOKEN` are used only during acquisition. Progress is recorded in `<model>.log`.
 
 Downloads go through temporary files and are renamed only after completion.
 A `complete.json` manifest records model identity, revision, filenames, and
@@ -275,6 +294,25 @@ modules or middleware to the prepared runtime.
 The default Cook port is 3500. Set `COOK_PORT` when starting the Cook server to
 use a different port. Changing it requires restarting the server.
 
+## Thinking
+
+Use `cook up lfm3 "Say hello" --thinking false` to disable thinking for one
+request or `--thinking true` to enable it. The flag requires a prompt.
+When omitted, Cook leaves the choice
+to the chat template. The bundled LFM3 revision enables thinking by default.
+Remove `thinking` from older local recipes before loading them.
+
+API clients can set `chat_template_kwargs.enable_thinking` in the request body
+for `/v1/chat/completions`. This example disables thinking with the OpenAI client.
+
+```python
+response = client.chat.completions.create(
+    model="lfm3",
+    messages=[{"role": "user", "content": "Say hello"}],
+    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+)
+```
+
 ## Idle timeout
 
 Cook and its model processes shut down after five idle minutes by default.
@@ -283,7 +321,7 @@ prevent expiry. The full idle interval starts when the last active operation
 finishes, including a streamed response completing or its client disconnecting.
 Health checks and model listings do not reset the timer.
 
-Use `--ttl` with `cook start`, `cook up`, or `cook run` to
+Use `--ttl` with `cook start` or `cook up` to
 configure the timeout. API clients can override it on an authenticated inference
 request without changing the OpenAI or Anthropic request body:
 
@@ -305,4 +343,4 @@ idle timeout. Omitting the value retains that setting; restarting Cook resets it
 to five minutes unless an explicit startup value is supplied. TTL headers on
 health and model-listing requests are ignored. Cook removes the header before
 forwarding inference to the engine. Cached models and runtimes survive expiry;
-a later `cook run` or `cook up` starts Cook again as needed.
+a later `cook up` starts Cook again as needed.

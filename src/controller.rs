@@ -13,7 +13,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Config, Request, Response, artifacts,
+    Config, ModelAction, ModelName, Request, Response, artifacts,
     gateway::{Backend, Gateway},
     history::History,
     lifetime::{Lifetime, Ttl},
@@ -30,6 +30,7 @@ pub(crate) enum Phase {
 }
 
 struct Instance {
+    model: ModelName,
     cancel: CancellationToken,
     task: JoinHandle<()>,
     phase: watch::Receiver<Phase>,
@@ -121,7 +122,7 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
     shutdown.cancel();
     handlers.abort_all();
     while handlers.join_next().await.is_some() {}
-    stop(&state).await;
+    stop(&state, None).await;
     if !api.is_finished() && timeout(Duration::from_secs(5), &mut api).await.is_err() {
         api.abort();
         let _ = api.await;
@@ -148,9 +149,23 @@ async fn handle(
         BufReader::new(read).take(1024).read_line(&mut line),
     )
     .await??;
-    let request = serde_json::from_str::<Request>(&line);
+    let request = serde_json::from_str::<Request>(&line).or_else(|error| {
+        // Pre-selection clients sent just the LFM3 action.
+        serde_json::from_str::<ModelAction>(&line)
+            .map(|action| Request::Model {
+                model: ModelName::lfm3(),
+                action,
+            })
+            .map_err(|_| error)
+    });
     let ttl = match &request {
-        Ok(Request::Start { ttl } | Request::Load { ttl }) => *ttl,
+        Ok(
+            Request::Start { ttl }
+            | Request::Model {
+                action: ModelAction::Load { ttl },
+                ..
+            },
+        ) => *ttl,
         _ => None,
     };
     let _activity = if request.is_ok() {
@@ -163,18 +178,22 @@ async fn handle(
         Ok(Request::Ping | Request::Start { .. }) => {
             Ok(format!("Cook is running at {}", config.endpoint()))
         }
-        Ok(Request::Pull) => work(config, &state, false).await,
-        Ok(Request::Run | Request::Load { .. }) => work(config, &state, true).await,
-        Ok(Request::StopModel) => {
-            let active = stop(&state).await;
+        Ok(Request::Model {
+            model,
+            action: ModelAction::StopModel,
+        }) => {
+            let active = stop(&state, Some(&model)).await;
             Ok(if active {
-                "Stopped lfm3".into()
+                format!("Stopped {model}")
             } else {
-                "lfm3 is already stopped".into()
+                format!("{model} is already stopped")
             })
         }
+        Ok(Request::Model { model, action }) => {
+            work(config, &state, model, !matches!(action, ModelAction::Pull)).await
+        }
         Ok(Request::Shutdown) => {
-            stop(&state).await;
+            stop(&state, None).await;
             Ok("Stopped Cook".into())
         }
         Err(error) => Err(error).context("Invalid control request"),
@@ -196,7 +215,7 @@ async fn handle(
     Ok(())
 }
 
-async fn work(config: Config, state: &State, run: bool) -> Result<String> {
+async fn work(config: Config, state: &State, model: ModelName, run: bool) -> Result<String> {
     let slot = if run { &state.running } else { &state.pulling };
     let mut phase = {
         let mut slot = slot.lock().await;
@@ -205,7 +224,18 @@ async fn work(config: Config, state: &State, run: bool) -> Result<String> {
         {
             let _ = previous.task.await;
         }
-        if slot.is_none() {
+        if let Some(job) = slot.as_ref() {
+            anyhow::ensure!(
+                job.model == model,
+                "Cook is already {} {}. Use `cook down {}` before {} {model}",
+                if run { "serving" } else { "pulling" },
+                job.model,
+                job.model,
+                if run { "loading" } else { "pulling" },
+            );
+            job.phase.clone()
+        } else {
+            let recipe = Recipe::load(&config.home, &model)?;
             let cancel = CancellationToken::new();
             let (sender, receiver) = watch::channel(Phase::Starting);
             let worker_cancel = cancel.clone();
@@ -214,16 +244,25 @@ async fn work(config: Config, state: &State, run: bool) -> Result<String> {
             let history = state.history.clone();
             let task = tokio::spawn(async move {
                 let result = if run {
-                    model::run(worker_config, worker_cancel, &sender, &backend, &history).await
+                    model::run(
+                        worker_config,
+                        &recipe,
+                        worker_cancel,
+                        &sender,
+                        &backend,
+                        &history,
+                    )
+                    .await
                 } else {
-                    pull(&worker_config, &worker_cancel, &history).await
+                    pull(&worker_config, &recipe, &worker_cancel, &history).await
                 };
                 match result {
                     Ok(()) if !run => {
                         sender.send_replace(Phase::Ready);
                     }
                     Ok(()) => {
-                        sender.send_replace(Phase::Finished("lfm3 was stopped".into()));
+                        sender
+                            .send_replace(Phase::Finished(format!("{} was stopped", recipe.name)));
                     }
                     Err(error) => {
                         sender.send_replace(Phase::Finished(format!("{error:#}")));
@@ -231,59 +270,71 @@ async fn work(config: Config, state: &State, run: bool) -> Result<String> {
                 }
             });
             *slot = Some(Instance {
+                model: model.clone(),
                 cancel,
                 task,
-                phase: receiver,
+                phase: receiver.clone(),
             });
+            receiver
         }
-        slot.as_ref().unwrap().phase.clone()
     };
     loop {
         let current = phase.borrow().clone();
         match current {
             Phase::Ready => {
                 if run {
-                    state.history.used("lfm3")?;
+                    state.history.used(model.as_str())?;
                 }
                 return Ok(if run {
-                    format!("lfm3 is ready at {}/v1", config.endpoint())
+                    format!("{model} is ready at {}/v1", config.endpoint())
                 } else {
-                    "Pulled lfm3; model files are cached locally".into()
+                    format!("Pulled {model}; model files are cached locally")
                 });
             }
-            Phase::Finished(error) => anyhow::bail!("{error}; see {}", config.log().display()),
+            Phase::Finished(error) => {
+                anyhow::bail!("{error}; see {}", config.log(&model).display())
+            }
             Phase::Starting => {}
         }
         phase.changed().await.context("Model worker exited")?;
     }
 }
 
-async fn pull(config: &Config, cancel: &CancellationToken, history: &History) -> Result<()> {
-    let recipe = Recipe::load(&config.home)?;
-    let log = config.log();
+async fn pull(
+    config: &Config,
+    recipe: &Recipe,
+    cancel: &CancellationToken,
+    history: &History,
+) -> Result<()> {
+    let log = config.log(&recipe.name);
     tokio::select! {
         _ = cancel.cancelled() => anyhow::bail!("Model download cancelled"),
-        result = timeout(Duration::from_secs(recipe.server.startup_timeout_secs), artifacts::acquire(&recipe, &config.home, &log)) => {
+        result = timeout(Duration::from_secs(recipe.server.startup_timeout_secs), artifacts::acquire(recipe, &config.home, &log)) => {
             let snapshot = result.context("Model download timed out")??;
-            history.pulled("lfm3", &recipe, &snapshot)?;
+            history.pulled(recipe, &snapshot)?;
             Ok(())
         },
     }
 }
 
-async fn stop(state: &State) -> bool {
-    state.backend.send_replace(None);
+async fn stop(state: &State, model: Option<&ModelName>) -> bool {
     // Cancel both operations before waiting, including a run waiting for a pull's lock.
     let mut pulling = state.pulling.lock().await;
     let mut running = state.running.lock().await;
-    for job in [pulling.as_ref(), running.as_ref()].into_iter().flatten() {
+    let matches = |job: &Instance| model.is_none_or(|name| name == &job.model);
+    if running.as_ref().is_some_and(matches) {
+        state.backend.send_replace(None);
+    }
+    let jobs = [
+        pulling.take_if(|job| matches(job)),
+        running.take_if(|job| matches(job)),
+    ];
+    let active = jobs.iter().flatten().any(|job| !job.task.is_finished());
+    for job in jobs.iter().flatten() {
         job.cancel.cancel();
     }
-    let active = pulling.is_some() || running.is_some();
-    for slot in [&mut *pulling, &mut *running] {
-        if let Some(job) = slot.take() {
-            let _ = job.task.await;
-        }
+    for job in jobs.into_iter().flatten() {
+        let _ = job.task.await;
     }
     active
 }

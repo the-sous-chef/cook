@@ -12,26 +12,19 @@ use crate::{
     security,
 };
 
-pub(crate) fn read_prompt(argument: Option<String>) -> Result<String> {
-    let prompt = match argument {
-        Some(prompt) => prompt,
-        None => {
-            let mut stdin = io::stdin();
-            ensure!(
-                !stdin.is_terminal(),
-                "A prompt is required; use cook run lfm3 \"prompt\" or pipe text to stdin"
-            );
-            let mut prompt = String::new();
-            stdin
-                .read_to_string(&mut prompt)
-                .context("Cannot read prompt from stdin as UTF-8")?;
-            prompt
-        }
-    };
-    ensure!(
-        !prompt.trim().is_empty(),
-        "A non-empty prompt is required; pass a prompt argument or pipe text to stdin"
-    );
+pub(crate) fn read_prompt(mut prompt: String) -> Result<String> {
+    if prompt == "-" {
+        let mut stdin = io::stdin();
+        ensure!(
+            !stdin.is_terminal(),
+            "Pipe a prompt to cook up <model> - or pass the prompt as an argument"
+        );
+        prompt.clear();
+        stdin
+            .read_to_string(&mut prompt)
+            .context("Cannot read prompt from stdin as UTF-8")?;
+    }
+    ensure!(!prompt.trim().is_empty(), "A non-empty prompt is required");
     Ok(prompt)
 }
 
@@ -50,13 +43,23 @@ struct Message {
     content: Option<String>,
 }
 
-pub(crate) async fn run(
+pub(crate) async fn generate(
     config: &Config,
     model: &str,
     prompt: &str,
+    thinking: Option<bool>,
     ttl: Option<Ttl>,
 ) -> Result<()> {
     let key = security::read(&config.home.join("api-key"))?.context("Cook API key is missing")?;
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": false,
+        "n": 1,
+    });
+    if let Some(enabled) = thinking {
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": enabled});
+    }
     let mut request = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -65,12 +68,7 @@ pub(crate) async fn run(
         .build()?
         .post(format!("{}/v1/chat/completions", config.endpoint()))
         .bearer_auth(key.trim())
-        .json(&serde_json::json!({
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "stream": false,
-            "n": 1,
-        }));
+        .json(&body);
     if let Some(ttl) = ttl {
         request = request.header(TTL_HEADER, ttl.to_string());
     }

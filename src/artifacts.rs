@@ -391,7 +391,7 @@ mod tests {
             &toml::to_string(&value).unwrap(),
         )
         .unwrap();
-        Recipe::load(home).unwrap()
+        Recipe::load(home, &crate::ModelName::lfm3()).unwrap()
     }
 
     #[tokio::test]

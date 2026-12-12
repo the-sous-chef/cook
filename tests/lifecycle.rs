@@ -29,11 +29,6 @@ impl Fixture {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         fs::create_dir_all(home.path().join("cookbook")).unwrap();
         fs::write(
             home.path().join("cookbook/lfm3.toml"),
@@ -99,10 +94,10 @@ impl Fixture {
         fs::create_dir(&tools).unwrap();
         fs::write(tools.join("uv"), include_str!("support/uv.py")).unwrap();
         fs::set_permissions(tools.join("uv"), fs::Permissions::from_mode(0o755)).unwrap();
-        let controller = Command::new(env!("CARGO_BIN_EXE_cook"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cook"));
+        command
             .args(["start", "--foreground"])
             .env("COOK_HOME", home.path())
-            .env("COOK_PORT", port.to_string())
             .env("HF_HUB_CACHE", home.path().join("hub"))
             .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
             .env("PYTHONPATH", "/untrusted-python")
@@ -113,27 +108,42 @@ impl Fixture {
             .env("HF_TOKEN", "download-only-test-token")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(home.path().join("controller.log")).unwrap())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let fixture = Self {
+            .kill_on_drop(true);
+        let log = home.path().join("controller.log");
+        let (port, controller) = timeout(Duration::from_secs(10), async {
+            'bind: loop {
+                let port = TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                let mut controller = command
+                    .env("COOK_PORT", port.to_string())
+                    .stderr(fs::File::create(&log).unwrap())
+                    .spawn()
+                    .unwrap();
+                while !home.path().join("control.sock").exists() {
+                    if controller.try_wait().unwrap().is_some() {
+                        // A parallel test can claim the port between bind and spawn.
+                        let error = fs::read_to_string(&log).unwrap();
+                        assert!(
+                            error.contains("Address already in use"),
+                            "Controller failed to start: {error}"
+                        );
+                        continue 'bind;
+                    }
+                    sleep(Duration::from_millis(25)).await;
+                }
+                return (port, controller);
+            }
+        })
+        .await
+        .expect("Controller startup timed out");
+        Self {
             home,
             port,
             controller,
-        };
-        let ready = timeout(Duration::from_secs(10), async {
-            while !fixture.home.path().join("control.sock").exists() {
-                sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await;
-        assert!(
-            ready.is_ok(),
-            "Controller failed to start: {}",
-            fs::read_to_string(fixture.home.path().join("controller.log")).unwrap()
-        );
-        fixture
+        }
     }
 
     fn command(&self, verb: &str) -> Command {
@@ -238,10 +248,10 @@ fn alive(pid: i32) -> bool {
 }
 
 #[tokio::test]
-async fn run_ttl_stops_cook_and_its_process_group_without_removing_cached_models() {
+async fn prompted_up_ttl_stops_cook_and_its_process_group_without_removing_cached_models() {
     let mut fixture = Fixture::new().await;
     let output = fixture
-        .command("run")
+        .command("up")
         .args(["hello", "--ttl", "1s"])
         .output()
         .await
@@ -293,9 +303,9 @@ async fn serve_ttl_does_not_expire_during_model_startup() {
 #[tokio::test]
 async fn start_ttl_applies_without_a_model_and_invalid_cli_ttls_fail_before_loading() {
     let mut fixture = Fixture::new().await;
-    for verb in ["run", "serve", "load"] {
+    for verb in ["up", "serve", "load"] {
         let mut command = fixture.command(verb);
-        if verb == "run" {
+        if verb == "up" {
             command.arg("hello");
         }
         let output = command.args(["--ttl", "-1"]).output().await.unwrap();
@@ -489,11 +499,38 @@ async fn api_ttl_is_authenticated_validated_and_private_and_monitoring_does_not_
 }
 
 #[tokio::test]
-async fn run_generates_once_from_argument_or_stdin_and_reuses_the_loaded_model() {
+async fn up_without_a_prompt_only_loads_even_with_an_open_pipe() {
+    let fixture = Fixture::new().await;
+    let mut child = fixture
+        .command("up")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pipe = child.stdin.take().unwrap();
+    let output = timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(pipe);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("lfm3 is ready"));
+    let requests = fs::read_to_string(fixture.home.path().join("requests.jsonl")).unwrap();
+    assert!(!requests.contains("/v1/chat/completions"));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn up_generates_once_from_argument_or_stdin_and_reuses_the_loaded_model() {
     let fixture = Fixture::new().await;
     let prompt = "Say hello, 世界!\nKeep the whitespace.  ";
     let mut first = fixture
-        .command("run")
+        .command("up")
         .arg(prompt)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -521,7 +558,8 @@ async fn run_generates_once_from_argument_or_stdin_and_reuses_the_loaded_model()
     assert!(alive(engine));
 
     let mut second = fixture
-        .command("run")
+        .command("up")
+        .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -574,16 +612,182 @@ async fn run_generates_once_from_argument_or_stdin_and_reuses_the_loaded_model()
 }
 
 #[tokio::test]
-async fn run_rejects_missing_or_blank_prompts_without_loading_a_model() {
+async fn selected_recipe_controls_the_engine_request_logs_and_catalog() {
     let fixture = Fixture::new().await;
-    for prompt in [None, Some(""), Some(" \n\t")] {
-        let mut command = fixture.command("run");
-        if let Some(prompt) = prompt {
-            command.arg(prompt);
+    let home = fixture.home.path();
+    let mut recipe: toml::Value = toml::from_str(include_str!("../cookbook/lfm3.toml")).unwrap();
+    recipe["model"]["id"] = "test/another-checkpoint".into();
+    recipe["model"]["revision"] = "b".repeat(40).into();
+    fs::write(
+        home.join("cookbook/small.toml"),
+        toml::to_string(&recipe).unwrap(),
+    )
+    .unwrap();
+
+    let pulled = fixture
+        .server_command("pull")
+        .arg("small")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        pulled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pulled.stderr)
+    );
+    assert!(String::from_utf8_lossy(&pulled.stdout).contains("Pulled small"));
+    assert!(home.join("small.log").exists());
+    assert!(!home.join("lfm3.log").exists());
+    assert!(!home.join("runtimes").exists());
+    let run = fixture
+        .server_command("up")
+        .args(["small", "hi", "--ttl", "2m"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        run.stdout,
+        b"reply: hi\n",
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let args: Vec<String> =
+        serde_json::from_slice(&fs::read(home.join("engine-args.json")).unwrap()).unwrap();
+    assert!(
+        args.windows(2)
+            .any(|args| args == ["--served-model-name", "small"])
+    );
+    let sent = fs::read_to_string(home.join("requests.jsonl")).unwrap();
+    let request: serde_json::Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
+    let body: serde_json::Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["model"], "small");
+
+    // A different name must neither reuse this engine nor take it down.
+    let conflict = fixture.command("up").arg("hi").output().await.unwrap();
+    assert!(!conflict.status.success() && conflict.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("cook down small"));
+    assert!(fixture.run("down").await.status.success());
+    let listing = fixture
+        .server_command("models")
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    let models: Vec<serde_json::Value> = serde_json::from_slice(&listing.stdout).unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["name"], "small");
+    assert_eq!(models[0]["source"], "test/another-checkpoint");
+    assert_eq!(models[0]["loaded"], true);
+    assert!(models[0]["last_used"].is_number());
+    let runtime = fixture.runtime();
+
+    let down = fixture
+        .server_command("down")
+        .arg("small")
+        .output()
+        .await
+        .unwrap();
+    assert!(down.status.success());
+    assert!(fixture.run("up").await.status.success());
+    assert_eq!(fixture.runtime(), runtime);
+    let listing = fixture
+        .server_command("models")
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    let models: Vec<serde_json::Value> = serde_json::from_slice(&listing.stdout).unwrap();
+    assert_eq!(models[0]["name"], "lfm3");
+    assert_eq!(models[0]["loaded"], true);
+    assert_eq!(models[1]["name"], "small");
+    assert_eq!(models[1]["loaded"], false);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn unknown_or_unsafe_model_names_never_fall_back_to_lfm3() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let fixture = Fixture::new().await;
+    for name in [
+        "missing",
+        "../lfm3",
+        "a/b",
+        "controller",
+        "vllm-metal",
+        "LFM3",
+    ] {
+        let output = fixture
+            .server_command("up")
+            .arg(name)
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success(), "accepted {name}");
+    }
+    let mut stream = tokio::net::UnixStream::connect(fixture.home.path().join("control.sock"))
+        .await
+        .unwrap();
+    stream
+        .write_all(b"{\"model\":{\"model\":\"../lfm3\",\"action\":\"pull\"}}\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).await.unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["ok"], false);
+    for path in ["lfm3.log", "models", "runtimes"] {
+        assert!(!fixture.home.path().join(path).exists());
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn thinking_is_scoped_to_one_prompt_on_the_same_engine() {
+    let fixture = Fixture::new().await;
+    for value in [Some("true"), Some("false"), None] {
+        let mut command = fixture.command("up");
+        command.arg("Hello");
+        if let Some(value) = value {
+            command.args(["--thinking", value]);
         }
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"reply: Hello\n");
+    }
+    let requests = fs::read_to_string(fixture.home.path().join("requests.jsonl")).unwrap();
+    let bodies: Vec<serde_json::Value> = requests
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|request| request["path"] == "/v1/chat/completions")
+        .map(|request| serde_json::from_str(request["body"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["chat_template_kwargs"]["enable_thinking"], true);
+    assert_eq!(bodies[1]["chat_template_kwargs"]["enable_thinking"], false);
+    assert!(bodies[2].get("chat_template_kwargs").is_none());
+    assert_eq!(
+        fs::read_to_string(fixture.home.path().join("launches")).unwrap(),
+        "start\n"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn up_rejects_blank_prompts_and_missing_stdin_before_loading() {
+    let fixture = Fixture::new().await;
+    for prompt in ["-", "", " \n\t"] {
         let output = timeout(
             Duration::from_secs(2),
-            command.stdin(Stdio::null()).output(),
+            fixture
+                .command("up")
+                .arg(prompt)
+                .stdin(Stdio::null())
+                .output(),
         )
         .await
         .unwrap()
@@ -592,7 +796,7 @@ async fn run_rejects_missing_or_blank_prompts_without_loading_a_model() {
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("prompt"));
     }
-    // A terminal with no input must fail immediately, without a prompt or REPL.
+    // Explicit stdin must not open an interactive session.
     let (mut master, mut slave) = (-1, -1);
     assert_eq!(
         unsafe {
@@ -610,14 +814,25 @@ async fn run_rejects_missing_or_blank_prompts_without_loading_a_model() {
     let stdin = unsafe { fs::File::from_raw_fd(slave) };
     let output = timeout(
         Duration::from_secs(2),
-        fixture.command("run").stdin(stdin).output(),
+        fixture.command("up").arg("-").stdin(stdin).output(),
     )
     .await
     .unwrap()
     .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("A prompt is required"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Pipe a prompt"));
+    let thinking = fixture
+        .command("up")
+        .args(["--thinking", "false"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(thinking.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&thinking.stderr).contains("<PROMPT>"));
+    let removed = fixture.command("run").arg("hi").output().await.unwrap();
+    assert_eq!(removed.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&removed.stderr).contains("unrecognized subcommand 'run'"));
     assert!(!fixture.home.path().join("launches").exists());
     assert!(!fixture.home.path().join("runtimes").exists());
     assert!(!fixture.home.path().join("models").exists());
@@ -625,10 +840,10 @@ async fn run_rejects_missing_or_blank_prompts_without_loading_a_model() {
 }
 
 #[tokio::test]
-async fn run_reports_startup_and_inference_errors_only_on_stderr() {
+async fn prompted_up_reports_startup_and_inference_errors_only_on_stderr() {
     let fixture = Fixture::new().await;
     fs::write(fixture.home.path().join("fail"), "").unwrap();
-    let failed = fixture.command("run").arg("hello").output().await.unwrap();
+    let failed = fixture.command("up").arg("hello").output().await.unwrap();
     assert!(!failed.status.success());
     assert!(failed.stdout.is_empty());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("Inference server exited"));
@@ -654,7 +869,7 @@ async fn run_reports_startup_and_inference_errors_only_on_stderr() {
         )
         .unwrap();
         fs::write(fixture.home.path().join("completion-body"), body).unwrap();
-        let output = fixture.command("run").arg("hello").output().await.unwrap();
+        let output = fixture.command("up").arg("hello").output().await.unwrap();
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
@@ -1071,7 +1286,10 @@ async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_
                 .await
                 .unwrap();
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-            let response = if matches!(request.as_str(), Some("ping" | "run")) {
+            let response = if matches!(
+                request.as_str(),
+                Some("ping" | "run" | "pull" | "stopmodel")
+            ) {
                 serde_json::json!({"ok":true,"message":"Cook is ready"})
             } else {
                 let variant = request.as_object().unwrap().keys().next().unwrap();
@@ -1106,9 +1324,12 @@ async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_
     .unwrap();
     for args in [
         vec!["start"],
+        vec!["pull", "lfm3"],
         vec!["load", "lfm3"],
         vec!["serve", "lfm3"],
-        vec!["run", "lfm3", "hi"],
+        vec!["up", "lfm3", "hi"],
+        vec!["down", "lfm3"],
+        vec!["down", "small"],
         vec!["start", "--ttl", "1m"],
         vec!["load", "lfm3", "--ttl", "1m"],
     ] {
@@ -1125,13 +1346,16 @@ async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_
         .unwrap()
         .unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
-        if args.contains(&"--ttl") {
+        if args.contains(&"small") {
+            assert!(!output.status.success());
+            assert!(error.contains("only supports LFM3"), "{error}");
+        } else if args.contains(&"--ttl") {
             assert!(!output.status.success());
             assert!(error.contains("does not support --ttl"), "{error}");
             assert!(error.contains("cook stop"), "{error}");
         } else {
             assert!(output.status.success(), "{args:?}: {error}");
-            if args[0] == "run" {
+            if args[0] == "up" {
                 assert_eq!(output.stdout, b"hello\n");
             }
         }
@@ -1276,17 +1500,21 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
     let recipe_path = fixture.home.path().join("cookbook/lfm3.toml");
     let mut parent: toml::Value =
         toml::from_str(include_str!("../cookbook/vllm-metal.toml")).unwrap();
-    parent["tool"]["cook"]["server"]
+    let defaults = toml::toml! {
+        max-model-len = 6144
+        gpu-memory-utilization = 0.25
+        max-num-seqs = 4
+        dtype = "bfloat16"
+    };
+    parent["tool"]["cook"]
         .as_table_mut()
         .unwrap()
-        .insert("max-model-len".into(), 6144.into());
-    parent["tool"]["cook"]["server"]
-        .as_table_mut()
-        .unwrap()
-        .insert("gpu-memory-utilization".into(), 0.25.into());
+        .insert("server".into(), defaults.into());
     fs::write(&parent_path, toml::to_string(&parent).unwrap()).unwrap();
     let mut recipe: toml::Value =
         toml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
+    // Exercise the optional, explicit nightly index independently of the bundled pins.
+    recipe["runtime"]["pytorch"]["index"] = "nightly-cpu".into();
     recipe["server"]
         .as_table_mut()
         .unwrap()
@@ -1305,7 +1533,11 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
     assert!(args.starts_with(&["-I".into(), "-m".into(), "vllm.entrypoints.cli.main".into()]));
     let option = |name: &str| args[args.iter().position(|arg| arg == name).unwrap() + 1].clone();
     assert_eq!(option("--max-model-len"), "4096");
+    assert_eq!(option("--max-num-seqs"), "4");
+    assert_eq!(option("--dtype"), "bfloat16");
     assert_eq!(option("--gpu-memory-utilization"), "0.25");
+    assert_eq!(option("--reasoning-parser"), "qwen3");
+    assert!(!args.contains(&"--default-chat-template-kwargs".into()));
     assert_eq!(option("--load-format"), "safetensors");
     assert!(args.contains(&"--no-trust-remote-code".into()));
     assert!(args.contains(&"--language-model-only".into()));
@@ -1341,10 +1573,9 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
 
     recipe["model"]["id"] = "test/another-checkpoint".into();
     recipe["model"]["revision"] = "b".repeat(40).into();
-    recipe["server"]
-        .as_table_mut()
-        .unwrap()
-        .insert("thinking".into(), true.into());
+    let server = recipe["server"].as_table_mut().unwrap();
+    server.insert("dtype".into(), "float16".into());
+    server.insert("max-num-seqs".into(), 2.into());
     fs::write(&recipe_path, toml::to_string(&recipe).unwrap()).unwrap();
     assert!(fixture.run("load").await.status.success());
     assert_eq!(fixture.runtime(), original_runtime);
@@ -1359,7 +1590,8 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
         .join("b".repeat(40));
     assert!(args.contains(&snapshot.to_string_lossy().into_owned()));
     assert!(!args.contains(&"--revision".into()));
-    assert!(args.contains(&r#"{"enable_thinking":true}"#.into()));
+    assert!(args.windows(2).any(|pair| pair == ["--dtype", "float16"]));
+    assert!(args.windows(2).any(|pair| pair == ["--max-num-seqs", "2"]));
     assert!(fixture.run("down").await.status.success());
     // A new tested combination belongs in the child and selects a new runtime.
     recipe["runtime"]["python"] = "3.13".into();
@@ -1398,7 +1630,7 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
     fs::remove_file(&parent_path).unwrap();
     recipe["runtime"].as_table_mut().unwrap().remove("pytorch");
     recipe["runtime"]["exclude-triton"] = false.into();
-    recipe["server"] = toml::Table::new().into();
+    recipe.as_table_mut().unwrap().remove("server");
     fs::write(&recipe_path, toml::to_string(&recipe).unwrap()).unwrap();
     assert!(fixture.run("load").await.status.success());
     let project: toml::Value =
@@ -1411,9 +1643,10 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
         &fs::read_to_string(fixture.home.path().join("engine-args.json")).unwrap(),
     )
     .unwrap();
+    assert!(args.windows(2).any(|pair| pair == ["--dtype", "auto"]));
+    assert!(args.windows(2).any(|pair| pair == ["--max-num-seqs", "1"]));
     for flag in [
         "--max-model-len",
-        "--max-num-seqs",
         "--gpu-memory-utilization",
         "--default-chat-template-kwargs",
         "--reasoning-parser",
@@ -1485,6 +1718,10 @@ async fn recipes_cannot_choose_executable_code_or_escape_the_parent() {
     invalid["runtime"]["pytorch"]["index"] = "https://untrusted.invalid/simple".into();
     cases.push(invalid);
     for (name, value) in [
+        ("thinking", false.into()),
+        ("dtype", "int8".into()),
+        ("max-num-seqs", 0.into()),
+        ("max-num-seqs", 129.into()),
         ("gpu-memory-utilization", f64::NAN.into()),
         ("gpu-memory-utilization", 1.0.into()),
         ("max-model-len", 0.into()),
