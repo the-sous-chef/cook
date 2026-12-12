@@ -16,6 +16,7 @@ use crate::{
     Config, Request, Response, artifacts,
     gateway::{Backend, Gateway},
     history::History,
+    lifetime::{Lifetime, Ttl},
     model,
     recipe::Recipe,
     security,
@@ -39,9 +40,10 @@ struct State {
     pulling: Mutex<Option<Instance>>,
     backend: watch::Sender<Option<Backend>>,
     history: History,
+    lifetime: Lifetime,
 }
 
-pub(crate) async fn serve(config: Config) -> Result<()> {
+pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
     config.create_home()?;
     let lock = security::private_file(&config.home.join("controller.lock"), false)?;
     if let Err(error) = lock.try_lock_exclusive() {
@@ -68,15 +70,17 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
     let history = History::load(&config.home)?;
     history.refresh(&config.home)?;
     let (backend, receiver) = watch::channel(None);
+    let lifetime = Lifetime::new(ttl);
     let state = Arc::new(State {
         running: Mutex::new(None),
         pulling: Mutex::new(None),
         backend,
         history: history.clone(),
+        lifetime: lifetime.clone(),
     });
     let shutdown = CancellationToken::new();
     let api_shutdown = shutdown.clone();
-    let router = Gateway::new(&key, receiver, history).router();
+    let router = Gateway::new(&key, receiver, history, lifetime.clone()).router();
     let listener = UnixListener::bind(config.socket())?;
     fs::set_permissions(config.socket(), fs::Permissions::from_mode(0o600))?;
     let mut api = tokio::spawn(async move {
@@ -92,6 +96,10 @@ pub(crate) async fn serve(config: Config) -> Result<()> {
             _ = shutdown.cancelled() => break Ok(()),
             _ = terminate.recv() => break Ok(()),
             _ = interrupt.recv() => break Ok(()),
+            _ = lifetime.expired() => {
+                eprintln!("Cook idle timeout reached; shutting down");
+                break Ok(());
+            },
             result = &mut api => break Err(anyhow::anyhow!("Cook API server exited: {result:?}")),
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
@@ -141,11 +149,22 @@ async fn handle(
     )
     .await??;
     let request = serde_json::from_str::<Request>(&line);
+    let ttl = match &request {
+        Ok(Request::Start { ttl } | Request::Load { ttl }) => *ttl,
+        _ => None,
+    };
+    let _activity = if request.is_ok() {
+        Some(state.lifetime.begin(ttl).context("Cook is shutting down")?)
+    } else {
+        None
+    };
     let exiting = matches!(request, Ok(Request::Shutdown));
     let result = match request {
-        Ok(Request::Ping) => Ok(format!("Cook is running at {}", config.endpoint())),
+        Ok(Request::Ping | Request::Start { .. }) => {
+            Ok(format!("Cook is running at {}", config.endpoint()))
+        }
         Ok(Request::Pull) => work(config, &state, false).await,
-        Ok(Request::Run) => work(config, &state, true).await,
+        Ok(Request::Run | Request::Load { .. }) => work(config, &state, true).await,
         Ok(Request::StopModel) => {
             let active = stop(&state).await;
             Ok(if active {

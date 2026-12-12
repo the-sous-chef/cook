@@ -10,6 +10,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
 getrandom = "0.4"
+http-body = "1"
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -24,3 +25,4 @@ unicode-width = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

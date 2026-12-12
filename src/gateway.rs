@@ -1,4 +1,9 @@
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use anyhow::Result;
 use axum::{
@@ -12,7 +17,10 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::{sync::watch, time::timeout};
 
-use crate::history::History;
+use crate::{
+    history::History,
+    lifetime::{Activity, Lifetime, TTL_HEADER},
+};
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
@@ -21,6 +29,7 @@ pub(crate) struct Gateway {
     key_hash: [u8; 32],
     backend: watch::Receiver<Option<Backend>>,
     history: History,
+    lifetime: Lifetime,
 }
 
 #[derive(Clone)]
@@ -56,11 +65,17 @@ impl Backend {
 }
 
 impl Gateway {
-    pub fn new(key: &str, backend: watch::Receiver<Option<Backend>>, history: History) -> Self {
+    pub fn new(
+        key: &str,
+        backend: watch::Receiver<Option<Backend>>,
+        history: History,
+        lifetime: Lifetime,
+    ) -> Self {
         Self {
             key_hash: Sha256::digest(key.as_bytes()).into(),
             backend,
             history,
+            lifetime,
         }
     }
 
@@ -154,6 +169,27 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
             None => error(StatusCode::NOT_FOUND, "Unknown model", false),
         };
     }
+    let mut ttl_headers = request.headers().get_all(TTL_HEADER).iter();
+    let ttl = match ttl_headers.next() {
+        Some(value) => match value.to_str().ok().and_then(|value| value.parse().ok()) {
+            Some(ttl) if ttl_headers.next().is_none() => Some(ttl),
+            _ => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "X-Cook-TTL must be whole seconds or use s, m, or h (such as 30s or 5m); use 0 to disable",
+                    anthropic,
+                );
+            }
+        },
+        None => None,
+    };
+    let Some(activity) = gateway.lifetime.begin(ttl) else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Cook is shutting down",
+            anthropic,
+        );
+    };
     let Some(backend) = backend else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -215,10 +251,42 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
     let mut headers = response.headers().clone();
     clean_headers(&mut headers);
     // Preserve SSE chunks, error bodies, and status codes without JSON conversion.
-    let mut output = Response::new(Body::from_stream(response.bytes_stream()));
+    let mut output = Response::new(Body::new(ActiveBody {
+        body: Body::from_stream(response.bytes_stream()),
+        activity: Some(activity),
+    }));
     *output.status_mut() = status;
     *output.headers_mut() = headers;
     output
+}
+
+struct ActiveBody {
+    body: Body,
+    activity: Option<Activity>,
+}
+
+impl http_body::Body for ActiveBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let result = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(result, Poll::Ready(None | Some(Err(_)))) {
+            self.activity.take();
+        }
+        result
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
 }
 
 fn clean_headers(headers: &mut HeaderMap) {
@@ -245,6 +313,7 @@ fn clean_headers(headers: &mut HeaderMap) {
         "content-length",
         "authorization",
         "x-api-key",
+        TTL_HEADER,
         "cookie",
         "set-cookie",
         "forwarded",

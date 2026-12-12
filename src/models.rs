@@ -121,7 +121,7 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "-".into()),
             model.engine.clone().unwrap_or_else(|| "-".into()),
-            if model.loaded { "loaded" } else { "cached" }.into(),
+            if model.loaded { "loaded" } else { "stopped" }.into(),
             model
                 .last_used
                 .map(|time| last_used(now.saturating_sub(time)))

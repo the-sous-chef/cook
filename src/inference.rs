@@ -6,7 +6,11 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::{Config, security};
+use crate::{
+    Config,
+    lifetime::{TTL_HEADER, Ttl},
+    security,
+};
 
 pub(crate) fn read_prompt(argument: Option<String>) -> Result<String> {
     let prompt = match argument {
@@ -46,9 +50,14 @@ struct Message {
     content: Option<String>,
 }
 
-pub(crate) async fn run(config: &Config, model: &str, prompt: &str) -> Result<()> {
+pub(crate) async fn run(
+    config: &Config,
+    model: &str,
+    prompt: &str,
+    ttl: Option<Ttl>,
+) -> Result<()> {
     let key = security::read(&config.home.join("api-key"))?.context("Cook API key is missing")?;
-    let response = reqwest::Client::builder()
+    let mut request = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(2))
@@ -61,7 +70,11 @@ pub(crate) async fn run(config: &Config, model: &str, prompt: &str) -> Result<()
             "messages": [{"role": "user", "content": prompt}],
             "stream": false,
             "n": 1,
-        }))
+        }));
+    if let Some(ttl) = ttl {
+        request = request.header(TTL_HEADER, ttl.to_string());
+    }
+    let response = request
         .send()
         .await
         .context("Cannot generate text through the Cook API")?;

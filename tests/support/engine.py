@@ -56,6 +56,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.headers.get("x-test-delay"):
+            time.sleep(float(self.headers["x-test-delay"]))
         if self.headers.get("x-test-stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

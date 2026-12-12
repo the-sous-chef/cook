@@ -181,6 +181,27 @@ impl Fixture {
             .unwrap();
         assert!(!self.home.path().join("control.sock").exists());
     }
+
+    async fn expired(&mut self) {
+        let status = timeout(Duration::from_secs(10), self.controller.wait())
+            .await
+            .expect("Cook did not exit after its idle timeout")
+            .unwrap();
+        assert!(status.success());
+        assert!(!self.home.path().join("control.sock").exists());
+        assert!(!self.home.path().join("engine.sock").exists());
+        assert!(TcpListener::bind(("127.0.0.1", self.port)).is_ok());
+        assert!(
+            fs::read_to_string(self.home.path().join("controller.log"))
+                .unwrap()
+                .contains("idle timeout reached")
+        );
+        if self.home.path().join("engine.pid").exists() {
+            let engine = pid(&self.home.path().join("engine.pid"));
+            let worker = pid(&self.home.path().join("worker.pid"));
+            wait_for(|| !alive(engine) && !alive(worker)).await;
+        }
+    }
 }
 
 impl Drop for Fixture {
@@ -214,6 +235,257 @@ fn pid(path: &Path) -> i32 {
 
 fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[tokio::test]
+async fn run_ttl_stops_cook_and_its_process_group_without_removing_cached_models() {
+    let mut fixture = Fixture::new().await;
+    let output = fixture
+        .command("run")
+        .args(["hello", "--ttl", "1s"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"reply: hello\n");
+    let snapshot = fixture.home.path().join(
+        "models/LiquidAI/LFM3-1.7B-MLX-4bit/91f34088d6946482cbcae11b85d4657093618c34/complete.json",
+    );
+    assert!(snapshot.exists());
+    // A later client without an override must preserve the configured TTL.
+    assert!(fixture.run("load").await.status.success());
+    fixture.expired().await;
+    assert!(snapshot.exists());
+}
+
+#[tokio::test]
+async fn serve_ttl_does_not_expire_during_model_startup() {
+    let mut fixture = Fixture::new().await;
+    fs::write(fixture.home.path().join("not-ready"), "").unwrap();
+    let starting = fixture
+        .command("serve")
+        .args(["--ttl", "1s"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(|| fixture.home.path().join("engine.pid").exists()).await;
+    sleep(Duration::from_millis(1500)).await;
+    assert!(alive(fixture.controller.id().unwrap() as i32));
+    assert!(alive(pid(&fixture.home.path().join("engine.pid"))));
+    fs::remove_file(fixture.home.path().join("not-ready")).unwrap();
+    let output = timeout(Duration::from_secs(10), starting.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fixture.expired().await;
+}
+
+#[tokio::test]
+async fn start_ttl_applies_without_a_model_and_invalid_cli_ttls_fail_before_loading() {
+    let mut fixture = Fixture::new().await;
+    for verb in ["run", "serve", "load"] {
+        let mut command = fixture.command(verb);
+        if verb == "run" {
+            command.arg("hello");
+        }
+        let output = command.args(["--ttl", "-1"]).output().await.unwrap();
+        assert!(!output.status.success());
+        assert!(!fixture.home.path().join("syncs").exists());
+    }
+    let output = fixture
+        .server_command("start")
+        .args(["--ttl", "1s"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    fixture.expired().await;
+}
+
+#[tokio::test]
+async fn api_ttl_waits_for_generation_and_complete_streams() {
+    let mut fixture = Fixture::new().await;
+    assert!(fixture.run("load").await.status.success());
+    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{}", fixture.port);
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(key.trim())
+        .header("x-cook-ttl", "1s")
+        .header("x-test-delay", "1.5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.bytes().await.unwrap();
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        let mut response = client
+            .post(format!("{base}{path}"))
+            .bearer_auth(key.trim())
+            .header("x-test-stream", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(
+            response
+                .chunk()
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with(b"event: message_start")
+        );
+        sleep(Duration::from_millis(1500)).await;
+        assert!(alive(fixture.controller.id().unwrap() as i32));
+        fs::write(fixture.home.path().join("release-stream"), "").unwrap();
+        assert!(
+            response
+                .bytes()
+                .await
+                .unwrap()
+                .starts_with(b"event: message_stop")
+        );
+        fs::remove_file(fixture.home.path().join("release-stream")).unwrap();
+    }
+    fixture.expired().await;
+}
+
+#[tokio::test]
+async fn api_ttl_starts_when_a_streaming_client_disconnects() {
+    let mut fixture = Fixture::new().await;
+    assert!(fixture.run("load").await.status.success());
+    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
+    let mut response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{}/v1/messages", fixture.port))
+        .bearer_auth(key.trim())
+        .header("x-cook-ttl", "1s")
+        .header("x-test-stream", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.chunk().await.unwrap().unwrap();
+    drop(response);
+    // The engine is still waiting for release-stream. Losing the HTTP client
+    // must release its activity guard so expiry can clean up that process.
+    fixture.expired().await;
+}
+
+#[tokio::test]
+async fn api_ttl_is_authenticated_validated_and_private_and_monitoring_does_not_renew_it() {
+    let mut fixture = Fixture::new().await;
+    assert!(
+        fixture
+            .command("load")
+            .args(["--ttl", "1s"])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{}", fixture.port);
+    let endpoint = format!("{base}/v1/messages");
+    let response = client
+        .post(&endpoint)
+        .bearer_auth(key.trim())
+        .header("x-cook-ttl", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let echoed: serde_json::Value = response.json().await.unwrap();
+    assert!(
+        echoed["headers"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|name| !name.eq_ignore_ascii_case("x-cook-ttl"))
+    );
+    sleep(Duration::from_millis(1500)).await;
+    assert!(alive(fixture.controller.id().unwrap() as i32));
+    for value in ["bad", "-1", "1.5m", "18446744073709551615h"] {
+        let response = client
+            .post(&endpoint)
+            .bearer_auth(key.trim())
+            .header("x-cook-ttl", value)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["type"],
+            "error"
+        );
+    }
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .bearer_auth(key.trim())
+            .header("x-cook-ttl", "0")
+            .header("x-cook-ttl", "1s")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let response = client
+        .post(&endpoint)
+        .bearer_auth(key.trim())
+        .header("x-cook-ttl", "1s")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.bytes().await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while fixture.home.path().join("control.sock").exists() {
+            // Neither monitoring, failed authentication, nor malformed TTLs
+            // may renew the idle timer or turn it off.
+            for path in ["/health", "/models", "/v1/models"] {
+                let _ = client
+                    .get(format!("{base}{path}"))
+                    .bearer_auth(key.trim())
+                    .header("x-cook-ttl", "0")
+                    .send()
+                    .await;
+            }
+            let _ = client
+                .post(&endpoint)
+                .bearer_auth("wrong-key")
+                .header("x-cook-ttl", "0")
+                .send()
+                .await;
+            let _ = client
+                .post(&endpoint)
+                .bearer_auth(key.trim())
+                .header("x-cook-ttl", "0")
+                .header("x-cook-ttl", "1s")
+                .send()
+                .await;
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("monitoring or rejected requests kept Cook alive");
+    fixture.expired().await;
 }
 
 #[tokio::test]
@@ -503,7 +775,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
         "4-bit",
         "8192",
         "vllm-metal",
-        "cached",
+        "stopped",
         "never",
     ] {
         assert!(table.contains(value), "{value}: {table}");
@@ -682,7 +954,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
             .lines()
             .nth(1)
             .unwrap()
-            .contains("cached")
+            .contains("stopped")
     );
     let json = fixture
         .server_command("models")
@@ -744,13 +1016,13 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
             "4-bit",
             "8192",
             "vllm-metal",
-            "cached",
+            "stopped",
             "never"
         ]
     );
     assert_eq!(
         rows[2].split_whitespace().collect::<Vec<_>>(),
-        ["older", "-", "-", "-", "-", "cached", "never"]
+        ["older", "-", "-", "-", "-", "stopped", "never"]
     );
     let narrow = command().env("COLUMNS", "24").output().await.unwrap();
     assert!(narrow.status.success());
@@ -775,6 +1047,94 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
     for file in ["control.sock", "api-key", "models", "runtimes"] {
         assert!(!home.path().join(file).exists(), "listing created {file}");
     }
+}
+
+#[tokio::test]
+async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_restart() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let home = tempfile::Builder::new()
+        .prefix("cook-legacy-test-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let listener = tokio::net::UnixListener::bind(home.path().join("control.sock")).unwrap();
+    let legacy = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let response = if matches!(request.as_str(), Some("ping" | "run")) {
+                serde_json::json!({"ok":true,"message":"Cook is ready"})
+            } else {
+                let variant = request.as_object().unwrap().keys().next().unwrap();
+                serde_json::json!({"ok":false,"message":format!("Invalid control request: unknown variant `{variant}`, expected one of `ping`, `pull`, `run`, `stopmodel`, `shutdown`")})
+            };
+            stream
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = http.local_addr().unwrap().port();
+    let api = tokio::spawn(async move {
+        axum::serve(
+            http,
+            axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(|| async {
+                    axum::Json(serde_json::json!({"choices":[{"message":{"content":"hello"}}]}))
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+    fs::write(home.path().join("api-key"), "legacy-key").unwrap();
+    fs::set_permissions(
+        home.path().join("api-key"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    for args in [
+        vec!["start"],
+        vec!["load", "lfm3"],
+        vec!["serve", "lfm3"],
+        vec!["run", "lfm3", "hi"],
+        vec!["start", "--ttl", "1m"],
+        vec!["load", "lfm3", "--ttl", "1m"],
+    ] {
+        let output = timeout(
+            Duration::from_secs(10),
+            Command::new(env!("CARGO_BIN_EXE_cook"))
+                .args(&args)
+                .env("COOK_HOME", home.path())
+                .env("COOK_PORT", port.to_string())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        if args.contains(&"--ttl") {
+            assert!(!output.status.success());
+            assert!(error.contains("does not support --ttl"), "{error}");
+            assert!(error.contains("cook stop"), "{error}");
+        } else {
+            assert!(output.status.success(), "{args:?}: {error}");
+            if args[0] == "run" {
+                assert_eq!(output.stdout, b"hello\n");
+            }
+        }
+    }
+    legacy.abort();
+    api.abort();
 }
 
 #[tokio::test]

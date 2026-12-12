@@ -185,9 +185,10 @@ Keep the key-reading command on one line. A newline inside a quoted path becomes
 part of the filename.
 
 `cook models` shows a table in most-recently-used order, with name, human-readable
-size, quantization, serving context, engine, status (`loaded` or `cached`), and
+size, quantization, serving context, engine, status (`loaded` or `stopped`), and
 last use. Unknown values appear as `-`; a model with no recorded use shows
-`never`. An empty catalog prints only the column headings.
+`never`. A stopped model is not running; its downloaded files remain on disk.
+An empty catalog prints only the column headings.
 
 The table adapts to stdout's terminal width. Narrow views hide engine, last use,
 context, and quantization first, keeping name, size, and status where space allows.
@@ -273,3 +274,35 @@ modules or middleware to the prepared runtime.
 
 The default Cook port is 3500. Set `COOK_PORT` when starting the Cook server to
 use a different port. Changing it requires restarting the server.
+
+## Idle timeout
+
+Cook and its model processes shut down after five idle minutes by default.
+Downloads, runtime preparation, model loading, and active inference requests
+prevent expiry. The full idle interval starts when the last active operation
+finishes, including a streamed response completing or its client disconnecting.
+Health checks and model listings do not reset the timer.
+
+Use `--ttl` with `cook start`, `cook load` / `cook serve`, or `cook run` to
+configure the timeout. API clients can override it on an authenticated inference
+request without changing the OpenAI or Anthropic request body:
+
+```python
+response = client.chat.completions.create(
+    model="lfm3",
+    messages=[{"role": "user", "content": "Say hello"}],
+    extra_headers={"X-Cook-TTL": "10m"},
+)
+```
+
+Values are whole seconds (for example `600` or `600s`), minutes (`10m`), or hours
+(`1h`). Zero disables automatic shutdown. Invalid, overflowing, or duplicate TTL
+headers return 400 before forwarding to the engine. Rejected authentication,
+unsupported routes, and browser-origin requests cannot change the timeout.
+
+The most recent explicit CLI value or inference header sets the whole server's
+idle timeout. Omitting the value retains that setting; restarting Cook resets it
+to five minutes unless an explicit startup value is supplied. TTL headers on
+health and model-listing requests are ignored. Cook removes the header before
+forwarding inference to the engine. Cached models and runtimes survive expiry;
+a later `cook run`, `cook load`, or `cook serve` starts Cook again as needed.
