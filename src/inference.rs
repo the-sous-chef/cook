@@ -9,7 +9,6 @@ use serde::Deserialize;
 use crate::{
     Config,
     lifetime::{TTL_HEADER, Ttl},
-    security,
 };
 
 pub(crate) fn read_prompt(mut prompt: String) -> Result<String> {
@@ -50,7 +49,6 @@ pub(crate) async fn generate(
     thinking: Option<bool>,
     ttl: Option<Ttl>,
 ) -> Result<()> {
-    let key = security::read(&config.home.join("api-key"))?.context("Cook API key is missing")?;
     let mut body = serde_json::json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -67,7 +65,6 @@ pub(crate) async fn generate(
         .timeout(Duration::from_secs(1800))
         .build()?
         .post(format!("{}/v1/chat/completions", config.endpoint()))
-        .bearer_auth(key.trim())
         .json(&body);
     if let Some(ttl) = ttl {
         request = request.header(TTL_HEADER, ttl.to_string());

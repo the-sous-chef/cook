@@ -1,6 +1,6 @@
 # Cook
 
-Cook runs AI models from cookbooks and serves them through an authenticated
+Cook runs AI models from cookbooks and serves them through a local
 HTTP API and CLI. Clients can use its OpenAI and Anthropic endpoints or pass
 a prompt to `cook up` and capture the answer. Cook prepares missing dependencies
 and reuses model files and inference runtimes.
@@ -60,12 +60,17 @@ cook up lfm3
 ```
 
 `up` starts Cook automatically if needed and returns when the model is ready.
-The default API address is `http://127.0.0.1:3500`. The generated API key is in
-`~/Library/Application Support/Cook/api-key`, or `COOK_HOME/api-key` when set.
-Clients use that key as a Bearer token or `x-api-key`.
+Cook listens only on loopback and requires no API key. Any process on the
+machine, including one running under another user account, can list models
+and send inference requests.
 
-OpenAI clients use `http://127.0.0.1:3500/v1`; Anthropic clients use
-`http://127.0.0.1:3500`. The model name is `lfm3`. See
+```sh
+curl http://127.0.0.1:3500/v1/models
+```
+
+OpenAI clients use `http://127.0.0.1:3500/v1`. Anthropic clients use
+`http://127.0.0.1:3500`. The model name is `lfm3`. If your SDK requires an
+API key, use a placeholder such as `local`. See
 [API examples and routes](docs/cookbook.md#local-api).
 
 ## Idle timeout
@@ -89,7 +94,7 @@ value changes the running server's timeout. Omitting it preserves an existing
 server's setting; a new server defaults to `5m`.
 
 API clients can set the same timeout with an `X-Cook-TTL: 10m` header on an
-authenticated inference request. The most recent explicit setting applies to
+inference request. The most recent explicit setting applies to
 the whole server until changed or restarted. The header is consumed by Cook
 and is not forwarded to the inference engine. See the
 [client example](docs/cookbook.md#idle-timeout).
@@ -105,6 +110,10 @@ cook stop           # Stop Cook and all model work
 ```
 
 Cached model files and runtimes remain on disk after stopping Cook.
+`cook models remove lfm3` automatically stops `lfm3`, removes it from the
+catalog, and deletes its cached files if no other model uses them. Cook
+keeps recipes, runtimes, and the Hugging Face cache.
+
 `cook search` is unavailable in this build.
 
 The [cookbook guide](docs/cookbook.md) explains how to configure a recipe.

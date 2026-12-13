@@ -170,13 +170,27 @@ impl Fixture {
             .unwrap()
     }
 
+    async fn remove(&self, name: &str) -> Output {
+        self.server_command("models")
+            .args(["remove", name])
+            .output()
+            .await
+            .unwrap()
+    }
+
     fn runtime(&self) -> std::path::PathBuf {
         fs::read_to_string(self.home.path().join("runtime-path"))
             .unwrap()
             .into()
     }
 
-    fn snapshot(&self) -> std::path::PathBuf {
+    fn cached_snapshot(&self) -> std::path::PathBuf {
+        self.home
+            .path()
+            .join("models/LiquidAI/LFM3-1.7B-MLX-4bit/91f34088d6946482cbcae11b85d4657093618c34")
+    }
+
+    fn hub_snapshot(&self) -> std::path::PathBuf {
         self.home.path().join("hub/models--LiquidAI--LFM3-1.7B-MLX-4bit/snapshots/91f34088d6946482cbcae11b85d4657093618c34")
     }
 
@@ -262,9 +276,7 @@ async fn prompted_up_ttl_stops_cook_and_its_process_group_without_removing_cache
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"reply: hello\n");
-    let snapshot = fixture.home.path().join(
-        "models/LiquidAI/LFM3-1.7B-MLX-4bit/91f34088d6946482cbcae11b85d4657093618c34/complete.json",
-    );
+    let snapshot = fixture.cached_snapshot().join("complete.json");
     assert!(snapshot.exists());
     // A later client without an override must preserve the configured TTL.
     assert!(fixture.run("load").await.status.success());
@@ -326,12 +338,10 @@ async fn start_ttl_applies_without_a_model_and_invalid_cli_ttls_fail_before_load
 async fn api_ttl_waits_for_generation_and_complete_streams() {
     let mut fixture = Fixture::new().await;
     assert!(fixture.run("load").await.status.success());
-    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let base = format!("http://127.0.0.1:{}", fixture.port);
     let response = client
         .post(format!("{base}/v1/chat/completions"))
-        .bearer_auth(key.trim())
         .header("x-cook-ttl", "1s")
         .header("x-test-delay", "1.5")
         .send()
@@ -342,7 +352,6 @@ async fn api_ttl_waits_for_generation_and_complete_streams() {
     for path in ["/v1/chat/completions", "/v1/messages"] {
         let mut response = client
             .post(format!("{base}{path}"))
-            .bearer_auth(key.trim())
             .header("x-test-stream", "1")
             .send()
             .await
@@ -375,13 +384,11 @@ async fn api_ttl_waits_for_generation_and_complete_streams() {
 async fn api_ttl_starts_when_a_streaming_client_disconnects() {
     let mut fixture = Fixture::new().await;
     assert!(fixture.run("load").await.status.success());
-    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
     let mut response = reqwest::Client::builder()
         .no_proxy()
         .build()
         .unwrap()
         .post(format!("http://127.0.0.1:{}/v1/messages", fixture.port))
-        .bearer_auth(key.trim())
         .header("x-cook-ttl", "1s")
         .header("x-test-stream", "1")
         .send()
@@ -396,7 +403,7 @@ async fn api_ttl_starts_when_a_streaming_client_disconnects() {
 }
 
 #[tokio::test]
-async fn api_ttl_is_authenticated_validated_and_private_and_monitoring_does_not_renew_it() {
+async fn api_ttl_is_validated_and_private_and_monitoring_does_not_renew_it() {
     let mut fixture = Fixture::new().await;
     assert!(
         fixture
@@ -408,13 +415,11 @@ async fn api_ttl_is_authenticated_validated_and_private_and_monitoring_does_not_
             .status
             .success()
     );
-    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let base = format!("http://127.0.0.1:{}", fixture.port);
     let endpoint = format!("{base}/v1/messages");
     let response = client
         .post(&endpoint)
-        .bearer_auth(key.trim())
         .header("x-cook-ttl", "0")
         .send()
         .await
@@ -433,7 +438,6 @@ async fn api_ttl_is_authenticated_validated_and_private_and_monitoring_does_not_
     for value in ["bad", "-1", "1.5m", "18446744073709551615h"] {
         let response = client
             .post(&endpoint)
-            .bearer_auth(key.trim())
             .header("x-cook-ttl", value)
             .send()
             .await
@@ -447,7 +451,6 @@ async fn api_ttl_is_authenticated_validated_and_private_and_monitoring_does_not_
     assert_eq!(
         client
             .post(&endpoint)
-            .bearer_auth(key.trim())
             .header("x-cook-ttl", "0")
             .header("x-cook-ttl", "1s")
             .send()
@@ -458,7 +461,6 @@ async fn api_ttl_is_authenticated_validated_and_private_and_monitoring_does_not_
     );
     let response = client
         .post(&endpoint)
-        .bearer_auth(key.trim())
         .header("x-cook-ttl", "1s")
         .send()
         .await
@@ -467,25 +469,23 @@ async fn api_ttl_is_authenticated_validated_and_private_and_monitoring_does_not_
     response.bytes().await.unwrap();
     timeout(Duration::from_secs(5), async {
         while fixture.home.path().join("control.sock").exists() {
-            // Neither monitoring, failed authentication, nor malformed TTLs
+            // Monitoring, disallowed origins and malformed TTLs
             // may renew the idle timer or turn it off.
             for path in ["/health", "/models", "/v1/models"] {
                 let _ = client
                     .get(format!("{base}{path}"))
-                    .bearer_auth(key.trim())
                     .header("x-cook-ttl", "0")
                     .send()
                     .await;
             }
             let _ = client
                 .post(&endpoint)
-                .bearer_auth("wrong-key")
+                .header("Origin", "https://untrusted.invalid")
                 .header("x-cook-ttl", "0")
                 .send()
                 .await;
             let _ = client
                 .post(&endpoint)
-                .bearer_auth(key.trim())
                 .header("x-cook-ttl", "0")
                 .header("x-cook-ttl", "1s")
                 .send()
@@ -919,18 +919,18 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     let started = fixture.server_command("start").output().await.unwrap();
     assert!(started.status.success());
     assert!(String::from_utf8_lossy(&started.stdout).contains("Cook is running"));
+    assert!(!String::from_utf8_lossy(&started.stderr).contains("API key"));
+    assert!(!fixture.home.path().join("api-key").exists());
     assert!(!fixture.home.path().join("runtimes").exists());
     assert!(!fixture.home.path().join("models").exists());
     assert!(!fixture.home.path().join("syncs").exists());
     assert!(!fixture.home.path().join("engine.sock").exists());
     fs::write(&recipe, include_str!("../cookbook/lfm3.toml")).unwrap();
-    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let base = format!("http://127.0.0.1:{}", fixture.port);
     assert_eq!(
         client
             .get(format!("{base}/health"))
-            .bearer_auth(key.trim())
             .send()
             .await
             .unwrap()
@@ -940,7 +940,6 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(
         client
             .get(format!("{base}/v1/models"))
-            .bearer_auth(key.trim())
             .send()
             .await
             .unwrap()
@@ -952,7 +951,6 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(
         client
             .post(format!("{base}/v1/messages"))
-            .header("x-api-key", key.trim())
             .send()
             .await
             .unwrap()
@@ -970,10 +968,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert!(!fixture.home.path().join("runtimes").exists());
     assert!(!fixture.home.path().join("syncs").exists());
     assert!(!fixture.home.path().join("launches").exists());
-    let snapshot = fixture
-        .home
-        .path()
-        .join("models/LiquidAI/LFM3-1.7B-MLX-4bit/91f34088d6946482cbcae11b85d4657093618c34");
+    let snapshot = fixture.cached_snapshot();
     assert!(snapshot.join("model.safetensors").exists());
     assert!(snapshot.join("complete.json").exists());
 
@@ -1000,7 +995,6 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     }
     let catalog = client
         .get(format!("{base}/models"))
-        .bearer_auth(key.trim())
         .send()
         .await
         .unwrap()
@@ -1045,7 +1039,6 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     let standard_model = serde_json::json!({"id":"lfm3","object":"model","created":catalog[0]["created"],"owned_by":"LiquidAI","shutdown_date":null});
     let oai = client
         .get(format!("{base}/v1/models"))
-        .bearer_auth(key.trim())
         .send()
         .await
         .unwrap()
@@ -1058,7 +1051,6 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     );
     let model = client
         .get(format!("{base}/v1/models/lfm3"))
-        .bearer_auth(key.trim())
         .send()
         .await
         .unwrap()
@@ -1069,7 +1061,6 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(
         client
             .get(format!("{base}/v1/models/unknown"))
-            .bearer_auth(key.trim())
             .send()
             .await
             .unwrap()
@@ -1083,7 +1074,6 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert!(alive(engine) && alive(worker));
     let loaded = client
         .get(format!("{base}/models"))
-        .bearer_auth(key.trim())
         .send()
         .await
         .unwrap()
@@ -1105,7 +1095,6 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     );
     let raw = client
         .get(format!("{base}/models"))
-        .bearer_auth(key.trim())
         .send()
         .await
         .unwrap()
@@ -1132,7 +1121,6 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(
         client
             .get(format!("{base}/health"))
-            .bearer_auth(key.trim())
             .send()
             .await
             .unwrap()
@@ -1142,7 +1130,6 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(
         client
             .get(format!("{base}/v1/models"))
-            .bearer_auth(key.trim())
             .send()
             .await
             .unwrap()
@@ -1188,6 +1175,204 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
         expected
     );
     fixture.finish().await;
+}
+
+#[tokio::test]
+async fn models_remove_stops_only_the_named_model_and_keeps_shared_files_until_last_use() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    let snapshot = fixture.cached_snapshot();
+    let recipe = home.join("cookbook/lfm3.toml");
+    fs::copy(&recipe, home.join("cookbook/shared.toml")).unwrap();
+    assert!(fixture.run("up").await.status.success());
+    let engine = pid(&home.join("engine.pid"));
+    let worker = pid(&home.join("worker.pid"));
+    let runtime = fixture.runtime();
+    assert!(
+        fixture
+            .server_command("pull")
+            .arg("shared")
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let removed = fixture.remove("shared").await;
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&removed.stdout).contains("Removed shared"));
+    assert!(alive(engine));
+    assert!(snapshot.join("model.safetensors").exists());
+    let base = format!("http://127.0.0.1:{}", fixture.port);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(
+        client
+            .get(format!("{base}/v1/models/shared"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let models: Vec<serde_json::Value> = client
+        .get(format!("{base}/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["name"], "lfm3");
+    assert_eq!(models[0]["loaded"], true);
+
+    assert!(fixture.remove("lfm3").await.status.success());
+    assert!(!alive(engine) && !alive(worker));
+    assert!(!home.join("engine.sock").exists());
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/chat/completions"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        503
+    );
+    assert!(!snapshot.exists());
+    assert!(recipe.is_file() && runtime.is_dir());
+    assert!(fixture.hub_snapshot().join("model.safetensors").is_file());
+    assert_eq!(fs::read_to_string(home.join("models.json")).unwrap(), "[]");
+    let absent = fixture.remove("lfm3").await;
+    assert!(!absent.status.success());
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("lfm3 not found"));
+    assert!(fixture.run("pull").await.status.success());
+    assert!(snapshot.join("model.safetensors").is_file());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn models_remove_cancels_an_initial_load_before_registration() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    fs::write(home.join("block-setup"), "").unwrap();
+    let starting = fixture
+        .command("up")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(|| home.join("setup.pid").exists()).await;
+    let setup = pid(&home.join("setup.pid"));
+    let removed = fixture.remove("lfm3").await;
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(!alive(setup));
+    assert!(!starting.wait_with_output().await.unwrap().status.success());
+    assert!(!fixture.cached_snapshot().exists());
+    assert!(home.join("control.sock").exists());
+    assert!(!fixture.remove("lfm3").await.status.success());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn models_remove_cancels_a_pending_pull_and_preserves_the_other_models_snapshot() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    fs::copy(
+        home.join("cookbook/lfm3.toml"),
+        home.join("cookbook/shared.toml"),
+    )
+    .unwrap();
+    assert!(fixture.run("pull").await.status.success());
+
+    // Hold the snapshot lock. Cook tightens permissions when it opens the
+    // lock file, so we know the second pull is waiting before removing it.
+    let snapshot = fixture.cached_snapshot();
+    let lock = fs::File::open(snapshot.join("download.lock")).unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    lock.set_permissions(fs::Permissions::from_mode(0o644))
+        .unwrap();
+    let pulling = fixture
+        .server_command("pull")
+        .arg("shared")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(|| lock.metadata().unwrap().permissions().mode() & 0o777 == 0o600).await;
+    let removed = fixture.remove("shared").await;
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    drop(lock);
+    assert!(!pulling.wait_with_output().await.unwrap().status.success());
+    assert!(snapshot.join("model.safetensors").is_file());
+    assert!(fixture.remove("lfm3").await.status.success());
+    assert!(!snapshot.exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn models_remove_uses_the_saved_revision_without_starting_cook() {
+    let mut fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    assert!(fixture.run("pull").await.status.success());
+    assert!(
+        fixture
+            .server_command("stop")
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(fixture.controller.wait().await.unwrap().success());
+    let snapshot = fixture.cached_snapshot();
+    fs::write(home.join("cookbook/lfm3.toml"), "broken recipe").unwrap();
+    let lock = fs::File::open(home.join("controller.lock")).unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    assert!(!fixture.remove("lfm3").await.status.success());
+    drop(lock);
+    for args in [
+        vec!["remove"],
+        vec!["remove", "../lfm3"],
+        vec!["--json", "remove", "lfm3"],
+    ] {
+        let error = fixture
+            .server_command("models")
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(error.status.code(), Some(2));
+    }
+    assert!(snapshot.join("complete.json").is_file());
+    let removed = fixture.remove("lfm3").await;
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(!snapshot.exists());
+    assert!(!home.join("control.sock").exists());
+    assert!(!home.join("runtimes").exists());
+    let models = fixture
+        .server_command("models")
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(models.stdout, b"[]");
 }
 
 #[tokio::test]
@@ -1316,12 +1501,6 @@ async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_
         .await
         .unwrap();
     });
-    fs::write(home.path().join("api-key"), "legacy-key").unwrap();
-    fs::set_permissions(
-        home.path().join("api-key"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
     for args in [
         vec!["start"],
         vec!["pull", "lfm3"],
@@ -1332,6 +1511,7 @@ async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_
         vec!["down", "small"],
         vec!["start", "--ttl", "1m"],
         vec!["load", "lfm3", "--ttl", "1m"],
+        vec!["models", "remove", "lfm3"],
     ] {
         let output = timeout(
             Duration::from_secs(10),
@@ -1349,6 +1529,12 @@ async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_
         if args.contains(&"small") {
             assert!(!output.status.success());
             assert!(error.contains("only supports LFM3"), "{error}");
+        } else if args.contains(&"remove") {
+            assert!(!output.status.success());
+            assert!(
+                error.contains("models remove") && error.contains("cook stop"),
+                "{error}"
+            );
         } else if args.contains(&"--ttl") {
             assert!(!output.status.success());
             assert!(error.contains("does not support --ttl"), "{error}");
@@ -1386,6 +1572,9 @@ async fn concurrent_bare_start_launches_one_server_without_recipes_or_uv() {
             .kill_on_drop(true);
         command
     };
+    // An old key file should neither block startup nor get overwritten.
+    let legacy = home.path().join("api-key");
+    fs::write(&legacy, "obsolete").unwrap();
     let (first, second) = tokio::join!(command("start").output(), command("start").output());
     let first = first.unwrap();
     let second = second.unwrap();
@@ -1406,6 +1595,7 @@ async fn concurrent_bare_start_launches_one_server_without_recipes_or_uv() {
         String::from_utf8_lossy(&second.stderr)
     );
     assert!(empty);
+    assert_eq!(fs::read_to_string(legacy).unwrap(), "obsolete");
     assert!(stopped.status.success());
     assert!(!home.path().join("control.sock").exists());
 }
@@ -1763,7 +1953,7 @@ async fn recipes_cannot_choose_executable_code_or_escape_the_parent() {
 }
 
 #[tokio::test]
-async fn local_api_requires_a_private_key_and_rejects_unsafe_recipe_files() {
+async fn local_api_works_without_a_key_and_rejects_unsafe_recipe_files() {
     use std::os::unix::fs::symlink;
     let fixture = Fixture::new().await;
     let path = fixture.home.path().join("cookbook/lfm3.toml");
@@ -1777,11 +1967,7 @@ async fn local_api_requires_a_private_key_and_rejects_unsafe_recipe_files() {
     assert!(!fixture.run("load").await.status.success());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(fixture.run("load").await.status.success());
-    let key_path = fixture.home.path().join("api-key");
-    assert_eq!(
-        fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    assert!(!fixture.home.path().join("api-key").exists());
     assert_eq!(
         fs::metadata(fixture.home.path().join("control.sock"))
             .unwrap()
@@ -1790,38 +1976,15 @@ async fn local_api_requires_a_private_key_and_rejects_unsafe_recipe_files() {
             & 0o777,
         0o600
     );
-    let key = fs::read_to_string(&key_path).unwrap();
-    assert_eq!(key.trim().len(), 64);
     let endpoint = format!("http://127.0.0.1:{}/v1/models", fixture.port);
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     assert_eq!(
         client.get(&endpoint).send().await.unwrap().status(),
-        reqwest::StatusCode::UNAUTHORIZED
-    );
-    assert!(
-        client
-            .get(&endpoint)
-            .bearer_auth(key.trim())
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .is_success()
+        reqwest::StatusCode::OK
     );
     assert_eq!(
         client
             .get(&endpoint)
-            .bearer_auth("wrong-key")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        client
-            .get(&endpoint)
-            .bearer_auth(key.trim())
             .header("Origin", "https://untrusted.invalid")
             .send()
             .await
@@ -1839,23 +2002,11 @@ async fn local_api_requires_a_private_key_and_rejects_unsafe_recipe_files() {
     ] {
         let url = format!("http://127.0.0.1:{}{path}", fixture.port);
         assert_eq!(
-            client
-                .get(&url)
-                .bearer_auth(key.trim())
-                .send()
-                .await
-                .unwrap()
-                .status(),
+            client.get(&url).send().await.unwrap().status(),
             reqwest::StatusCode::NOT_FOUND
         );
         assert_eq!(
-            client
-                .post(&url)
-                .bearer_auth(key.trim())
-                .send()
-                .await
-                .unwrap()
-                .status(),
+            client.post(&url).send().await.unwrap().status(),
             reqwest::StatusCode::NOT_FOUND
         );
     }
@@ -1865,7 +2016,6 @@ async fn local_api_requires_a_private_key_and_rejects_unsafe_recipe_files() {
                 "http://127.0.0.1:{}/v1/chat/completions",
                 fixture.port
             ))
-            .bearer_auth(key.trim())
             .send()
             .await
             .unwrap()
@@ -1890,20 +2040,28 @@ async fn checkpoint_metadata_cannot_load_custom_python_or_external_weight_paths(
     config["architectures"] = serde_json::json!(["CustomModel"]);
     cases.push(config);
     for config in cases {
-        fs::write(fixture.snapshot().join("config.json"), config.to_string()).unwrap();
+        fs::write(
+            fixture.hub_snapshot().join("config.json"),
+            config.to_string(),
+        )
+        .unwrap();
         assert!(!fixture.run("load").await.status.success());
         assert!(!fixture.home.path().join("launches").exists());
     }
-    fs::write(fixture.snapshot().join("config.json"), baseline.to_string()).unwrap();
     fs::write(
-        fixture.snapshot().join("model.safetensors.index.json"),
+        fixture.hub_snapshot().join("config.json"),
+        baseline.to_string(),
+    )
+    .unwrap();
+    fs::write(
+        fixture.hub_snapshot().join("model.safetensors.index.json"),
         serde_json::json!({"weight_map":{"weight":"../../outside.safetensors"}}).to_string(),
     )
     .unwrap();
     assert!(!fixture.run("load").await.status.success());
     assert!(!fixture.home.path().join("launches").exists());
     fs::write(
-        fixture.snapshot().join("model.safetensors.index.json"),
+        fixture.hub_snapshot().join("model.safetensors.index.json"),
         serde_json::json!({"weight_map":{"weight":"model.safetensors"}}).to_string(),
     )
     .unwrap();
@@ -1931,10 +2089,6 @@ async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_inj
     assert!(!args.contains(&"--port".into()));
     assert!(!args.contains(&"--host".into()));
     assert!(!args.contains(&"--middleware".into()));
-    let key = fs::read_to_string(fixture.home.path().join("api-key"))
-        .unwrap()
-        .trim()
-        .to_owned();
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -1945,11 +2099,10 @@ async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_inj
         .no_proxy()
         .build()
         .unwrap();
-    // The public Cook credential is not the engine credential.
+    // Direct requests to the private engine still need its per-launch token.
     assert_eq!(
         direct
             .get("http://engine/v1/models")
-            .bearer_auth(&key)
             .send()
             .await
             .unwrap()
@@ -1965,7 +2118,7 @@ async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_inj
         "/v1/messages",
         "/v1/messages/count_tokens",
     ] {
-        let mut request = client
+        let response = client
             .post(format!("{base}{path}?test=unchanged"))
             .header("content-type", "application/json")
             .header("anthropic-version", "2023-06-01")
@@ -1974,13 +2127,10 @@ async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_inj
             .header("x-forwarded-for", "untrusted")
             .header("connection", "x-client-hop")
             .header("x-client-hop", "do-not-forward")
-            .body(body);
-        request = if path.starts_with("/v1/messages") {
-            request.header("x-api-key", &key)
-        } else {
-            request.bearer_auth(&key)
-        };
-        let response = request.send().await.unwrap();
+            .body(body)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200, "{path}");
         assert_eq!(response.headers()["x-request-id"], "engine-request");
         assert!(!response.headers().contains_key("x-private-hop"));
@@ -1995,34 +2145,38 @@ async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_inj
         assert!(!headers.contains_key("cookie"));
         assert!(!headers.contains_key("x-forwarded-for"));
         assert!(!headers.contains_key("x-client-hop"));
-        assert_ne!(headers["authorization"], format!("Bearer {key}"));
     }
+    // SDKs may insist on sending a placeholder. Discard all client credentials.
+    let echoed: serde_json::Value = client
+        .post(format!("{base}/v1/messages"))
+        .bearer_auth("sdk-placeholder")
+        .header("x-api-key", "unused")
+        .header("x-api-key", "another")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let headers = echoed["headers"].as_object().unwrap();
+    assert!(!headers.contains_key("x-api-key"));
+    assert_ne!(headers["authorization"], "Bearer sdk-placeholder");
+
     let denied = client
         .post(format!("{base}/v1/messages"))
+        .header("Origin", "https://untrusted.invalid")
         .send()
         .await
         .unwrap();
-    assert_eq!(denied.status(), 401);
+    assert_eq!(denied.status(), 403);
     assert_eq!(
         denied.json::<serde_json::Value>().await.unwrap()["error"]["type"],
-        "authentication_error"
+        "permission_error"
     );
-    // Conflicting and duplicate credentials must fail instead of being ambiguous.
-    for request in [
-        client
-            .get(format!("{base}/v1/models"))
-            .bearer_auth(&key)
-            .header("x-api-key", "wrong"),
-        client
-            .get(format!("{base}/v1/models"))
-            .header("x-api-key", &key)
-            .header("x-api-key", "wrong"),
-    ] {
-        assert_eq!(request.send().await.unwrap().status(), 401);
-    }
     let error = client
         .post(format!("{base}/v1/messages"))
-        .header("x-api-key", &key)
         .header("x-test-status", "429")
         .body("original")
         .send()
@@ -2035,7 +2189,6 @@ async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_inj
     );
     let redirect = client
         .post(format!("{base}/v1/messages"))
-        .header("x-api-key", &key)
         .header("x-test-status", "302")
         .header("x-test-redirect", "1")
         .send()
@@ -2051,7 +2204,6 @@ async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_inj
         assert_eq!(
             client
                 .post(format!("{base}{path}"))
-                .bearer_auth(&key)
                 .send()
                 .await
                 .unwrap()
@@ -2067,7 +2219,6 @@ async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_inj
 async fn native_inference_json_is_forwarded_byte_for_byte_including_nulls() {
     let fixture = Fixture::new().await;
     assert!(fixture.run("load").await.status.success());
-    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     for (path, expected) in [
         (
@@ -2081,7 +2232,6 @@ async fn native_inference_json_is_forwarded_byte_for_byte_including_nulls() {
     ] {
         let response = client
             .post(format!("http://127.0.0.1:{}{path}", fixture.port))
-            .bearer_auth(key.trim())
             .header("x-test-native", "1")
             .send()
             .await
@@ -2094,7 +2244,6 @@ async fn native_inference_json_is_forwarded_byte_for_byte_including_nulls() {
             "http://127.0.0.1:{}/v1/chat/completions",
             fixture.port
         ))
-        .bearer_auth(key.trim())
         .header("x-test-native", "error")
         .header("x-test-status", "400")
         .send()
@@ -2112,12 +2261,10 @@ async fn native_inference_json_is_forwarded_byte_for_byte_including_nulls() {
 async fn gateway_streams_events_before_the_engine_finishes() {
     let fixture = Fixture::new().await;
     assert!(fixture.run("load").await.status.success());
-    let key = fs::read_to_string(fixture.home.path().join("api-key")).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     for path in ["/v1/chat/completions", "/v1/messages"] {
         let mut response = client
             .post(format!("http://127.0.0.1:{}{path}", fixture.port))
-            .header("x-api-key", key.trim())
             .header("x-test-stream", "1")
             .body(r#"{"model":"lfm3","stream":true}"#)
             .send()
@@ -2144,7 +2291,6 @@ async fn gateway_streams_events_before_the_engine_finishes() {
     // Stop must also close a stream which has not finished.
     let mut response = client
         .post(format!("http://127.0.0.1:{}/v1/messages", fixture.port))
-        .header("x-api-key", key.trim())
         .header("x-test-stream", "1")
         .send()
         .await

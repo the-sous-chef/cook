@@ -6,13 +6,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use tokio::net::UnixStream;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    Config,
+    Config, ModelName, Request, connect_if_running, controller, exchange,
     history::{History, Quantization},
-    security,
 };
 
 #[derive(Deserialize)]
@@ -26,16 +24,28 @@ struct TableModel {
     last_used: Option<u64>,
 }
 
+pub(crate) async fn remove(config: &Config, model: ModelName) -> Result<()> {
+    let message = match connect_if_running(config).await? {
+        Some(stream) => exchange(config, stream, Request::Remove { model }).await?,
+        None => {
+            // An absent socket alone doesn't exclude a starting or stopping server.
+            let _lock = controller::try_lock(config)?
+                .context("Cook is starting or stopping. Retry removal in a moment")?;
+            History::load(&config.home)?.remove(&model, None, [])?
+        }
+    };
+    println!("{message}");
+    Ok(())
+}
+
 pub(crate) async fn list(config: &Config, json: bool) -> Result<()> {
-    let bytes = match UnixStream::connect(config.socket()).await {
-        Ok(stream) => {
+    let bytes = match connect_if_running(config).await? {
+        Some(stream) => {
             ensure!(
                 stream.peer_cred()?.uid() == unsafe { libc::geteuid() },
                 "Cook controller belongs to another user"
             );
             drop(stream);
-            let key =
-                security::read(&config.home.join("api-key"))?.context("Cook API key is missing")?;
             reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -43,7 +53,6 @@ pub(crate) async fn list(config: &Config, json: bool) -> Result<()> {
                 .timeout(Duration::from_secs(5))
                 .build()?
                 .get(format!("{}/models", config.endpoint()))
-                .bearer_auth(key.trim())
                 .send()
                 .await
                 .context("Cannot fetch models from Cook")?
@@ -52,15 +61,7 @@ pub(crate) async fn list(config: &Config, json: bool) -> Result<()> {
                 .await?
                 .to_vec()
         }
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            serde_json::to_vec(&History::load(&config.home)?.details(None))?
-        }
-        Err(error) => return Err(error).context("Cannot connect to the Cook controller"),
+        None => serde_json::to_vec(&History::load(&config.home)?.details(None))?,
     };
     let output = if json {
         bytes

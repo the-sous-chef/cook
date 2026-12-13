@@ -50,8 +50,11 @@ enum Action {
     Down { model: ModelName },
     /// Download a model
     Pull { model: ModelName },
-    /// List models available on this Cook server
+    /// List or remove local models
+    #[command(args_conflicts_with_subcommands = true)]
     Models {
+        #[command(subcommand)]
+        command: Option<ModelsCommand>,
         /// Output the raw Cook model catalog as JSON
         #[arg(long)]
         json: bool,
@@ -72,6 +75,12 @@ enum Action {
     },
     /// Stop the Cook server
     Stop,
+}
+
+#[derive(Subcommand)]
+enum ModelsCommand {
+    /// Stop the model if active and remove it and its unshared cached files
+    Remove { name: ModelName },
 }
 
 #[derive(Clone)]
@@ -135,6 +144,10 @@ pub(crate) enum Request {
         model: ModelName,
         action: ModelAction,
     },
+    // Removal always requires an explicit name, even on the legacy protocol.
+    Remove {
+        model: ModelName,
+    },
     Shutdown,
 }
 
@@ -178,7 +191,6 @@ async fn run() -> Result<()> {
             foreground: false,
             ttl,
         } => {
-            eprintln!("API key: {}", config.home.join("api-key").display());
             let stream = connect_or_launch(&config).await?;
             let request = match ttl {
                 Some(_) => Request::Start { ttl },
@@ -187,7 +199,10 @@ async fn run() -> Result<()> {
             println!("{}", exchange(&config, stream, request).await?);
             Ok(())
         }
-        Action::Models { json } => models::list(&config, json).await,
+        Action::Models { command, json } => match command {
+            None => models::list(&config, json).await,
+            Some(ModelsCommand::Remove { name }) => models::remove(&config, name).await,
+        },
         Action::Pull { model } => {
             println!(
                 "{}",
@@ -217,44 +232,49 @@ async fn run() -> Result<()> {
     }
 }
 
-async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
+async fn connect_if_running(config: &Config) -> Result<Option<UnixStream>> {
     match UnixStream::connect(config.socket()).await {
-        Ok(stream) => {
-            let shutdown = model.is_none();
-            let request = match model {
-                Some(model) => Request::Model {
-                    model,
-                    action: ModelAction::StopModel,
-                },
-                None => Request::Shutdown,
-            };
-            let message = exchange(config, stream, request).await?;
-            println!("{message}");
-            if shutdown {
-                timeout(Duration::from_secs(15), async {
-                    while config.socket().exists() {
-                        sleep(Duration::from_millis(25)).await;
-                    }
-                })
-                .await
-                .context("Cook is still shutting down; check controller.log")?;
-            }
-            Ok(())
-        }
+        Ok(stream) => Ok(Some(stream)),
         Err(error)
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
             ) =>
         {
-            println!(
-                "{} is already stopped",
-                model.as_ref().map_or("Cook", ModelName::as_str)
-            );
-            Ok(())
+            Ok(None)
         }
         Err(error) => Err(error).context("Cannot connect to the Cook controller"),
     }
+}
+
+async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
+    let Some(stream) = connect_if_running(config).await? else {
+        println!(
+            "{} is already stopped",
+            model.as_ref().map_or("Cook", ModelName::as_str)
+        );
+        return Ok(());
+    };
+    let shutdown = model.is_none();
+    let request = match model {
+        Some(model) => Request::Model {
+            model,
+            action: ModelAction::StopModel,
+        },
+        None => Request::Shutdown,
+    };
+    let message = exchange(config, stream, request).await?;
+    println!("{message}");
+    if shutdown {
+        timeout(Duration::from_secs(15), async {
+            while config.socket().exists() {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("Cook is still shutting down; check controller.log")?;
+    }
+    Ok(())
 }
 
 async fn prepare_model(config: &Config, model: &ModelName, action: ModelAction) -> Result<String> {
@@ -268,7 +288,6 @@ async fn prepare_model(config: &Config, model: &ModelName, action: ModelAction) 
         if pull { "Pulling" } else { "Loading" }
     );
     eprintln!("Logs: {}", config.log(model).display());
-    eprintln!("API key: {}", config.home.join("api-key").display());
     let stream = connect_or_launch(config).await?;
     exchange(
         config,
@@ -282,14 +301,8 @@ async fn prepare_model(config: &Config, model: &ModelName, action: ModelAction) 
 }
 
 async fn connect_or_launch(config: &Config) -> Result<UnixStream> {
-    match UnixStream::connect(config.socket()).await {
-        Ok(stream) => return Ok(stream),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) => {}
-        Err(error) => return Err(error).context("Cannot connect to the Cook controller"),
+    if let Some(stream) = connect_if_running(config).await? {
+        return Ok(stream);
     }
     let log = security::private_file(&config.home.join("controller.log"), true)?;
     let mut command = security::command(env::current_exe()?);
@@ -376,6 +389,15 @@ async fn exchange(config: &Config, stream: UnixStream, request: Request) -> Resu
         response = send_request(UnixStream::connect(config.socket()).await?, &legacy).await?;
     }
     if !response.ok {
+        if matches!(request, Request::Remove { .. })
+            && response
+                .message
+                .starts_with("Invalid control request: unknown variant ")
+        {
+            bail!(
+                "The running Cook server does not support `models remove`. Run `cook stop`, then retry"
+            );
+        }
         if matches!(
             request,
             Request::Start { .. }

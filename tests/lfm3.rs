@@ -113,7 +113,7 @@ impl Cook {
     }
 
     async fn chat(&self) -> Result<()> {
-        let key = fs::read_to_string(self.home.path().join("api-key"))?;
+        assert!(!self.home.path().join("api-key").exists());
         let response: Value = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(120))
@@ -122,7 +122,6 @@ impl Cook {
                 "http://127.0.0.1:{}/v1/chat/completions",
                 self.port
             ))
-            .bearer_auth(key.trim())
             .json(&json!({
                 "model": "lfm3",
                 "messages": [{"role": "user", "content": "Say hello"}],
@@ -142,7 +141,7 @@ impl Cook {
             !text.contains("</think>") && !text.contains("<think>"),
             "Unexpected thinking tags in chat"
         );
-        eprintln!("Authenticated chat: {text:?}");
+        eprintln!("Local chat: {text:?}");
         Ok(())
     }
 }
@@ -260,28 +259,39 @@ async fn macos_lfm3() -> Result<()> {
         0,
         "Worker group still alive"
     );
-    cook.prompt("From stdin after restart", "-").await?;
+    let active = cook.prompt("From stdin after restart", "-").await?;
     assert_eq!(manifest.metadata()?.modified()?, cached);
+    cook.check(&["models", "remove", "lfm3"]).await?;
+    assert_eq!(cook.check(&["models", "--json"]).await?, "[]");
+    assert!(home.join("control.sock").exists());
+    assert!(!home.join("engine.sock").exists());
+    assert_ne!(
+        unsafe { libc::kill(-active, 0) },
+        0,
+        "Worker group still alive after removal"
+    );
+    assert!(!home.join(&snapshot).exists());
+    assert!(home.join("runtimes").exists());
     cook.check(&["stop"]).await?;
 
     let pull = Cook::new()?;
     pull.check(&["pull", "lfm3"]).await?;
     pull.catalog(false, &recipe).await?;
-    assert!(
-        pull.home
-            .path()
-            .join(&snapshot)
-            .join("complete.json")
-            .is_file()
-    );
+    let manifest = pull.home.path().join(&snapshot).join("complete.json");
+    assert!(manifest.is_file());
     assert!(!pull.home.path().join("runtimes").exists());
     assert!(!pull.home.path().join("engine.sock").exists());
     pull.check(&["stop"]).await?;
 
     // Damage only Cook's temporary manifest, never shared Hub artifacts.
     fs::write(manifest, "bad manifest")?;
-    let failed = cook.command(&["up", "lfm3", "Say hello"]).output()?;
+    let failed = pull.command(&["up", "lfm3", "Say hello"]).output()?;
     assert!(!failed.status.success() && failed.stdout.is_empty());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("Invalid cached model manifest"));
+    pull.check(&["stop"]).await?;
+    pull.check(&["models", "remove", "lfm3"]).await?;
+    assert_eq!(pull.check(&["models", "--json"]).await?, "[]");
+    assert!(!pull.home.path().join(&snapshot).exists());
+    assert!(!pull.home.path().join("control.sock").exists());
     Ok(())
 }

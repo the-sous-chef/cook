@@ -17,7 +17,11 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-use crate::{preflight, recipe::Recipe, security};
+use crate::{
+    preflight,
+    recipe::{Model, Recipe},
+    security,
+};
 
 const OPTIONAL: &[&str] = &[
     "tokenizer_config.json",
@@ -44,6 +48,58 @@ struct Manifest {
 struct Artifact {
     name: String,
     size: u64,
+}
+
+/// Move the recorded snapshot aside so a failed catalog write can restore it.
+pub(crate) fn stage_removal(
+    mut path: PathBuf,
+    source: &str,
+    revision: &str,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    // The catalog is persisted input. Validate it independently of today's recipe.
+    Model::validate_source(source, revision)?;
+    for component in ["models"]
+        .into_iter()
+        .chain(source.split('/'))
+        .chain([revision])
+    {
+        path.push(component);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            metadata.is_dir()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o022 == 0,
+            "Unsafe model cache directory: {}",
+            path.display()
+        );
+    }
+    let lock = security::private_file(&path.join("download.lock"), false)?;
+    lock.try_lock_exclusive()
+        .context("Model snapshot is in use")?;
+    // A damaged or missing manifest should not prevent removal. Check the
+    // directory itself and refuse to delete anything outside Cook's file set.
+    for entry in fs::read_dir(&path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .context("Unexpected filename in model snapshot")?;
+        ensure!(
+            entry.file_type()?.is_file()
+                && (matches!(name, "complete.json" | "download.lock")
+                    || (safe_name(name) && supported(name))
+                    || Partial::is_name(name)),
+            "Unexpected file in model snapshot: {}",
+            entry.path().display()
+        );
+    }
+    let staged = path.with_file_name(format!(".removing-{}", security::random_key()?));
+    fs::rename(&path, &staged).context("Cannot move model snapshot for removal")?;
+    Ok(Some((path, staged)))
 }
 
 pub(crate) async fn acquire(recipe: &Recipe, home: &Path, log: &Path) -> Result<PathBuf> {
@@ -315,6 +371,12 @@ fn record(log: &Path, message: &str) -> Result<()> {
 struct Partial(PathBuf);
 
 impl Partial {
+    fn is_name(name: &str) -> bool {
+        name.strip_prefix('.')
+            .and_then(|s| s.strip_suffix(".partial"))
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+    }
+
     fn new(directory: &Path) -> Result<Self> {
         Ok(Self(
             directory.join(format!(".{}.partial", security::random_key()?)),

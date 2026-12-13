@@ -394,7 +394,12 @@ impl Recipe {
 
 impl Model {
     fn validate(&self) -> Result<()> {
-        let parts: Vec<_> = self.id.split('/').collect();
+        Self::validate_source(&self.id, &self.revision)?;
+        self.metadata.validate()
+    }
+
+    pub(crate) fn validate_source(id: &str, revision: &str) -> Result<()> {
+        let parts: Vec<_> = id.split('/').collect();
         ensure!(
             parts.len() == 2
                 && parts.iter().all(|part| {
@@ -409,10 +414,9 @@ impl Model {
             "Model must be a Hugging Face owner/repository ID, not a URL, path, or option"
         );
         ensure!(
-            self.revision.len() == 40 && self.revision.bytes().all(|c| c.is_ascii_hexdigit()),
+            revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit()),
             "Model revision must be an immutable 40-character commit SHA"
         );
-        self.metadata.validate()?;
         Ok(())
     }
 }

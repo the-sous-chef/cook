@@ -104,37 +104,9 @@ pub(crate) fn write(path: &Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn api_key(home: &Path) -> Result<String> {
-    let path = home.join("api-key");
-    if let Some(key) = read(&path)? {
-        let key = key.trim();
-        ensure!(
-            fs::metadata(&path)?.mode() & 0o077 == 0,
-            "API key must have permissions 0600"
-        );
-        ensure!(
-            key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()),
-            "Invalid Cook API key"
-        );
-        return Ok(key.into());
-    }
-    let key = random_key()?;
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-    {
-        Ok(mut file) => file.write_all(format!("{key}\n").as_bytes())?,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return api_key(home),
-        Err(error) => return Err(error).context("Cannot save API key"),
-    }
-    Ok(key)
-}
-
 pub(crate) fn random_key() -> Result<String> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).context("Cannot generate API key")?;
+    getrandom::fill(&mut bytes).context("Cannot generate random bytes")?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 

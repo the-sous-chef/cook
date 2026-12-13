@@ -177,31 +177,49 @@ from the inference environment. Model acquisition is completed by Cook rather
 than delegated to the inference server. These offline settings are library
 configuration, not an OS network sandbox.
 
-## Local API
+## Remove a model
 
-The Rust Cook API binds to loopback. The underlying vLLM HTTP API listens only
-on a private Unix socket and is reached through Cook. A generated API key is saved in
-`COOK_HOME/api-key` with permissions 0600; the CLI prints the file's location.
-Clients use that key as a Bearer token. For example:
-
-```python
-from pathlib import Path
-from openai import OpenAI
-
-key = (Path.home() / "Library/Application Support/Cook/api-key").read_text().strip()
-client = OpenAI(base_url="http://127.0.0.1:3500/v1", api_key=key)
-```
-
-To list known model names using the default Cook home:
+Use the name shown by `cook models`. Cook automatically stops the named model
+and cancels any load or download in progress for it. This interrupts active
+inference requests for that model and leaves the Cook server running.
 
 ```sh
-read -r COOK_API_KEY < ~/Library/"Application Support"/Cook/api-key
-curl http://127.0.0.1:3500/v1/models \
-  -H "Authorization: Bearer $COOK_API_KEY"
+cook models remove lfm3
 ```
 
-Keep the key-reading command on one line. A newline inside a quoted path becomes
-part of the filename.
+Cook removes the catalog entry and deletes the cached revision when no
+other model or active job uses it. The recipe, logs, Python runtime, and
+Hugging Face cache stay in place. You can run `cook pull lfm3` or
+`cook up lfm3` to get the model again.
+
+Removal works with the server running or stopped. An unknown model name
+returns an error. When the server is running, the CLI sends the request
+over Cook's private control socket. The HTTP API has no delete route.
+
+## Local API
+
+Cook listens on `127.0.0.1:3500` by default. Any local process, including one
+running as another user, can list models and send inference requests without
+an API key. The underlying vLLM HTTP API listens only on a private Unix socket.
+
+List known models with curl.
+
+```sh
+curl http://127.0.0.1:3500/v1/models
+```
+
+If an SDK requires an API key, use a placeholder such as `local`. Cook ignores
+`Authorization` and `x-api-key` headers and strips them before forwarding requests.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:3500/v1", api_key="local")
+```
+
+If a previous version of Cook is running, use `cook stop` and restart it with
+the new binary. Cook leaves any old `COOK_HOME/api-key` file untouched and
+ignores it.
 
 `cook models` shows a table in most-recently-used order, with name, human-readable
 size, quantization, serving context, engine, status (`loaded` or `stopped`), and
@@ -220,7 +238,7 @@ cook models
 cook models --json
 ```
 
-When Cook is running, the command reads its authenticated `/models` endpoint.
+When Cook is running, the command reads its `/models` endpoint.
 `--json` writes the raw response body to stdout with no formatting or status
 messages. With Cook stopped, either mode reads the saved catalog without starting
 Cook or downloading anything; JSON has the same full record schema, with
@@ -270,15 +288,14 @@ before inference. Model timestamps describe local registration, rather than the
 publisher's original model-release date. Legacy entries with no cached metadata
 use zero for unknown creation/update times.
 
-Cook accepts either `Authorization: Bearer <key>` or `x-api-key: <key>` and
-authenticates every exposed route, including health. The route allowlist is:
+Cook exposes only the following routes.
 
 - `GET /health`, `GET /models`, `GET /v1/models`, and `GET /v1/models/<id>`.
 - `POST /v1/completions`, `POST /v1/chat/completions`, and `POST /v1/responses`.
 - `POST /v1/messages` and `POST /v1/messages/count_tokens`.
 
-Anthropic clients use `http://127.0.0.1:3500` as their base URL, the same key,
-and model name `lfm3`. Cook forwards requests to vLLM's native API handlers,
+Anthropic clients use `http://127.0.0.1:3500` as their base URL and `lfm3`
+as the model name. Cook forwards requests to vLLM's native API handlers,
 including streaming responses, without translating bodies. Compatibility is
 limited to the selected engine's support; Cook does not emulate unsupported
 features. Responses retrieval/cancellation and other engine routes are not
@@ -321,9 +338,8 @@ prevent expiry. The full idle interval starts when the last active operation
 finishes, including a streamed response completing or its client disconnecting.
 Health checks and model listings do not reset the timer.
 
-Use `--ttl` with `cook start` or `cook up` to
-configure the timeout. API clients can override it on an authenticated inference
-request without changing the OpenAI or Anthropic request body:
+Use `--ttl` with `cook start` or `cook up` to configure the timeout. Any local
+client can override it by adding a header to an inference request.
 
 ```python
 response = client.chat.completions.create(
@@ -335,8 +351,8 @@ response = client.chat.completions.create(
 
 Values are whole seconds (for example `600` or `600s`), minutes (`10m`), or hours
 (`1h`). Zero disables automatic shutdown. Invalid, overflowing, or duplicate TTL
-headers return 400 before forwarding to the engine. Rejected authentication,
-unsupported routes, and browser-origin requests cannot change the timeout.
+headers return 400 before forwarding to the engine. Unsupported routes and
+browser-origin requests cannot change the timeout.
 
 The most recent explicit CLI value or inference header sets the whole server's
 idle timeout. Omitting the value retains that setting; restarting Cook resets it

@@ -13,8 +13,6 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::{sync::watch, time::timeout};
 
 use crate::{
@@ -26,7 +24,6 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct Gateway {
-    key_hash: [u8; 32],
     backend: watch::Receiver<Option<Backend>>,
     history: History,
     lifetime: Lifetime,
@@ -66,13 +63,11 @@ impl Backend {
 
 impl Gateway {
     pub fn new(
-        key: &str,
         backend: watch::Receiver<Option<Backend>>,
         history: History,
         lifetime: Lifetime,
     ) -> Self {
         Self {
-            key_hash: Sha256::digest(key.as_bytes()).into(),
             backend,
             history,
             lifetime,
@@ -81,39 +76,6 @@ impl Gateway {
 
     pub fn router(self) -> Router {
         Router::new().fallback(forward).with_state(self)
-    }
-
-    fn authorized(&self, headers: &HeaderMap) -> bool {
-        let mut found = false;
-        for name in ["authorization", "x-api-key"] {
-            let values: Vec<_> = headers.get_all(name).iter().collect();
-            if values.is_empty() {
-                continue;
-            }
-            if values.len() != 1 {
-                return false;
-            }
-            let Ok(value) = values[0].to_str() else {
-                return false;
-            };
-            let token = if name == "authorization" {
-                let Some((scheme, token)) = value.split_once(' ') else {
-                    return false;
-                };
-                if !scheme.eq_ignore_ascii_case("bearer") {
-                    return false;
-                }
-                token
-            } else {
-                value
-            };
-            let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-            if !bool::from(digest.ct_eq(&self.key_hash)) {
-                return false;
-            }
-            found = true;
-        }
-        found
     }
 }
 
@@ -148,9 +110,6 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
     }
     if !allowed(request.method(), request.uri().path()) {
         return error(StatusCode::NOT_FOUND, "Unknown endpoint", anthropic);
-    }
-    if !gateway.authorized(request.headers()) {
-        return error(StatusCode::UNAUTHORIZED, "Invalid API key", anthropic);
     }
     if request.uri().path() == "/health" {
         return axum::Json(serde_json::json!({"status":"ok"})).into_response();
@@ -227,7 +186,7 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
         .client
         .request(parts.method, url)
         .headers(headers)
-        // Client credentials never reach the engine. Only Cook knows this key.
+        // Replace any client credentials with the engine's per-launch token.
         .bearer_auth(&backend.engine_key)
         .body(bytes)
         .send()
@@ -329,7 +288,6 @@ fn clean_headers(headers: &mut HeaderMap) {
 
 fn error(status: StatusCode, message: &str, anthropic: bool) -> Response {
     let kind = match status {
-        StatusCode::UNAUTHORIZED => "authentication_error",
         StatusCode::FORBIDDEN => "permission_error",
         StatusCode::NOT_FOUND => "not_found_error",
         StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => "api_error",

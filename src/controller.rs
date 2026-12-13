@@ -31,28 +31,39 @@ pub(crate) enum Phase {
 
 struct Instance {
     model: ModelName,
+    source: String,
+    revision: String,
     cancel: CancellationToken,
     task: JoinHandle<()>,
     phase: watch::Receiver<Phase>,
 }
 
-struct State {
-    running: Mutex<Option<Instance>>,
-    pulling: Mutex<Option<Instance>>,
+struct Jobs {
+    running: Option<Instance>,
+    pulling: Option<Instance>,
     backend: watch::Sender<Option<Backend>>,
+}
+
+struct State {
+    jobs: Mutex<Jobs>,
     history: History,
     lifetime: Lifetime,
 }
 
+pub(crate) fn try_lock(config: &Config) -> Result<Option<fs::File>> {
+    let lock = security::private_file(&config.home.join("controller.lock"), false)?;
+    match lock.try_lock_exclusive() {
+        Ok(()) => Ok(Some(lock)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error).context("Cannot lock controller state"),
+    }
+}
+
 pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
     config.create_home()?;
-    let lock = security::private_file(&config.home.join("controller.lock"), false)?;
-    if let Err(error) = lock.try_lock_exclusive() {
-        if error.kind() == std::io::ErrorKind::WouldBlock {
-            return Ok(());
-        }
-        return Err(error).context("Cannot lock controller state");
-    }
+    let Some(lock) = try_lock(&config)? else {
+        return Ok(());
+    };
     match fs::remove_file(config.socket()) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -67,21 +78,22 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
                 config.endpoint()
             )
         })?;
-    let key = security::api_key(&config.home)?;
     let history = History::load(&config.home)?;
     history.refresh(&config.home)?;
     let (backend, receiver) = watch::channel(None);
     let lifetime = Lifetime::new(ttl);
     let state = Arc::new(State {
-        running: Mutex::new(None),
-        pulling: Mutex::new(None),
-        backend,
+        jobs: Mutex::new(Jobs {
+            running: None,
+            pulling: None,
+            backend,
+        }),
         history: history.clone(),
         lifetime: lifetime.clone(),
     });
     let shutdown = CancellationToken::new();
     let api_shutdown = shutdown.clone();
-    let router = Gateway::new(&key, receiver, history, lifetime.clone()).router();
+    let router = Gateway::new(receiver, history, lifetime.clone()).router();
     let listener = UnixListener::bind(config.socket())?;
     fs::set_permissions(config.socket(), fs::Permissions::from_mode(0o600))?;
     let mut api = tokio::spawn(async move {
@@ -122,7 +134,7 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
     shutdown.cancel();
     handlers.abort_all();
     while handlers.join_next().await.is_some() {}
-    stop(&state, None).await;
+    state.jobs.lock().await.stop(None).await;
     if !api.is_finished() && timeout(Duration::from_secs(5), &mut api).await.is_err() {
         api.abort();
         let _ = api.await;
@@ -182,7 +194,7 @@ async fn handle(
             model,
             action: ModelAction::StopModel,
         }) => {
-            let active = stop(&state, Some(&model)).await;
+            let active = state.jobs.lock().await.stop(Some(&model)).await;
             Ok(if active {
                 format!("Stopped {model}")
             } else {
@@ -192,8 +204,9 @@ async fn handle(
         Ok(Request::Model { model, action }) => {
             work(config, &state, model, !matches!(action, ModelAction::Pull)).await
         }
+        Ok(Request::Remove { model }) => remove(&state, &model).await,
         Ok(Request::Shutdown) => {
-            stop(&state, None).await;
+            state.jobs.lock().await.stop(None).await;
             Ok("Stopped Cook".into())
         }
         Err(error) => Err(error).context("Invalid control request"),
@@ -216,9 +229,14 @@ async fn handle(
 }
 
 async fn work(config: Config, state: &State, model: ModelName, run: bool) -> Result<String> {
-    let slot = if run { &state.running } else { &state.pulling };
     let mut phase = {
-        let mut slot = slot.lock().await;
+        let mut jobs = state.jobs.lock().await;
+        let Jobs {
+            running,
+            pulling,
+            backend,
+        } = &mut *jobs;
+        let slot = if run { running } else { pulling };
         if slot.as_ref().is_some_and(|job| job.task.is_finished())
             && let Some(previous) = slot.take()
         {
@@ -236,11 +254,13 @@ async fn work(config: Config, state: &State, model: ModelName, run: bool) -> Res
             job.phase.clone()
         } else {
             let recipe = Recipe::load(&config.home, &model)?;
+            let source = recipe.model.id.clone();
+            let revision = recipe.model.revision.clone();
             let cancel = CancellationToken::new();
             let (sender, receiver) = watch::channel(Phase::Starting);
             let worker_cancel = cancel.clone();
             let worker_config = config.clone();
-            let backend = state.backend.clone();
+            let backend = backend.clone();
             let history = state.history.clone();
             let task = tokio::spawn(async move {
                 let result = if run {
@@ -271,6 +291,8 @@ async fn work(config: Config, state: &State, model: ModelName, run: bool) -> Res
             });
             *slot = Some(Instance {
                 model: model.clone(),
+                source,
+                revision,
                 cancel,
                 task,
                 phase: receiver.clone(),
@@ -317,24 +339,47 @@ async fn pull(
     }
 }
 
-async fn stop(state: &State, model: Option<&ModelName>) -> bool {
-    // Cancel both operations before waiting, including a run waiting for a pull's lock.
-    let mut pulling = state.pulling.lock().await;
-    let mut running = state.running.lock().await;
-    let matches = |job: &Instance| model.is_none_or(|name| name == &job.model);
-    if running.as_ref().is_some_and(matches) {
-        state.backend.send_replace(None);
+async fn remove(state: &State, model: &ModelName) -> Result<String> {
+    // Prevent another up or pull from starting between shutdown and deletion.
+    let mut jobs = state.jobs.lock().await;
+    let pending = jobs
+        .active()
+        .find(|job| &job.model == model)
+        .map(|job| (job.source.clone(), job.revision.clone()));
+    jobs.stop(Some(model)).await;
+    state.history.remove(
+        model,
+        pending,
+        jobs.active()
+            .map(|job| (job.source.as_str(), job.revision.as_str())),
+    )
+}
+
+impl Jobs {
+    fn active(&self) -> impl Iterator<Item = &Instance> {
+        self.pulling
+            .iter()
+            .chain(&self.running)
+            .filter(|job| !job.task.is_finished())
     }
-    let jobs = [
-        pulling.take_if(|job| matches(job)),
-        running.take_if(|job| matches(job)),
-    ];
-    let active = jobs.iter().flatten().any(|job| !job.task.is_finished());
-    for job in jobs.iter().flatten() {
-        job.cancel.cancel();
+
+    async fn stop(&mut self, model: Option<&ModelName>) -> bool {
+        // Cancel both operations before waiting, including a run waiting for a pull's lock.
+        let matches = |job: &Instance| model.is_none_or(|name| name == &job.model);
+        if self.running.as_ref().is_some_and(matches) {
+            self.backend.send_replace(None);
+        }
+        let jobs = [
+            self.pulling.take_if(|job| matches(job)),
+            self.running.take_if(|job| matches(job)),
+        ];
+        let active = jobs.iter().flatten().any(|job| !job.task.is_finished());
+        for job in jobs.iter().flatten() {
+            job.cancel.cancel();
+        }
+        for job in jobs.into_iter().flatten() {
+            let _ = job.task.await;
+        }
+        active
     }
-    for job in jobs.into_iter().flatten() {
-        let _ = job.task.await;
-    }
-    active
 }

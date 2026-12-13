@@ -9,8 +9,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    preflight,
-    recipe::{Api, Capabilities, Modalities, Recipe},
+    artifacts, preflight,
+    recipe::{Api, Capabilities, Modalities, ModelName, Recipe},
     security,
 };
 
@@ -183,6 +183,64 @@ impl History {
 
     pub fn pulled(&self, recipe: &Recipe, snapshot: &Path) -> Result<()> {
         self.register(snapshot_metadata(recipe, snapshot)?)
+    }
+
+    pub fn remove<'a>(
+        &self,
+        name: &ModelName,
+        pending: Option<(String, String)>,
+        active: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<String> {
+        let mut current = self.records.lock().unwrap();
+        let mut records = current.clone();
+        let snapshot = if let Some(index) = records.iter().position(|m| m.name == name.as_str()) {
+            let removed = records.remove(index);
+            removed.source.zip(removed.revision).or(pending)
+        } else {
+            // A first pull or load can be cancelled before it reaches the catalog.
+            Some(pending.with_context(|| format!("Model {name} not found"))?)
+        };
+        let mut staged = None;
+        let mut message = format!("Removed {name}");
+        // Old name-only catalogs have no reliable path to delete.
+        if let Some((source, revision)) = snapshot {
+            let same_snapshot = |(id, rev): (&str, &str)| {
+                id.eq_ignore_ascii_case(&source) && rev.eq_ignore_ascii_case(&revision)
+            };
+            let mut others = records
+                .iter()
+                .filter_map(|m| m.source.as_deref().zip(m.revision.as_deref()));
+            if others.any(same_snapshot) || active.into_iter().any(same_snapshot) {
+                message.push_str(" (kept shared model files)");
+            } else {
+                staged = artifacts::stage_removal(
+                    self.path.parent().unwrap().to_owned(),
+                    &source,
+                    &revision,
+                )?;
+            }
+        }
+        if records != *current
+            && let Err(error) = self.save(&records)
+        {
+            if let Some((original, temporary)) = staged {
+                fs::rename(&temporary, original).with_context(|| {
+                    format!("Cannot restore snapshot from {}", temporary.display())
+                })?;
+            }
+            return Err(error);
+        }
+        *current = records;
+        drop(current);
+        if let Some((_, temporary)) = staged {
+            fs::remove_dir_all(&temporary).with_context(|| {
+                format!(
+                    "Removed {name} from catalog but could not delete {}",
+                    temporary.display()
+                )
+            })?;
+        }
+        Ok(message)
     }
 
     fn register(&self, metadata: ModelRecord) -> Result<()> {
@@ -382,6 +440,96 @@ mod tests {
         security::write(&home.join("complete.json"), &serde_json::json!({"model":recipe.model.id,"revision":recipe.model.revision,"files":[{"name":"model.safetensors","size":123}]}).to_string()).unwrap();
         security::write(&home.join("config.json"), r#"{"model_type":"lfm3","max_position_embeddings":262144,"quantization":{"bits":4,"group_size":64,"mode":"affine"}}"#).unwrap();
         recipe
+    }
+
+    #[test]
+    fn removal_keeps_other_references_and_restores_files_if_the_catalog_cannot_be_saved() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let history = History::load(root).unwrap();
+        let mut recipe = snapshot(root);
+        let directory = root
+            .join("models")
+            .join(&recipe.model.id)
+            .join(&recipe.model.revision);
+        security::private_dir(&directory).unwrap();
+        let weights = directory.join("model.safetensors");
+        security::write(&weights, "weights").unwrap();
+        for name in ["first", "second", "third"] {
+            recipe.name = name.parse().unwrap();
+            history.pulled(&recipe, root).unwrap();
+        }
+        history
+            .remove(&"second".parse().unwrap(), None, [])
+            .unwrap();
+        assert_eq!(History::load(root).unwrap().names(), ["first", "third"]);
+        history.remove(&"first".parse().unwrap(), None, []).unwrap();
+        assert!(weights.exists());
+
+        // Force the final atomic catalog rename to fail after staging the files.
+        fs::remove_file(&history.path).unwrap();
+        fs::create_dir(&history.path).unwrap();
+        assert!(history.remove(&recipe.name, None, []).is_err());
+        assert_eq!(history.names(), ["third"]);
+        assert_eq!(fs::read_to_string(&weights).unwrap(), "weights");
+        fs::remove_dir(&history.path).unwrap();
+        history
+            .remove(
+                &recipe.name,
+                None,
+                [(recipe.model.id.as_str(), recipe.model.revision.as_str())],
+            )
+            .unwrap();
+        assert!(weights.exists());
+        assert!(History::load(root).unwrap().names().is_empty());
+    }
+
+    #[test]
+    fn removal_rejects_unsafe_cache_paths_and_unexpected_files() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let catalog = root.join("models.json");
+        let revision = "a".repeat(40);
+        let model = ModelName::lfm3();
+        let directory = root.join("outside/repo").join(&revision);
+        security::private_dir(&directory).unwrap();
+        let weights = directory.join("model.safetensors");
+        security::write(&weights, "keep").unwrap();
+        security::private_dir(&root.join("models")).unwrap();
+        symlink(root.join("outside"), root.join("models/owner")).unwrap();
+        for (source, rev) in [
+            ("../outside/repo", &revision[..]),
+            ("owner/repo", "../../outside"),
+            ("owner/repo", &revision),
+        ] {
+            let text =
+                serde_json::json!([{"name":"lfm3","source":source,"revision":rev}]).to_string();
+            security::write(&catalog, &text).unwrap();
+            assert!(
+                History::load(root)
+                    .unwrap()
+                    .remove(&model, None, [])
+                    .is_err()
+            );
+            assert_eq!(fs::read_to_string(&catalog).unwrap(), text);
+            assert_eq!(fs::read_to_string(&weights).unwrap(), "keep");
+        }
+        fs::remove_file(root.join("models/owner")).unwrap();
+        fs::rename(root.join("outside"), root.join("models/owner")).unwrap();
+        let note = root
+            .join("models/owner/repo")
+            .join(revision)
+            .join("notes.txt");
+        security::write(&note, "keep").unwrap();
+        assert!(
+            History::load(root)
+                .unwrap()
+                .remove(&model, None, [])
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(note).unwrap(), "keep");
     }
 
     #[test]
