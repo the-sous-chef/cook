@@ -116,5 +116,6 @@ keeps recipes, runtimes, and the Hugging Face cache.
 
 `cook search` is unavailable in this build.
 
+Browse [model recipes](cookbooks/models/) and [engine definitions](cookbooks/engines/).
 The [cookbook guide](docs/cookbook.md) explains how to configure a recipe.
 The [field reference](docs/cookbook-fields.md) explains each field and its default value.

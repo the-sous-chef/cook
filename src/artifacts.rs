@@ -444,12 +444,13 @@ mod tests {
     }
 
     fn recipe(home: &Path) -> Recipe {
-        let mut value: toml::Value = toml::from_str(include_str!("../cookbook/lfm3.toml")).unwrap();
+        let mut value: toml::Value =
+            toml::from_str(include_str!("../cookbooks/models/lfm3.toml")).unwrap();
         value["model"]["id"] = "cook-tests/download-model".into();
         value["model"]["revision"] = "d".repeat(40).into();
-        security::private_dir(&home.join("cookbook")).unwrap();
+        security::private_dir(&home.join("cookbooks/models")).unwrap();
         security::write(
-            &home.join("cookbook/lfm3.toml"),
+            &home.join("cookbooks/models/lfm3.toml"),
             &toml::to_string(&value).unwrap(),
         )
         .unwrap();

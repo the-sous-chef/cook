@@ -29,10 +29,11 @@ impl Fixture {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .unwrap();
-        fs::create_dir_all(home.path().join("cookbook")).unwrap();
+        fs::create_dir_all(home.path().join("cookbooks/models")).unwrap();
+        fs::create_dir_all(home.path().join("cookbooks/engines")).unwrap();
         fs::write(
-            home.path().join("cookbook/lfm3.toml"),
-            include_str!("../cookbook/lfm3.toml"),
+            home.path().join("cookbooks/models/lfm3.toml"),
+            include_str!("../cookbooks/models/lfm3.toml"),
         )
         .unwrap();
         // An HTTP fixture with a child process exercises real process ownership,
@@ -615,11 +616,12 @@ async fn up_generates_once_from_argument_or_stdin_and_reuses_the_loaded_model() 
 async fn selected_recipe_controls_the_engine_request_logs_and_catalog() {
     let fixture = Fixture::new().await;
     let home = fixture.home.path();
-    let mut recipe: toml::Value = toml::from_str(include_str!("../cookbook/lfm3.toml")).unwrap();
+    let mut recipe: toml::Value =
+        toml::from_str(include_str!("../cookbooks/models/lfm3.toml")).unwrap();
     recipe["model"]["id"] = "test/another-checkpoint".into();
     recipe["model"]["revision"] = "b".repeat(40).into();
     fs::write(
-        home.join("cookbook/small.toml"),
+        home.join("cookbooks/models/small.toml"),
         toml::to_string(&recipe).unwrap(),
     )
     .unwrap();
@@ -914,7 +916,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(invalid_stop.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&invalid_stop.stderr).contains("unexpected argument 'lfm3'"));
     // Starting Cook does not even parse a model recipe or require uv.
-    let recipe = fixture.home.path().join("cookbook/lfm3.toml");
+    let recipe = fixture.home.path().join("cookbooks/models/lfm3.toml");
     fs::write(&recipe, "invalid recipe").unwrap();
     let started = fixture.server_command("start").output().await.unwrap();
     assert!(started.status.success());
@@ -925,7 +927,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert!(!fixture.home.path().join("models").exists());
     assert!(!fixture.home.path().join("syncs").exists());
     assert!(!fixture.home.path().join("engine.sock").exists());
-    fs::write(&recipe, include_str!("../cookbook/lfm3.toml")).unwrap();
+    fs::write(&recipe, include_str!("../cookbooks/models/lfm3.toml")).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let base = format!("http://127.0.0.1:{}", fixture.port);
     assert_eq!(
@@ -1182,8 +1184,8 @@ async fn models_remove_stops_only_the_named_model_and_keeps_shared_files_until_l
     let fixture = Fixture::new().await;
     let home = fixture.home.path();
     let snapshot = fixture.cached_snapshot();
-    let recipe = home.join("cookbook/lfm3.toml");
-    fs::copy(&recipe, home.join("cookbook/shared.toml")).unwrap();
+    let recipe = home.join("cookbooks/models/lfm3.toml");
+    fs::copy(&recipe, home.join("cookbooks/models/shared.toml")).unwrap();
     assert!(fixture.run("up").await.status.success());
     let engine = pid(&home.join("engine.pid"));
     let worker = pid(&home.join("worker.pid"));
@@ -1287,8 +1289,8 @@ async fn models_remove_cancels_a_pending_pull_and_preserves_the_other_models_sna
     let fixture = Fixture::new().await;
     let home = fixture.home.path();
     fs::copy(
-        home.join("cookbook/lfm3.toml"),
-        home.join("cookbook/shared.toml"),
+        home.join("cookbooks/models/lfm3.toml"),
+        home.join("cookbooks/models/shared.toml"),
     )
     .unwrap();
     assert!(fixture.run("pull").await.status.success());
@@ -1338,7 +1340,7 @@ async fn models_remove_uses_the_saved_revision_without_starting_cook() {
     );
     assert!(fixture.controller.wait().await.unwrap().success());
     let snapshot = fixture.cached_snapshot();
-    fs::write(home.join("cookbook/lfm3.toml"), "broken recipe").unwrap();
+    fs::write(home.join("cookbooks/models/lfm3.toml"), "broken recipe").unwrap();
     let lock = fs::File::open(home.join("controller.lock")).unwrap();
     fs2::FileExt::try_lock_exclusive(&lock).unwrap();
     assert!(!fixture.remove("lfm3").await.status.success());
@@ -1686,10 +1688,13 @@ async fn runtime_setup_retries_caches_success_and_can_be_cancelled() {
 #[tokio::test]
 async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
     let fixture = Fixture::new().await;
-    let parent_path = fixture.home.path().join("cookbook/vllm-metal.toml");
-    let recipe_path = fixture.home.path().join("cookbook/lfm3.toml");
+    let parent_path = fixture
+        .home
+        .path()
+        .join("cookbooks/engines/vllm-metal.toml");
+    let recipe_path = fixture.home.path().join("cookbooks/models/lfm3.toml");
     let mut parent: toml::Value =
-        toml::from_str(include_str!("../cookbook/vllm-metal.toml")).unwrap();
+        toml::from_str(include_str!("../cookbooks/engines/vllm-metal.toml")).unwrap();
     let defaults = toml::toml! {
         max-model-len = 6144
         gpu-memory-utilization = 0.25
@@ -1852,8 +1857,9 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
 #[tokio::test]
 async fn recipes_cannot_choose_executable_code_or_escape_the_parent() {
     let fixture = Fixture::new().await;
-    let path = fixture.home.path().join("cookbook/lfm3.toml");
-    let baseline: toml::Value = toml::from_str(include_str!("../cookbook/lfm3.toml")).unwrap();
+    let path = fixture.home.path().join("cookbooks/models/lfm3.toml");
+    let baseline: toml::Value =
+        toml::from_str(include_str!("../cookbooks/models/lfm3.toml")).unwrap();
     let mut cases = vec![];
     for field in [
         "args",
@@ -1874,6 +1880,7 @@ async fn recipes_cannot_choose_executable_code_or_escape_the_parent() {
     }
     for parent in [
         "../vllm-metal.toml",
+        "../engines/vllm-metal.toml",
         "/tmp/untrusted.toml",
         "https://untrusted.invalid/engine",
     ] {
@@ -1937,9 +1944,12 @@ async fn recipes_cannot_choose_executable_code_or_escape_the_parent() {
     }
     assert!(!fixture.home.path().join("syncs").exists());
     fs::write(&path, toml::to_string(&baseline).unwrap()).unwrap();
-    let parent_path = fixture.home.path().join("cookbook/vllm-metal.toml");
+    let parent_path = fixture
+        .home
+        .path()
+        .join("cookbooks/engines/vllm-metal.toml");
     let mut parent: toml::Value =
-        toml::from_str(include_str!("../cookbook/vllm-metal.toml")).unwrap();
+        toml::from_str(include_str!("../cookbooks/engines/vllm-metal.toml")).unwrap();
     parent["project"].as_table_mut().unwrap().insert(
         "dependencies".into(),
         vec![toml::Value::from("untrusted-package")].into(),
@@ -1956,7 +1966,7 @@ async fn recipes_cannot_choose_executable_code_or_escape_the_parent() {
 async fn local_api_works_without_a_key_and_rejects_unsafe_recipe_files() {
     use std::os::unix::fs::symlink;
     let fixture = Fixture::new().await;
-    let path = fixture.home.path().join("cookbook/lfm3.toml");
+    let path = fixture.home.path().join("cookbooks/models/lfm3.toml");
     let target = fixture.home.path().join("other.toml");
     fs::rename(&path, &target).unwrap();
     symlink(&target, &path).unwrap();

@@ -11,9 +11,17 @@ Use `cook up lfm3 -` to read the prompt from stdin. These model commands
 start Cook automatically if needed.
 `cook down lfm3` unloads inference; `cook stop` stops the server and all model work.
 
-[vllm-metal.toml](../cookbook/vllm-metal.toml) contains the reusable Apple
-Silicon engine mechanics. [lfm3.toml](../cookbook/lfm3.toml) contains the tested
-runtime and model combination.
+Cook separates [model recipes](../cookbooks/models/) from shared
+[engine definitions](../cookbooks/engines/). The LFM3 recipe names its engine
+with `extends = "vllm-metal.toml"`. Cook looks up that filename in `engines/`.
+
+```text
+cookbooks/
+├── engines/
+│   └── vllm-metal.toml
+└── models/
+    └── lfm3.toml
+```
 
 | Parent: common engine behavior | Child: tested recipe choices |
 | --- | --- |
@@ -52,13 +60,22 @@ update; incompatible installations fail rather than falling back silently.
 
 ## Local overrides
 
-Cook looks for `COOK_HOME/cookbook/<model>.toml`. Only `lfm3` has a bundled
-recipe to use when the local file is missing. `COOK_HOME` defaults to
+Cook uses the same layout under `COOK_HOME`, which defaults to
 `~/Library/Application Support/Cook`.
 
+- `cookbooks/models/<model>.toml` supplies a complete model recipe.
+- `cookbooks/engines/vllm-metal.toml` supplies shared engine defaults.
+
+Cook looks up each file independently. If a file is missing from its new
+directory, Cook checks the old `COOK_HOME/cookbook/` directory, then uses
+the bundled file if available. Only `lfm3` has a bundled model recipe.
+
+To create your first local override, run these commands from the repository root.
+
 ```sh
-mkdir -p "$HOME/Library/Application Support/Cook/cookbook"
-cp cookbook/lfm3.toml "$HOME/Library/Application Support/Cook/cookbook/lfm3.toml"
+models="${COOK_HOME:-$HOME/Library/Application Support/Cook}/cookbooks/models"
+mkdir -p "$models"
+cp -n cookbooks/models/lfm3.toml "$models/"
 ```
 
 Edit the runtime versions or server settings in the local file.

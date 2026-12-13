@@ -7,8 +7,8 @@ Cook uses two TOML files for LFM3.
 
 | File | Purpose |
 | --- | --- |
-| [`lfm3.toml`](../cookbook/lfm3.toml) | The model recipe selects the model and the software versions. It also sets limits for the server. |
-| [`vllm-metal.toml`](../cookbook/vllm-metal.toml) | The parent file defines the engine, the platform, and the package sources. It can also set server defaults. |
+| [`cookbooks/models/lfm3.toml`](../cookbooks/models/lfm3.toml) | The model recipe selects the model and the software versions. It also sets limits for the server. |
+| [`cookbooks/engines/vllm-metal.toml`](../cookbooks/engines/vllm-metal.toml) | The parent file defines the engine, the platform, and the package sources. It can also set server defaults. |
 
 In TOML, a heading such as `[server]` starts a section. Each field has a name
 and a value. Cook rejects unknown fields.
@@ -25,19 +25,20 @@ and a value. Cook rejects unknown fields.
 
 ## Parent file
 
-The required field `extends` selects the parent file. Cook accepts only
-`"vllm-metal.toml"`.
+The required field `extends` names a file in `cookbooks/engines/`. Cook
+currently accepts only `"vllm-metal.toml"`. Use the filename alone.
 
 ```toml
 extends = "vllm-metal.toml"
 ```
 
-Cook reads local files from `COOK_HOME/cookbook/`. The default location is
-`~/Library/Application Support/Cook/cookbook/`.
+Cook reads [local overrides](cookbook.md#local-overrides) from
+`COOK_HOME/cookbooks/`. The default location is
+`~/Library/Application Support/Cook/cookbooks/`.
 
-- A local `lfm3.toml` replaces the entire model recipe. A file with only a
+- A local `models/lfm3.toml` replaces the entire model recipe. A file with only a
   `[server]` section is incomplete.
-- A local `vllm-metal.toml` can change only `[tool.cook.server]`. All
+- A local `engines/vllm-metal.toml` can change only `[tool.cook.server]`. All
   [other sections](#protected-parent-fields) must match the parent file that
   comes with Cook.
 
@@ -99,7 +100,7 @@ recipe. The LFM3 chat template enables thinking by default.
 
 ### Change a server setting
 
-1. If you have no local recipe, copy [`lfm3.toml`](../cookbook/lfm3.toml) to `COOK_HOME/cookbook/`.
+1. If you have no local recipe, copy [`lfm3.toml`](../cookbooks/models/lfm3.toml) to `COOK_HOME/cookbooks/models/`.
 2. Open the local `lfm3.toml` file.
 3. In `[server]`, change `max-model-len = 8192` to `max-model-len = 4096`.
 4. Save the file.

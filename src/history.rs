@@ -639,9 +639,9 @@ mod tests {
         // Deterministic timestamp so this checks metadata changes without sleeps.
         history.records.lock().unwrap()[1].updated = 10;
         history.save(&history.records.lock().unwrap()).unwrap();
-        security::private_dir(&home.path().join("cookbook")).unwrap();
+        security::private_dir(&home.path().join("cookbooks/models")).unwrap();
         let mut cookbook: toml::Value =
-            toml::from_str(include_str!("../cookbook/lfm3.toml")).unwrap();
+            toml::from_str(include_str!("../cookbooks/models/lfm3.toml")).unwrap();
         let metadata = cookbook["model"]["metadata"].as_table_mut().unwrap();
         metadata.insert("display-name".into(), "My LFM3".into());
         metadata.insert("knowledge-cutoff".into(), "2026-01-01".into());
@@ -658,7 +658,7 @@ mod tests {
             .unwrap()
             .insert("output".into(), 2048.into());
         security::write(
-            &home.path().join("cookbook/lfm3.toml"),
+            &home.path().join("cookbooks/models/lfm3.toml"),
             &toml::to_string(&cookbook).unwrap(),
         )
         .unwrap();

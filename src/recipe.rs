@@ -10,8 +10,11 @@ use sha2::{Digest, Sha256};
 
 use crate::security;
 
-const ENGINE: &str = include_str!("../cookbook/vllm-metal.toml");
-const LFM3: &str = include_str!("../cookbook/lfm3.toml");
+const ENGINE: &str = include_str!("../cookbooks/engines/vllm-metal.toml");
+const LFM3: &str = include_str!("../cookbooks/models/lfm3.toml");
+const ENGINE_FILE: &str = "vllm-metal.toml";
+const MODEL_DIR: &str = "cookbooks/models";
+const ENGINE_DIR: &str = "cookbooks/engines";
 pub(crate) const VLLM_MODULE: &str = "vllm.entrypoints.cli.main";
 pub(crate) const VLLM_PLUGINS: &str = "metal,metal_model_metadata";
 
@@ -235,6 +238,16 @@ fn take_server_settings(parent: &mut toml::Value) -> Result<toml::Table> {
     }
 }
 
+fn local_override(home: &Path, directory: &str, filename: &str) -> Result<Option<String>> {
+    // Older Cook homes stored both kinds of recipe in one flat directory.
+    for dir in [directory, "cookbook"] {
+        if let Some(contents) = security::read(&home.join(dir).join(filename))? {
+            return Ok(Some(contents));
+        }
+    }
+    Ok(None)
+}
+
 impl Recipe {
     pub fn context_length(&self) -> Option<u32> {
         self.server.max_model_len
@@ -243,8 +256,7 @@ impl Recipe {
     pub fn load(home: &Path, name: &ModelName) -> Result<Self> {
         let mut parent: toml::Value = toml::from_str(ENGINE)?;
         let mut settings = take_server_settings(&mut parent)?;
-        let parent_path = home.join("cookbook/vllm-metal.toml");
-        if let Some(contents) = security::read(&parent_path)? {
+        if let Some(contents) = local_override(home, ENGINE_DIR, ENGINE_FILE)? {
             let mut local: toml::Value =
                 toml::from_str(&contents).context("Invalid vllm-metal.toml")?;
             let overrides = take_server_settings(&mut local)?;
@@ -255,16 +267,19 @@ impl Recipe {
             settings.extend(overrides);
         }
 
-        let path = home.join("cookbook").join(format!("{name}.toml"));
-        let contents = match security::read(&path)? {
+        let filename = format!("{name}.toml");
+        let contents = match local_override(home, MODEL_DIR, &filename)? {
             Some(contents) => contents,
             None if name.as_str() == ModelName::LFM3 => LFM3.into(),
-            None => bail!("No recipe for {name}; expected {}", path.display()),
+            None => bail!(
+                "No recipe for {name}; expected {}",
+                home.join(MODEL_DIR).join(filename).display()
+            ),
         };
         let child: ModelRecipe =
             toml::from_str(&contents).with_context(|| format!("Invalid {name}.toml"))?;
         ensure!(
-            child.extends == "vllm-metal.toml",
+            child.extends == ENGINE_FILE,
             "Only the reviewed parent vllm-metal.toml is supported"
         );
 
@@ -696,17 +711,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_and_engine_overrides_take_precedence_over_legacy_files_independently() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let legacy = root.join("cookbook");
+        security::private_dir(&legacy).unwrap();
+        security::write(&legacy.join("small.toml"), LFM3).unwrap();
+        security::write(
+            &legacy.join(ENGINE_FILE),
+            &format!("{ENGINE}\n[tool.cook.server]\nstartup-timeout-secs = 120\n"),
+        )
+        .unwrap();
+        let name = "small".parse().unwrap();
+        let load = || Recipe::load(root, &name);
+        assert_eq!(load().unwrap().server.startup_timeout_secs, 120);
+
+        let models = root.join(MODEL_DIR);
+        security::private_dir(&models).unwrap();
+        let path = models.join("small.toml");
+        security::write(&path, &format!("{LFM3}\nmax-num-seqs = 4\n")).unwrap();
+        let mixed = load().unwrap();
+        assert_eq!(mixed.server.max_num_seqs, 4);
+        assert_eq!(mixed.server.startup_timeout_secs, 120);
+
+        let engines = root.join(ENGINE_DIR);
+        security::private_dir(&engines).unwrap();
+        security::write(&engines.join(ENGINE_FILE), ENGINE).unwrap();
+        assert_eq!(load().unwrap().server.startup_timeout_secs, 1800);
+        security::write(&path, "invalid recipe").unwrap();
+        assert!(load().is_err());
+    }
+
+    #[test]
+    fn model_and_engine_lookups_stay_in_their_own_directories() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        security::private_dir(&root.join(ENGINE_DIR)).unwrap();
+        security::private_dir(&root.join(MODEL_DIR)).unwrap();
+        security::write(&root.join(ENGINE_DIR).join("small.toml"), LFM3).unwrap();
+        security::write(&root.join(MODEL_DIR).join(ENGINE_FILE), "invalid engine").unwrap();
+        Recipe::load(root, &ModelName::lfm3()).unwrap();
+        let err = Recipe::load(root, &"small".parse().unwrap()).err().unwrap();
+        assert!(err.to_string().contains("cookbooks/models/small.toml"));
+    }
+
+    #[test]
     fn server_defaults_and_overrides_have_the_same_runtime() {
         let home = tempfile::tempdir().unwrap();
-        let cookbook = home.path().join("cookbook");
-        security::private_dir(&cookbook).unwrap();
+        let cookbooks = home.path().join("cookbooks");
+        security::private_dir(&cookbooks.join("engines")).unwrap();
+        security::private_dir(&cookbooks.join("models")).unwrap();
         let bundled = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
         assert_eq!(bundled.server.startup_timeout_secs, 1800);
         assert_eq!(bundled.server.max_num_seqs, 1);
         assert!(matches!(bundled.server.dtype, Dtype::Auto));
 
         security::write(
-            &cookbook.join("vllm-metal.toml"),
+            &cookbooks.join("engines/vllm-metal.toml"),
             &format!("{ENGINE}\n[tool.cook.server]\nstartup-timeout-secs = 120\n"),
         )
         .unwrap();
@@ -722,7 +783,7 @@ mod tests {
         server.insert("max-num-seqs".into(), 4.into());
         server.insert("dtype".into(), "float16".into());
         security::write(
-            &cookbook.join("lfm3.toml"),
+            &cookbooks.join("models/lfm3.toml"),
             &toml::to_string(&child).unwrap(),
         )
         .unwrap();
@@ -737,8 +798,8 @@ mod tests {
     fn cookbook_metadata_is_optional_and_does_not_change_installation_or_launch() {
         let home = tempfile::tempdir().unwrap();
         let baseline = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
-        security::private_dir(&home.path().join("cookbook")).unwrap();
-        let path = home.path().join("cookbook/lfm3.toml");
+        security::private_dir(&home.path().join("cookbooks/models")).unwrap();
+        let path = home.path().join("cookbooks/models/lfm3.toml");
         let mut cookbook: toml::Value = toml::from_str(LFM3).unwrap();
         cookbook["model"]["metadata"]["display-name"] = "Locally named model".into();
         cookbook["model"]["metadata"]
@@ -775,8 +836,8 @@ mod tests {
     #[test]
     fn malformed_metadata_and_execution_settings_are_rejected() {
         let home = tempfile::tempdir().unwrap();
-        security::private_dir(&home.path().join("cookbook")).unwrap();
-        let path = home.path().join("cookbook/lfm3.toml");
+        security::private_dir(&home.path().join("cookbooks/models")).unwrap();
+        let path = home.path().join("cookbooks/models/lfm3.toml");
         let baseline: toml::Value = toml::from_str(LFM3).unwrap();
         let mut cases = Vec::new();
         for (field, value) in [
