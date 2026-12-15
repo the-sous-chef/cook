@@ -24,6 +24,53 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        let fixture = Self::empty().await;
+        Self::seed_snapshot(&fixture.cached_snapshot());
+        Self::seed_snapshot(
+            &fixture
+                .home
+                .path()
+                .join("models/test/another-checkpoint")
+                .join("b".repeat(40)),
+        );
+        fixture
+    }
+
+    // Seed finished downloads directly in Cook's snapshot. The next pull
+    // validates the artifacts and creates the manifest without network access.
+    fn seed_snapshot(snapshot: &Path) {
+        fs::create_dir_all(snapshot).unwrap();
+        fs::write(
+            snapshot.join("config.json"),
+            r#"{"model_type":"lfm3","architectures":["Lfm3ForCausalLM"],"max_position_embeddings":262144,"quantization":{"bits":4,"group_size":64,"mode":"affine"}}"#,
+        )
+        .unwrap();
+        for name in [
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "generation_config.json",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "vocab.json",
+        ] {
+            fs::write(snapshot.join(name), "{}").unwrap();
+        }
+        for name in [
+            "chat_template.jinja",
+            "merges.txt",
+            "tokenizer.model",
+            "model.safetensors",
+        ] {
+            fs::write(snapshot.join(name), "fixture artifact").unwrap();
+        }
+        fs::write(
+            snapshot.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"weight":"model.safetensors"}}"#,
+        )
+        .unwrap();
+    }
+
+    async fn empty() -> Self {
         let home = tempfile::Builder::new()
             .prefix("cook-test-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -43,49 +90,6 @@ impl Fixture {
             include_str!("support/engine.py"),
         )
         .unwrap();
-        for (repo, revision) in [
-            (
-                "LiquidAI/LFM3-1.7B-MLX-4bit",
-                "91f34088d6946482cbcae11b85d4657093618c34".to_owned(),
-            ),
-            ("test/another-checkpoint", "b".repeat(40)),
-        ] {
-            let snapshot = home
-                .path()
-                .join("hub")
-                .join(format!("models--{}", repo.replace('/', "--")))
-                .join("snapshots")
-                .join(revision);
-            fs::create_dir_all(&snapshot).unwrap();
-            fs::write(
-                snapshot.join("config.json"),
-                r#"{"model_type":"lfm3","architectures":["Lfm3ForCausalLM"],"max_position_embeddings":262144,"quantization":{"bits":4,"group_size":64,"mode":"affine"}}"#,
-            )
-            .unwrap();
-            for name in [
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "generation_config.json",
-                "special_tokens_map.json",
-                "added_tokens.json",
-                "vocab.json",
-            ] {
-                fs::write(snapshot.join(name), "{}").unwrap();
-            }
-            for name in [
-                "chat_template.jinja",
-                "merges.txt",
-                "tokenizer.model",
-                "model.safetensors",
-            ] {
-                fs::write(snapshot.join(name), "fixture artifact").unwrap();
-            }
-            fs::write(
-                snapshot.join("model.safetensors.index.json"),
-                r#"{"weight_map":{"weight":"model.safetensors"}}"#,
-            )
-            .unwrap();
-        }
         let template = format!(
             "#!/bin/sh\nexec /usr/bin/python3 '{}' \"$@\"\n",
             home.path().join("engine.py").display()
@@ -99,7 +103,8 @@ impl Fixture {
         command
             .args(["start", "--foreground"])
             .env("COOK_HOME", home.path())
-            .env("HF_HUB_CACHE", home.path().join("hub"))
+            .env("HF_HOME", home.path().join("external-hf"))
+            .env("HF_HUB_CACHE", home.path().join("external-hf/hub"))
             .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
             .env("PYTHONPATH", "/untrusted-python")
             .env("UV_INDEX", "https://untrusted-index.invalid/simple")
@@ -159,6 +164,8 @@ impl Fixture {
             .arg(verb)
             .env_remove("COLUMNS")
             .env("COOK_HOME", self.home.path())
+            .env("HF_HOME", self.home.path().join("external-hf"))
+            .env("HF_HUB_CACHE", self.home.path().join("external-hf/hub"))
             .env("COOK_PORT", self.port.to_string())
             .kill_on_drop(true);
         command
@@ -172,8 +179,8 @@ impl Fixture {
     }
 
     async fn remove(&self, name: &str) -> Output {
-        self.server_command("models")
-            .args(["remove", name])
+        self.server_command("remove")
+            .arg(name)
             .output()
             .await
             .unwrap()
@@ -189,10 +196,6 @@ impl Fixture {
         self.home
             .path()
             .join("models/LiquidAI/LFM3-1.7B-MLX-4bit/91f34088d6946482cbcae11b85d4657093618c34")
-    }
-
-    fn hub_snapshot(&self) -> std::path::PathBuf {
-        self.home.path().join("hub/models--LiquidAI--LFM3-1.7B-MLX-4bit/snapshots/91f34088d6946482cbcae11b85d4657093618c34")
     }
 
     async fn finish(mut self) {
@@ -710,7 +713,7 @@ async fn selected_recipe_controls_the_engine_request_logs_and_catalog() {
 async fn unknown_or_unsafe_model_names_never_fall_back_to_lfm3() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::empty().await;
     for name in [
         "missing",
         "../lfm3",
@@ -781,7 +784,7 @@ async fn thinking_is_scoped_to_one_prompt_on_the_same_engine() {
 
 #[tokio::test]
 async fn up_rejects_blank_prompts_and_missing_stdin_before_loading() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::empty().await;
     for prompt in ["-", "", " \n\t"] {
         let output = timeout(
             Duration::from_secs(2),
@@ -911,7 +914,7 @@ async fn starts_once_waits_for_health_and_stops_the_process_group() {
 
 #[tokio::test]
 async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::empty().await;
     let invalid_stop = fixture.command("stop").output().await.unwrap();
     assert_eq!(invalid_stop.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&invalid_stop.stderr).contains("unexpected argument 'lfm3'"));
@@ -960,6 +963,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
         503
     );
 
+    Fixture::seed_snapshot(&fixture.cached_snapshot());
     let pulled = fixture.run("pull").await;
     assert!(
         pulled.status.success(),
@@ -1180,7 +1184,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
 }
 
 #[tokio::test]
-async fn models_remove_stops_only_the_named_model_and_keeps_shared_files_until_last_use() {
+async fn remove_stops_only_the_named_model_and_keeps_shared_files_until_last_use() {
     let fixture = Fixture::new().await;
     let home = fixture.home.path();
     let snapshot = fixture.cached_snapshot();
@@ -1201,6 +1205,8 @@ async fn models_remove_stops_only_the_named_model_and_keeps_shared_files_until_l
             .success()
     );
 
+    let metadata = snapshot.join(".huggingface/hub/metadata");
+    assert!(metadata.is_file() && home.join("shared.log").is_file());
     let removed = fixture.remove("shared").await;
     assert!(
         removed.status.success(),
@@ -1209,6 +1215,8 @@ async fn models_remove_stops_only_the_named_model_and_keeps_shared_files_until_l
     );
     assert!(String::from_utf8_lossy(&removed.stdout).contains("Removed shared"));
     assert!(alive(engine));
+    assert!(metadata.is_file() && home.join("lfm3.log").is_file());
+    assert!(!home.join("shared.log").exists());
     assert!(snapshot.join("model.safetensors").exists());
     let base = format!("http://127.0.0.1:{}", fixture.port);
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1236,6 +1244,8 @@ async fn models_remove_stops_only_the_named_model_and_keeps_shared_files_until_l
     assert!(fixture.remove("lfm3").await.status.success());
     assert!(!alive(engine) && !alive(worker));
     assert!(!home.join("engine.sock").exists());
+    assert!(!metadata.exists() && !home.join("lfm3.log").exists());
+    assert!(!home.join("external-hf").exists());
     assert_eq!(
         client
             .post(format!("{base}/v1/chat/completions"))
@@ -1246,20 +1256,79 @@ async fn models_remove_stops_only_the_named_model_and_keeps_shared_files_until_l
         503
     );
     assert!(!snapshot.exists());
+    assert!(!home.join("models/LiquidAI").exists());
     assert!(recipe.is_file() && runtime.is_dir());
-    assert!(fixture.hub_snapshot().join("model.safetensors").is_file());
+    assert!(home.join("models/test/another-checkpoint").is_dir());
     assert_eq!(fs::read_to_string(home.join("models.json")).unwrap(), "[]");
     let absent = fixture.remove("lfm3").await;
     assert!(!absent.status.success());
     assert!(String::from_utf8_lossy(&absent.stderr).contains("lfm3 not found"));
+    Fixture::seed_snapshot(&snapshot);
     assert!(fixture.run("pull").await.status.success());
     assert!(snapshot.join("model.safetensors").is_file());
     fixture.finish().await;
 }
 
 #[tokio::test]
-async fn models_remove_cancels_an_initial_load_before_registration() {
+async fn rm_leaves_the_same_revision_in_the_external_hub_untouched() {
     let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    let snapshot = fixture.cached_snapshot();
+    let hub = home
+        .join("external-hf/hub/models--LiquidAI--LFM3-1.7B-MLX-4bit/snapshots")
+        .join(snapshot.file_name().unwrap());
+    fs::create_dir_all(&hub).unwrap();
+    let weights = hub.join("model.safetensors");
+    fs::write(&weights, "another app's weights").unwrap();
+    fs::write(hub.join("config.json"), "unrelated metadata").unwrap();
+    assert!(fixture.run("up").await.status.success());
+    assert!(snapshot.join(".huggingface/hub/metadata").is_file());
+    assert!(fixture.run("rm").await.status.success());
+    assert!(!snapshot.exists() && !home.join("lfm3.log").exists());
+    assert_eq!(
+        fs::read_to_string(&weights).unwrap(),
+        "another app's weights"
+    );
+    assert_eq!(
+        fs::read_to_string(hub.join("config.json")).unwrap(),
+        "unrelated metadata"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn removal_rejects_a_redirected_hf_directory_and_preserves_the_catalog() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    assert!(fixture.run("pull").await.status.success());
+    let snapshot = fixture.cached_snapshot();
+    let outside = home.join("external-hf");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep"), "other app").unwrap();
+    let hf_home = snapshot.join(".huggingface");
+    symlink(&outside, &hf_home).unwrap();
+    assert!(!fixture.run("up").await.status.success());
+    assert!(!fixture.run("rm").await.status.success());
+    assert!(snapshot.exists() && home.join("lfm3.log").exists());
+    fs::remove_file(&hf_home).unwrap();
+    // A redirected child must also be rejected on launch. Removing the
+    // private directory only unlinks the child and leaves its target alone.
+    fs::create_dir(&hf_home).unwrap();
+    symlink(&outside, hf_home.join("hub")).unwrap();
+    assert!(!fixture.run("up").await.status.success());
+    assert!(fixture.run("rm").await.status.success());
+    assert!(!outside.join("metadata").exists());
+    assert_eq!(
+        fs::read_to_string(outside.join("keep")).unwrap(),
+        "other app"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn remove_cancels_an_initial_load_before_registration() {
+    let fixture = Fixture::empty().await;
     let home = fixture.home.path();
     fs::write(home.join("block-setup"), "").unwrap();
     let starting = fixture
@@ -1279,13 +1348,14 @@ async fn models_remove_cancels_an_initial_load_before_registration() {
     assert!(!alive(setup));
     assert!(!starting.wait_with_output().await.unwrap().status.success());
     assert!(!fixture.cached_snapshot().exists());
+    assert!(!home.join("lfm3.log").exists());
     assert!(home.join("control.sock").exists());
     assert!(!fixture.remove("lfm3").await.status.success());
     fixture.finish().await;
 }
 
 #[tokio::test]
-async fn models_remove_cancels_a_pending_pull_and_preserves_the_other_models_snapshot() {
+async fn remove_cancels_a_pending_pull_and_preserves_the_other_models_snapshot() {
     let fixture = Fixture::new().await;
     let home = fixture.home.path();
     fs::copy(
@@ -1325,7 +1395,7 @@ async fn models_remove_cancels_a_pending_pull_and_preserves_the_other_models_sna
 }
 
 #[tokio::test]
-async fn models_remove_uses_the_saved_revision_without_starting_cook() {
+async fn rm_uses_the_saved_revision_without_starting_cook() {
     let mut fixture = Fixture::new().await;
     let home = fixture.home.path();
     assert!(fixture.run("pull").await.status.success());
@@ -1338,20 +1408,29 @@ async fn models_remove_uses_the_saved_revision_without_starting_cook() {
             .status
             .success()
     );
-    assert!(fixture.controller.wait().await.unwrap().success());
+    let exit = fixture.controller.wait().await.unwrap();
+    assert!(
+        exit.success(),
+        "Controller exited with {exit}: {}",
+        fs::read_to_string(home.join("controller.log")).unwrap()
+    );
     let snapshot = fixture.cached_snapshot();
     fs::write(home.join("cookbooks/models/lfm3.toml"), "broken recipe").unwrap();
     let lock = fs::File::open(home.join("controller.lock")).unwrap();
     fs2::FileExt::try_lock_exclusive(&lock).unwrap();
     assert!(!fixture.remove("lfm3").await.status.success());
     drop(lock);
-    for args in [
-        vec!["remove"],
-        vec!["remove", "../lfm3"],
-        vec!["--json", "remove", "lfm3"],
+    for (verb, args) in [
+        ("remove", vec![]),
+        ("rm", vec![]),
+        ("remove", vec!["../lfm3"]),
+        ("rm", vec!["../lfm3"]),
+        ("rm", vec!["lfm3", "--purge"]),
+        ("models", vec!["remove", "lfm3"]),
+        ("models", vec!["--json", "remove", "lfm3"]),
     ] {
         let error = fixture
-            .server_command("models")
+            .server_command(verb)
             .args(args)
             .output()
             .await
@@ -1359,13 +1438,14 @@ async fn models_remove_uses_the_saved_revision_without_starting_cook() {
         assert_eq!(error.status.code(), Some(2));
     }
     assert!(snapshot.join("complete.json").is_file());
-    let removed = fixture.remove("lfm3").await;
+    let removed = fixture.run("rm").await;
     assert!(
         removed.status.success(),
         "{}",
         String::from_utf8_lossy(&removed.stderr)
     );
     assert!(!snapshot.exists());
+    assert!(!home.join("lfm3.log").exists());
     assert!(!home.join("control.sock").exists());
     assert!(!home.join("runtimes").exists());
     let models = fixture
@@ -1513,7 +1593,6 @@ async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_
         vec!["down", "small"],
         vec!["start", "--ttl", "1m"],
         vec!["load", "lfm3", "--ttl", "1m"],
-        vec!["models", "remove", "lfm3"],
     ] {
         let output = timeout(
             Duration::from_secs(10),
@@ -1531,12 +1610,6 @@ async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_
         if args.contains(&"small") {
             assert!(!output.status.success());
             assert!(error.contains("only supports LFM3"), "{error}");
-        } else if args.contains(&"remove") {
-            assert!(!output.status.success());
-            assert!(
-                error.contains("models remove") && error.contains("cook stop"),
-                "{error}"
-            );
         } else if args.contains(&"--ttl") {
             assert!(!output.status.success());
             assert!(error.contains("does not support --ttl"), "{error}");
@@ -2051,7 +2124,7 @@ async fn checkpoint_metadata_cannot_load_custom_python_or_external_weight_paths(
     cases.push(config);
     for config in cases {
         fs::write(
-            fixture.hub_snapshot().join("config.json"),
+            fixture.cached_snapshot().join("config.json"),
             config.to_string(),
         )
         .unwrap();
@@ -2059,19 +2132,23 @@ async fn checkpoint_metadata_cannot_load_custom_python_or_external_weight_paths(
         assert!(!fixture.home.path().join("launches").exists());
     }
     fs::write(
-        fixture.hub_snapshot().join("config.json"),
+        fixture.cached_snapshot().join("config.json"),
         baseline.to_string(),
     )
     .unwrap();
     fs::write(
-        fixture.hub_snapshot().join("model.safetensors.index.json"),
+        fixture
+            .cached_snapshot()
+            .join("model.safetensors.index.json"),
         serde_json::json!({"weight_map":{"weight":"../../outside.safetensors"}}).to_string(),
     )
     .unwrap();
     assert!(!fixture.run("load").await.status.success());
     assert!(!fixture.home.path().join("launches").exists());
     fs::write(
-        fixture.hub_snapshot().join("model.safetensors.index.json"),
+        fixture
+            .cached_snapshot()
+            .join("model.safetensors.index.json"),
         serde_json::json!({"weight_map":{"weight":"model.safetensors"}}).to_string(),
     )
     .unwrap();

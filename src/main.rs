@@ -50,11 +50,11 @@ enum Action {
     Down { model: ModelName },
     /// Download a model
     Pull { model: ModelName },
-    /// List or remove local models
-    #[command(args_conflicts_with_subcommands = true)]
+    /// Stop a model and remove its log and unshared model files
+    #[command(visible_alias = "rm")]
+    Remove { model: ModelName },
+    /// List local models
     Models {
-        #[command(subcommand)]
-        command: Option<ModelsCommand>,
         /// Output the raw Cook model catalog as JSON
         #[arg(long)]
         json: bool,
@@ -75,12 +75,6 @@ enum Action {
     },
     /// Stop the Cook server
     Stop,
-}
-
-#[derive(Subcommand)]
-enum ModelsCommand {
-    /// Stop the model if active and remove it and its unshared cached files
-    Remove { name: ModelName },
 }
 
 #[derive(Clone)]
@@ -144,7 +138,6 @@ pub(crate) enum Request {
         model: ModelName,
         action: ModelAction,
     },
-    // Removal always requires an explicit name, even on the legacy protocol.
     Remove {
         model: ModelName,
     },
@@ -199,10 +192,8 @@ async fn run() -> Result<()> {
             println!("{}", exchange(&config, stream, request).await?);
             Ok(())
         }
-        Action::Models { command, json } => match command {
-            None => models::list(&config, json).await,
-            Some(ModelsCommand::Remove { name }) => models::remove(&config, name).await,
-        },
+        Action::Remove { model } => models::remove(&config, model).await,
+        Action::Models { json } => models::list(&config, json).await,
         Action::Pull { model } => {
             println!(
                 "{}",
@@ -389,15 +380,6 @@ async fn exchange(config: &Config, stream: UnixStream, request: Request) -> Resu
         response = send_request(UnixStream::connect(config.socket()).await?, &legacy).await?;
     }
     if !response.ok {
-        if matches!(request, Request::Remove { .. })
-            && response
-                .message
-                .starts_with("Invalid control request: unknown variant ")
-        {
-            bail!(
-                "The running Cook server does not support `models remove`. Run `cook stop`, then retry"
-            );
-        }
         if matches!(
             request,
             Request::Start { .. }

@@ -113,7 +113,12 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
                 eprintln!("Cook idle timeout reached; shutting down");
                 break Ok(());
             },
-            result = &mut api => break Err(anyhow::anyhow!("Cook API server exited: {result:?}")),
+            // A stop request wakes both the API and this loop. Either may
+            // observe the shutdown first.
+            result = &mut api => match result {
+                Ok(Ok(())) if shutdown.is_cancelled() => break Ok(()),
+                _ => break Err(anyhow::anyhow!("Cook API server exited: {result:?}")),
+            },
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     let config = config.clone();

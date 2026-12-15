@@ -35,6 +35,8 @@ impl Cook {
         command
             .args(args)
             .env("COOK_HOME", self.home.path())
+            .env("HF_HOME", self.home.path().join("external-hf"))
+            .env("HF_HUB_CACHE", self.home.path().join("external-hf/hub"))
             .env("COOK_PORT", self.port.to_string());
         command
     }
@@ -238,6 +240,8 @@ async fn macos_lfm3() -> Result<()> {
         .join(recipe["model"]["id"].as_str().unwrap())
         .join(recipe["model"]["revision"].as_str().unwrap());
     let manifest = home.join(&snapshot).join("complete.json");
+    assert!(home.join(&snapshot).join(".huggingface").is_dir());
+    assert!(!home.join("external-hf").exists());
     let cached = manifest.metadata()?.modified()?;
 
     cook.check(&["down", "lfm3"]).await?;
@@ -261,7 +265,7 @@ async fn macos_lfm3() -> Result<()> {
     );
     let active = cook.prompt("From stdin after restart", "-").await?;
     assert_eq!(manifest.metadata()?.modified()?, cached);
-    cook.check(&["models", "remove", "lfm3"]).await?;
+    cook.check(&["remove", "lfm3"]).await?;
     assert_eq!(cook.check(&["models", "--json"]).await?, "[]");
     assert!(home.join("control.sock").exists());
     assert!(!home.join("engine.sock").exists());
@@ -271,6 +275,8 @@ async fn macos_lfm3() -> Result<()> {
         "Worker group still alive after removal"
     );
     assert!(!home.join(&snapshot).exists());
+    assert!(!home.join("lfm3.log").exists());
+    assert!(!home.join("external-hf").exists());
     assert!(home.join("runtimes").exists());
     cook.check(&["stop"]).await?;
 
@@ -283,15 +289,17 @@ async fn macos_lfm3() -> Result<()> {
     assert!(!pull.home.path().join("engine.sock").exists());
     pull.check(&["stop"]).await?;
 
-    // Damage only Cook's temporary manifest, never shared Hub artifacts.
+    // Removal must work even with a damaged manifest.
     fs::write(manifest, "bad manifest")?;
     let failed = pull.command(&["up", "lfm3", "Say hello"]).output()?;
     assert!(!failed.status.success() && failed.stdout.is_empty());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("Invalid cached model manifest"));
     pull.check(&["stop"]).await?;
-    pull.check(&["models", "remove", "lfm3"]).await?;
+    pull.check(&["rm", "lfm3"]).await?;
     assert_eq!(pull.check(&["models", "--json"]).await?, "[]");
     assert!(!pull.home.path().join(&snapshot).exists());
+    assert!(!pull.home.path().join("lfm3.log").exists());
+    assert!(!pull.home.path().join("external-hf").exists());
     assert!(!pull.home.path().join("control.sock").exists());
     Ok(())
 }

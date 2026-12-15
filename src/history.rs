@@ -200,6 +200,7 @@ impl History {
             // A first pull or load can be cancelled before it reaches the catalog.
             Some(pending.with_context(|| format!("Model {name} not found"))?)
         };
+        let home = self.path.parent().unwrap();
         let mut staged = None;
         let mut message = format!("Removed {name}");
         // Old name-only catalogs have no reliable path to delete.
@@ -213,11 +214,7 @@ impl History {
             if others.any(same_snapshot) || active.into_iter().any(same_snapshot) {
                 message.push_str(" (kept shared model files)");
             } else {
-                staged = artifacts::stage_removal(
-                    self.path.parent().unwrap().to_owned(),
-                    &source,
-                    &revision,
-                )?;
+                staged = artifacts::stage_removal(home.to_owned(), &source, &revision)?;
             }
         }
         if records != *current
@@ -239,6 +236,20 @@ impl History {
                     temporary.display()
                 )
             })?;
+            // Prune only the empty repository and owner directories. Other
+            // revisions and other models under the same owner stay in place.
+            for directory in temporary.ancestors().skip(1).take(2) {
+                if fs::remove_dir(directory).is_err() {
+                    break;
+                }
+            }
+        }
+        let log = home.join(format!("{name}.log"));
+        if let Err(error) = fs::remove_file(&log)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error)
+                .with_context(|| format!("Removed {name} but could not delete {}", log.display()));
         }
         Ok(message)
     }

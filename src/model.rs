@@ -43,6 +43,12 @@ pub(crate) async fn run(
     let socket = EngineSocket::new(&config.engine_socket())?;
     let engine_key = security::random_key()?;
     let engine = Backend::new(&socket.0, engine_key.clone(), recipe.name.as_str())?;
+    // The engine's offline cache follows the snapshot through removal,
+    // including after an interrupted run.
+    let hf_home = snapshot.join(artifacts::HF_DIRECTORY);
+    let hub = hf_home.join("hub");
+    security::private_dir(&hf_home)?;
+    security::private_dir(&hub)?;
     let mut command = security::command(runtime.join(".venv/bin/python"));
     command
         .args(recipe.arguments(&socket.0, &snapshot))
@@ -54,6 +60,8 @@ pub(crate) async fn run(
         .env("VLLM_HOST_IP", "127.0.0.1")
         .env("GLOO_SOCKET_IFNAME", "lo0")
         .env("PYTHONUNBUFFERED", "1")
+        .env("HF_HOME", &hf_home)
+        .env("HF_HUB_CACHE", hub)
         .env("HF_HUB_OFFLINE", "1")
         .env("TRANSFORMERS_OFFLINE", "1")
         .env("HF_HUB_DISABLE_TELEMETRY", "1")

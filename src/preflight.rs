@@ -1,10 +1,6 @@
 //! Inspect installed package metadata and model JSON without running Python.
 
-use std::{
-    env, fs,
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::{fs, io::Read, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -118,18 +114,6 @@ pub(crate) fn read_text(path: &Path) -> Result<String> {
         path.display()
     );
     Ok(text)
-}
-
-pub(crate) fn hub_cache() -> Result<PathBuf> {
-    if let Some(path) = env::var_os("HF_HUB_CACHE") {
-        return Ok(path.into());
-    }
-    let home = match env::var_os("HF_HOME") {
-        Some(path) => PathBuf::from(path),
-        None => PathBuf::from(env::var_os("HOME").context("HOME is not set")?)
-            .join(".cache/huggingface"),
-    };
-    Ok(home.join("hub"))
 }
 
 pub(crate) fn model(snapshot: &Path) -> Result<()> {

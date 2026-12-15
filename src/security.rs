@@ -122,8 +122,6 @@ pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
         "TMPDIR",
         "LANG",
         "LC_ALL",
-        "HF_HOME",
-        "HF_HUB_CACHE",
         "HF_TOKEN",
         "HUGGING_FACE_HUB_TOKEN",
     ] {

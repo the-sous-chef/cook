@@ -102,17 +102,21 @@ and is not forwarded to the inference engine. See the
 ## Manage models
 
 ```sh
-cook pull lfm3       # Download model files without loading inference
+cook pull lfm3      # Download model files without loading inference
 cook models         # Show model status and metadata
 cook models --json  # Return the full catalog as JSON
-cook down lfm3       # Unload the model and keep the API running
+cook down lfm3      # Unload the model and keep the API running
+cook rm lfm3        # Stop the model and delete its local files
 cook stop           # Stop Cook and all model work
 ```
 
-Cached model files and runtimes remain on disk after stopping Cook.
-`cook models remove lfm3` automatically stops `lfm3`, removes it from the
-catalog, and deletes its cached files if no other model uses them. Cook
-keeps recipes, runtimes, and the Hugging Face cache.
+Cook keeps weights and Hugging Face metadata together under `COOK_HOME/models`,
+separate from the Hugging Face cache used by other apps. Stopping Cook keeps
+these files on disk.
+
+`cook remove lfm3` (or `cook rm lfm3`) stops the model, removes its catalog
+entry and log, and deletes the weights and metadata once no other Cook model
+uses them. Recipes and runtimes stay installed.
 
 `cook search` is unavailable in this build.
 

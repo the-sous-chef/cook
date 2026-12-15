@@ -176,10 +176,11 @@ Cook validates the metadata and shard names before fetching weights. The
 current LFM3 handler uses a fixed list of supported tokenizer and config assets
 and does not acquire Python model files or pickle weights.
 
-Cook reuses compatible artifacts from the existing Hugging Face cache where
-possible, using hard links to resolved regular files on the same filesystem.
-Otherwise it downloads them directly in Rust. Download credentials such as
-`HF_TOKEN` are used only during acquisition. Progress is recorded in `<model>.log`.
+Cook downloads missing files directly into its own snapshot. It ignores
+the shared Hugging Face cache, even if another app has already downloaded
+the same revision. Two Cook recipes that use the same repository and
+revision share one snapshot. Cook uses download credentials such as
+`HF_TOKEN` only during acquisition and logs progress in `<model>.log`.
 
 Downloads go through temporary files and are renamed only after completion.
 A `complete.json` manifest records model identity, revision, filenames, and
@@ -190,24 +191,28 @@ files remain available for a retry. Stopping a model retains its files.
 
 vLLM receives the local snapshot as both its model and tokenizer path. Cook sets
 Hugging Face and Transformers offline mode and removes download credentials
-from the inference environment. Model acquisition is completed by Cook rather
-than delegated to the inference server. These offline settings are library
-configuration, not an OS network sandbox.
+from the inference environment. It sets the engine's `HF_HOME` to
+`<snapshot>/.huggingface` and `HF_HUB_CACHE` to `<snapshot>/.huggingface/hub`.
+Offline mode is a library setting and provides no OS network sandbox.
 
 ## Remove a model
 
-Use the name shown by `cook models`. Cook automatically stops the named model
-and cancels any load or download in progress for it. This interrupts active
-inference requests for that model and leaves the Cook server running.
+Use `cook remove <model>` or its alias `cook rm <model>` with a name from
+`cook models`.
 
 ```sh
-cook models remove lfm3
+cook remove lfm3
 ```
 
-Cook removes the catalog entry and deletes the cached revision when no
-other model or active job uses it. The recipe, logs, Python runtime, and
-Hugging Face cache stay in place. You can run `cook pull lfm3` or
-`cook up lfm3` to get the model again.
+Cook automatically stops the named model and cancels any load or download
+in progress for it. This interrupts active inference requests for that
+model and leaves the Cook server running.
+
+Cook deletes the model's catalog entry and log. When no other Cook model
+or active job uses the revision, Cook also deletes the entire snapshot,
+including the weights, tokenizer, download files and private Hugging Face
+directory. Recipes, Python runtimes and other apps' caches stay in place.
+You can run `cook pull lfm3` or `cook up lfm3` to get the model again.
 
 Removal works with the server running or stopped. An unknown model name
 returns an error. When the server is running, the CLI sends the request

@@ -23,6 +23,8 @@ use crate::{
     security,
 };
 
+pub(crate) const HF_DIRECTORY: &str = ".huggingface";
+
 const OPTIONAL: &[&str] = &[
     "tokenizer_config.json",
     "generation_config.json",
@@ -88,6 +90,10 @@ pub(crate) fn stage_removal(
         let name = name
             .to_str()
             .context("Unexpected filename in model snapshot")?;
+        if name == HF_DIRECTORY {
+            ensure!(entry.file_type()?.is_dir(), "Unsafe Hugging Face directory");
+            continue;
+        }
         ensure!(
             entry.file_type()?.is_file()
                 && (matches!(name, "complete.json" | "download.lock")
@@ -174,16 +180,11 @@ async fn acquire_with_client(
             recipe.model.id, recipe.model.revision
         ),
     )?;
-    let source = preflight::hub_cache()?
-        .join(format!("models--{}", recipe.model.id.replace('/', "--")))
-        .join("snapshots")
-        .join(&recipe.model.revision);
     let fetch = Fetch {
         recipe,
         client,
         origin,
         snapshot: &snapshot,
-        source: &source,
         log,
     };
     let mut files = Vec::new();
@@ -220,7 +221,6 @@ struct Fetch<'a> {
     client: &'a reqwest::Client,
     origin: &'a str,
     snapshot: &'a Path,
-    source: &'a Path,
     log: &'a Path,
 }
 
@@ -238,25 +238,6 @@ impl Fetch<'_> {
                 name: name.into(),
                 size,
             }));
-        }
-        if let Ok(cached) = fs::canonicalize(self.source.join(name))
-            && fs::metadata(&cached)?.is_file()
-            && fs::metadata(&cached)?.len() > 0
-        {
-            let metadata = fs::metadata(&cached)?;
-            ensure!(
-                metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
-                "Existing model cache artifact must be owned by you and not writable by others: {name}"
-            );
-            // Link the resolved regular blob, never the cache's symlink itself.
-            // Do not chmod the link: it shares an inode with the existing cache.
-            if fs::hard_link(&cached, &destination).is_ok() {
-                record(self.log, &format!("Reused cached model artifact {name}"))?;
-                return Ok(Some(Artifact {
-                    name: name.into(),
-                    size: fs::metadata(&destination)?.len(),
-                }));
-            }
         }
         record(self.log, &format!("Downloading model artifact {name}"))?;
         let mut request = self.client.get(format!(
@@ -565,14 +546,12 @@ mod tests {
             stream.shutdown().await.unwrap();
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let source = home.path().join("absent-cache");
         let log = home.path().join("test.log");
         let fetch = Fetch {
             recipe: &recipe,
             client: &client,
             origin: &origin,
             snapshot: home.path(),
-            source: &source,
             log: &log,
         };
         assert!(fetch.file("model.safetensors", true).await.is_err());

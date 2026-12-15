@@ -17,6 +17,10 @@ assert (model / "model.safetensors").is_file()
 assert (model / "complete.json").is_file()
 assert os.environ["HF_HUB_OFFLINE"] == "1"
 assert os.environ["TRANSFORMERS_OFFLINE"] == "1"
+hf_home = pathlib.Path(os.environ["HF_HOME"])
+assert hf_home == model / ".huggingface"
+assert pathlib.Path(os.environ["HF_HUB_CACHE"]) == hf_home / "hub"
+(hf_home / "hub" / "metadata").write_text("offline metadata")
 assert "HF_TOKEN" not in os.environ
 assert "HUGGING_FACE_HUB_TOKEN" not in os.environ
 if (home / "fail").exists():
