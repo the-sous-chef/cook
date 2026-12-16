@@ -1,6 +1,8 @@
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     pin::Pin,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
@@ -13,7 +15,8 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use tokio::{sync::watch, time::timeout};
+use tokio::{sync::oneshot, time::timeout};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     ModelName,
@@ -27,12 +30,90 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct Gateway {
     home: PathBuf,
-    backend: watch::Receiver<Option<Backend>>,
+    servers: Arc<Servers>,
     history: History,
     lifetime: Lifetime,
 }
 
-#[derive(Clone)]
+/// Only ready engines are routable. The front is the least recently used.
+#[derive(Default)]
+pub(crate) struct Servers {
+    pub startup: tokio::sync::Mutex<()>,
+    ready: Mutex<VecDeque<Server>>,
+}
+
+struct Server {
+    backend: Arc<Backend>,
+    cancel: CancellationToken,
+    stopped: oneshot::Receiver<()>,
+}
+
+impl Servers {
+    pub fn publish(&self, backend: Backend, cancel: &CancellationToken) -> oneshot::Sender<()> {
+        let (done, stopped) = oneshot::channel();
+        self.ready.lock().unwrap().push_back(Server {
+            backend: Arc::new(backend),
+            cancel: cancel.clone(),
+            stopped,
+        });
+        done
+    }
+
+    pub fn unpublish(&self, name: &ModelName) {
+        self.ready
+            .lock()
+            .unwrap()
+            .retain(|s| &s.backend.model != name);
+    }
+
+    // Only the registry and in-flight requests own references. Select and
+    // remove under the same lock used to acquire a request's reference.
+    pub async fn evict_idle(&self) -> Option<ModelName> {
+        let server = {
+            let mut ready = self.ready.lock().unwrap();
+            let index = ready
+                .iter()
+                .position(|s| !s.cancel.is_cancelled() && Arc::strong_count(&s.backend) == 1)?;
+            let server = ready.remove(index)?;
+            server.cancel.cancel();
+            server
+        };
+        let _ = server.stopped.await;
+        Some(server.backend.model.clone())
+    }
+
+    fn acquire(&self, name: Option<&str>) -> Result<Arc<Backend>, (StatusCode, &'static str)> {
+        let mut ready = self.ready.lock().unwrap();
+        if ready.is_empty() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No model is running; use cook up <model>",
+            ));
+        }
+        let index = match name {
+            Some(name) => ready
+                .iter()
+                .position(|s| s.backend.model.as_str() == name)
+                .ok_or((StatusCode::NOT_FOUND, "Requested model is not running"))?,
+            None if ready.len() == 1 => 0,
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Specify a model when multiple models are running",
+                ));
+            }
+        };
+        let server = ready.remove(index).unwrap();
+        let backend = server.backend.clone();
+        ready.push_back(server);
+        Ok(backend)
+    }
+
+    pub fn touch(&self, name: &ModelName) -> bool {
+        self.acquire(Some(name.as_str())).is_ok()
+    }
+}
+
 pub(crate) struct Backend {
     client: reqwest::Client,
     engine_key: String,
@@ -77,27 +158,21 @@ impl Backend {
 }
 
 impl Gateway {
-    pub fn new(
-        home: PathBuf,
-        backend: watch::Receiver<Option<Backend>>,
-        history: History,
-        lifetime: Lifetime,
-    ) -> Self {
+    pub fn new(home: PathBuf, servers: Arc<Servers>, history: History, lifetime: Lifetime) -> Self {
         Self {
             home,
-            backend,
+            servers,
             history,
             lifetime,
         }
     }
 
     fn log_failure(&self, backend: &Backend, code: &'static str, status: Option<StatusCode>) {
-        // Keep the watch guard until the append finishes. A request that
-        // outlives its model must not recreate a log after removal.
-        let active = self.backend.borrow();
+        // A request that outlives its model must not recreate a removed log.
+        let active = self.servers.ready.lock().unwrap();
         if active
-            .as_ref()
-            .is_some_and(|current| current.engine_key == backend.engine_key)
+            .iter()
+            .any(|s| s.backend.engine_key == backend.engine_key)
         {
             let mut event =
                 Event::error("inference", code).for_model(&backend.model, backend.engine);
@@ -146,9 +221,9 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
     if request.uri().path() == "/health" {
         return axum::Json(serde_json::json!({"status":"ok"})).into_response();
     }
-    let backend = gateway.backend.borrow().clone();
     if request.uri().path() == "/models" {
-        let loaded = backend.as_ref().map(|backend| backend.model.as_str());
+        let ready = gateway.servers.ready.lock().unwrap();
+        let loaded = ready.iter().map(|s| s.backend.model.as_str());
         return axum::Json(gateway.history.details(loaded)).into_response();
     }
     if request.uri().path() == "/v1/models" {
@@ -181,13 +256,6 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
             anthropic,
         );
     };
-    let Some(backend) = backend else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "No model is running; use cook up <model>",
-            anthropic,
-        );
-    };
     // Build the target from an exact allowed path, never a client-supplied host.
     let (parts, body) = request.into_parts();
     let mut url = format!("http://engine{}", parts.uri.path());
@@ -211,6 +279,19 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
                 anthropic,
             );
         }
+    };
+    // Inspect just the routing field. Forward the original bytes unchanged.
+    #[derive(serde::Deserialize)]
+    struct Routing {
+        model: String,
+    }
+    let routing = serde_json::from_slice::<Routing>(&bytes).ok();
+    let backend = match gateway
+        .servers
+        .acquire(routing.as_ref().map(|r| r.model.as_str()))
+    {
+        Ok(backend) => backend,
+        Err((code, message)) => return error(code, message, anthropic),
     };
     let mut headers = parts.headers;
     clean_headers(&mut headers);
@@ -253,7 +334,7 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
     // Preserve SSE chunks, error bodies, and status codes without JSON conversion.
     let mut output = Response::new(Body::new(ActiveBody {
         body: Body::from_stream(response.bytes_stream()),
-        activity: Some(activity),
+        activity: Some((activity, backend)),
     }));
     *output.status_mut() = status;
     *output.headers_mut() = headers;
@@ -262,7 +343,8 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
 
 struct ActiveBody {
     body: Body,
-    activity: Option<Activity>,
+    // Pin the engine until the last response frame, including SSE streams.
+    activity: Option<(Activity, Arc<Backend>)>,
 }
 
 impl http_body::Body for ActiveBody {

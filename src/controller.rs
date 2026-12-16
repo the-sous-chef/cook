@@ -21,7 +21,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::{
     Config, ModelAction, ModelName, Request, Response, artifacts,
     engines::Stage,
-    gateway::{Backend, Gateway},
+    gateway::{Gateway, Servers},
     history::History,
     lifetime::{Lifetime, Ttl},
     logs::Event,
@@ -42,6 +42,8 @@ pub(crate) enum Phase {
 }
 
 struct Instance {
+    // Each running model owns a socket slot. Pulls have no socket.
+    slot: Option<usize>,
     model: ModelName,
     started: Instant,
     sources: Vec<Source>,
@@ -54,9 +56,8 @@ struct Instance {
 }
 
 struct Jobs {
-    running: Option<Instance>,
-    pulling: Option<Instance>,
-    backend: watch::Sender<Option<Backend>>,
+    instances: Vec<Instance>,
+    servers: Arc<Servers>,
 }
 
 struct State {
@@ -104,20 +105,19 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
         })?;
     let history = History::load(&config.home)?;
     history.refresh(&config.home)?;
-    let (backend, receiver) = watch::channel(None);
+    let servers = Arc::new(Servers::default());
     let lifetime = Lifetime::new(ttl);
     let state = Arc::new(State {
         jobs: Mutex::new(Jobs {
-            running: None,
-            pulling: None,
-            backend,
+            instances: Vec::new(),
+            servers: servers.clone(),
         }),
         history: history.clone(),
         lifetime: lifetime.clone(),
     });
     let shutdown = CancellationToken::new();
     let api_shutdown = shutdown.clone();
-    let router = Gateway::new(config.home.clone(), receiver, history, lifetime.clone()).router();
+    let router = Gateway::new(config.home.clone(), servers, history, lifetime.clone()).router();
     let listener = UnixListener::bind(config.socket())?;
     fs::set_permissions(config.socket(), fs::Permissions::from_mode(0o600))?;
     eprintln!("Listening on {}", config.endpoint());
@@ -293,35 +293,41 @@ async fn work(
 ) -> Result<String> {
     let (mut phase, started, reused, _puller) = {
         let mut jobs = state.jobs.lock().await;
-        let Jobs {
-            running,
-            pulling,
-            backend,
-        } = &mut *jobs;
-        let slot = if run { running } else { pulling };
-        // Upgrading is atomic with the last client dropping its guard. A new
-        // pull must never attach to a worker that has begun cancelling.
-        let puller = slot.as_ref().and_then(|job| job.pullers.upgrade());
-        if let Some(previous) = slot
-            && (previous.task.is_finished() || (!run && puller.is_none()))
-        {
-            let _ = (&mut previous.task).await;
-            *slot = None;
+        jobs.instances.retain(|job| !job.task.is_finished());
+        // Share a load by name, and keep a single independent pull.
+        let existing = jobs.instances.iter().position(|job| {
+            if run {
+                job.slot.is_some() && job.model == model
+            } else {
+                job.slot.is_none()
+            }
+        });
+        let mut puller = None;
+        let mut reusable = existing;
+        if let Some(index) = existing {
+            let job = &mut jobs.instances[index];
+            // The last pull client may have disconnected, or a prior load
+            // may be finishing eviction. Don't attach to a stopping worker.
+            puller = job.pullers.upgrade();
+            if job.cancel.is_cancelled() || (!run && puller.is_none()) {
+                let _ = (&mut job.task).await;
+                jobs.instances.remove(index);
+                reusable = None;
+            }
         }
-        if let Some(job) = slot.as_ref() {
+        if let Some(index) = reusable {
+            let job = &jobs.instances[index];
             anyhow::ensure!(
                 job.model == model,
-                "already {} \"{}\". Run 'cook down {}' first",
-                if run { "serving" } else { "pulling" },
+                "already pulling \"{}\". Run 'cook down {}' first",
                 job.model,
-                job.model,
+                job.model
             );
-            (
-                job.phase.clone(),
-                job.started,
-                matches!(*job.phase.borrow(), Phase::Ready { .. }),
-                puller,
-            )
+            let ready = matches!(*job.phase.borrow(), Phase::Ready { .. });
+            if run && ready {
+                anyhow::ensure!(jobs.servers.touch(&model), "{model} was stopped");
+            }
+            (job.phase.clone(), job.started, ready, puller)
         } else {
             let recipe = Recipe::load(&config.home, &model)?;
             let sources = std::iter::once(&recipe.model.source)
@@ -337,17 +343,19 @@ async fn work(
             });
             let worker_cancel = cancel.clone();
             let worker_config = config.clone();
-            let backend = backend.clone();
+            let servers = jobs.servers.clone();
+            let slot = run.then(|| jobs.next_slot());
             let history = state.history.clone();
             let started = Instant::now();
             let task = tokio::spawn(async move {
-                let result = if run {
+                let result = if let Some(slot) = slot {
                     model::run(
                         &worker_config,
                         &recipe,
                         &worker_cancel,
                         &sender,
-                        &backend,
+                        &servers,
+                        slot,
                         &history,
                     )
                     .await
@@ -366,7 +374,8 @@ async fn work(
                 };
                 sender.send_replace(Phase::Finished(outcome));
             });
-            *slot = Some(Instance {
+            jobs.instances.push(Instance {
+                slot,
                 model: model.clone(),
                 started,
                 sources,
@@ -522,29 +531,29 @@ async fn remove(state: &State, model: &ModelName) -> Result<String> {
 
 impl Jobs {
     fn active(&self) -> impl Iterator<Item = &Instance> {
-        self.pulling
-            .iter()
-            .chain(&self.running)
-            .filter(|job| !job.task.is_finished())
+        self.instances.iter().filter(|job| !job.task.is_finished())
+    }
+
+    fn next_slot(&self) -> usize {
+        (0..)
+            .find(|&slot| self.instances.iter().all(|job| job.slot != Some(slot)))
+            .unwrap()
     }
 
     async fn stop(&mut self, model: Option<&ModelName>) -> bool {
-        // Cancel both operations before waiting, including a run waiting for a pull's lock.
         let matches = |job: &Instance| model.is_none_or(|name| name == &job.model);
-        if self.running.as_ref().is_some_and(matches) {
-            self.backend.send_replace(None);
-        }
-        let jobs = [
-            self.pulling.take_if(|job| matches(job)),
-            self.running.take_if(|job| matches(job)),
-        ];
-        let active = jobs.iter().flatten().any(|job| !job.task.is_finished());
-        for job in jobs.iter().flatten() {
+        let active = self.active().any(matches);
+        // Signal every matching job first, including loads waiting for a
+        // download or a startup slot. Other engines keep serving.
+        for job in self.instances.iter().filter(|job| matches(job)) {
             job.cancel.cancel();
         }
-        for job in jobs.into_iter().flatten() {
-            let _ = job.task.await;
+        for job in self.instances.iter_mut().filter(|job| matches(job)) {
+            if !job.task.is_finished() {
+                let _ = (&mut job.task).await;
+            }
         }
+        self.instances.retain(|job| !matches(job));
         active
     }
 }

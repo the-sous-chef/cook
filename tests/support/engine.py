@@ -23,6 +23,16 @@ assert pathlib.Path(os.environ["HF_HUB_CACHE"]) == hf_home / "hub"
 (hf_home / "hub" / "metadata").write_text("offline metadata")
 assert "HF_TOKEN" not in os.environ
 assert "HUGGING_FACE_HUB_TOKEN" not in os.environ
+name = sys.argv[sys.argv.index("--served-model-name") + 1]
+# One diagnostic per failed launch. A later attempt can succeed without
+# consuming memory or changing the runtime or snapshot.
+failures = home / f"{name}.failures"
+if failures.exists():
+    errors = failures.read_text().splitlines()
+    if errors:
+        failures.write_text("\n".join(errors[1:]))
+        print(errors[0], file=sys.stderr)
+        sys.exit(42)
 if (home / "fail").exists():
     sys.exit(42)
 
@@ -103,6 +113,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("x-request-id", "engine-request")
+        self.send_header("x-test-model", name)
         self.send_header("Connection", "x-private-hop")
         self.send_header("x-private-hop", "do-not-forward")
         self.send_header("Set-Cookie", "engine-cookie=secret")

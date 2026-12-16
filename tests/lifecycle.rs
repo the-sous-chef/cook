@@ -210,6 +210,44 @@ impl Fixture {
         .unwrap();
     }
 
+    fn alias(&self, name: &str) {
+        fs::write(
+            self.home
+                .path()
+                .join(format!("cookbooks/models/{name}.toml")),
+            include_str!("../cookbooks/models/lfm3.toml"),
+        )
+        .unwrap();
+    }
+
+    async fn up(&self, name: &str) -> Output {
+        timeout(
+            Duration::from_secs(20),
+            self.server_command("up").arg(name).output(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    async fn loaded(&self) -> Vec<String> {
+        let output = self
+            .server_command("models")
+            .arg("--json")
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        let mut names = entries
+            .iter()
+            .filter(|m| m["loaded"] == true)
+            .map(|m| m["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
     fn block_download(&self) -> fs::File {
         let lock = fs::File::create(self.cached_snapshot().join("download.lock")).unwrap();
         fs2::FileExt::try_lock_exclusive(&lock).unwrap();
@@ -256,7 +294,7 @@ impl Fixture {
             .unwrap();
         assert!(status.success());
         assert!(!self.home.path().join("control.sock").exists());
-        assert!(!self.home.path().join("engine.sock").exists());
+        assert!(!self.home.path().join("e0.sock").exists());
         assert!(TcpListener::bind(("127.0.0.1", self.port)).is_ok());
         assert!(
             fs::read_to_string(self.home.path().join("controller.log"))
@@ -698,11 +736,42 @@ async fn selected_recipe_controls_the_engine_request_logs_and_catalog() {
     let body: serde_json::Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
     assert_eq!(body["model"], "small");
 
-    // A different name must neither reuse this engine nor take it down.
-    let conflict = fixture.command("up").arg("hi").output().await.unwrap();
-    assert!(!conflict.status.success() && conflict.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&conflict.stderr).contains("cook down small"));
-    assert!(fixture.run("down").await.status.success());
+    // Both models fit. Their shared runtime must not collapse their routes.
+    let second = fixture.command("up").arg("hi").output().await.unwrap();
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(second.stdout, b"reply: hi\n");
+    assert!(home.join("e0.sock").exists() && home.join("e1.sock").exists());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://127.0.0.1:{}/v1/completions", fixture.port);
+    for name in ["lfm3", "small"] {
+        let response = client
+            .post(&url)
+            .json(&serde_json::json!({"model":name}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["x-test-model"], name);
+    }
+    assert_eq!(
+        client
+            .post(&url)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        client
+            .post(&url)
+            .json(&serde_json::json!({"model":"offline"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
     let listing = fixture
         .server_command("models")
         .arg("--json")
@@ -710,7 +779,8 @@ async fn selected_recipe_controls_the_engine_request_logs_and_catalog() {
         .await
         .unwrap();
     let models: Vec<serde_json::Value> = serde_json::from_slice(&listing.stdout).unwrap();
-    assert_eq!(models.len(), 1);
+    assert_eq!(models.len(), 2);
+    assert!(models.iter().all(|model| model["loaded"] == true));
     assert_eq!(models[0]["name"], "small");
     assert_eq!(models[0]["source"], "test/another-checkpoint");
     assert_eq!(models[0]["loaded"], true);
@@ -724,6 +794,7 @@ async fn selected_recipe_controls_the_engine_request_logs_and_catalog() {
         .await
         .unwrap();
     assert!(down.status.success());
+    assert!(!home.join("e0.sock").exists() && home.join("e1.sock").exists());
     assert!(fixture.run("up").await.status.success());
     assert_eq!(fixture.runtime(), runtime);
     let listing = fixture
@@ -977,7 +1048,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert!(!fixture.home.path().join("runtimes").exists());
     assert!(!fixture.home.path().join("models").exists());
     assert!(!fixture.home.path().join("syncs").exists());
-    assert!(!fixture.home.path().join("engine.sock").exists());
+    assert!(!fixture.home.path().join("e0.sock").exists());
     fs::write(&recipe, include_str!("../cookbooks/models/lfm3.toml")).unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let base = format!("http://127.0.0.1:{}", fixture.port);
@@ -1677,7 +1748,7 @@ async fn remove_stops_only_the_named_model_and_keeps_shared_files_until_last_use
 
     assert!(fixture.remove("lfm3").await.status.success());
     assert!(!alive(engine) && !alive(worker));
-    assert!(!home.join("engine.sock").exists());
+    assert!(!home.join("e0.sock").exists());
     assert!(!metadata.exists() && !home.join("lfm3.log").exists());
     assert!(!home.join("external-hf").exists());
     assert_eq!(
@@ -2736,7 +2807,7 @@ async fn checkpoint_metadata_cannot_load_custom_python_or_external_weight_paths(
 async fn gateway_proxies_both_protocols_over_a_private_socket_without_python_injection() {
     let fixture = Fixture::new().await;
     assert!(fixture.run("load").await.status.success());
-    let socket = fixture.home.path().join("engine.sock");
+    let socket = fixture.home.path().join("e0.sock");
     assert_eq!(
         fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
         0o600
@@ -3031,6 +3102,127 @@ async fn qwen_pull_tracks_both_snapshots_without_installing_splash() {
     assert_eq!(lfm["loaded"], true);
     assert!(fixture.remove("qwen4").await.status.success());
     assert!(!target.exists() && !draft.exists());
-    assert!(home.join("engine.sock").exists());
+    assert!(home.join("e0.sock").exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn startup_oom_evicts_one_idle_model_per_retry_in_lru_order() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    for name in ["second", "third", "fourth"] {
+        fixture.alias(name);
+    }
+    assert!(fixture.up("lfm3").await.status.success());
+    let first = pid(&home.join("engine.pid"));
+    assert!(fixture.up("second").await.status.success());
+    let second = pid(&home.join("engine.pid"));
+    // Use only the gateway to refresh lfm3's position in the eviction order.
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{}/v1/completions", fixture.port))
+        .json(&serde_json::json!({"model": "lfm3"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    fs::write(
+        home.join("third.failures"),
+        "RuntimeError: MPS backend out of memory",
+    )
+    .unwrap();
+    let result = fixture.up("third").await;
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fixture.loaded().await, ["lfm3", "third"]);
+    assert!(alive(first) && !alive(second));
+    assert_eq!(
+        fs::read_to_string(home.join("syncs"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+
+    fs::write(
+        home.join("fourth.failures"),
+        "MemoryError: insufficient memory\nRuntimeError: Metal out of memory",
+    )
+    .unwrap();
+    assert!(fixture.up("fourth").await.status.success());
+    assert_eq!(fixture.loaded().await, ["fourth"]);
+    assert!(!alive(first));
+    let log = fs::read_to_string(home.join("fourth.log")).unwrap();
+    assert!(log.find("Unloaded lfm3").unwrap() < log.find("Unloaded third").unwrap());
+    assert_eq!(
+        fs::read_to_string(home.join("syncs"))
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
+    assert!(fixture.cached_snapshot().join("complete.json").exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn startup_oom_stops_when_no_idle_models_remain_or_the_error_changes() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    fixture.alias("second");
+    fixture.alias("target");
+    let (first, second) = tokio::join!(fixture.up("lfm3"), fixture.up("second"));
+    assert!(first.status.success() && second.status.success());
+    // Either start may win the race. Make "second" most recent.
+    assert!(fixture.up("second").await.status.success());
+    let failures = home.join("target.failures");
+    fs::write(home.join("target.log"), "old out of memory\n").unwrap();
+    fs::write(&failures, "bad configuration").unwrap();
+    assert!(!fixture.up("target").await.status.success());
+    assert_eq!(fixture.loaded().await, ["lfm3", "second"]);
+    fs::write(&failures, "out of memory\ninvalid tokenizer").unwrap();
+    assert!(!fixture.up("target").await.status.success());
+    assert_eq!(fixture.loaded().await, ["second"]);
+    fs::write(&failures, "out of memory\nout of memory\nextra attempt").unwrap();
+    let failed = fixture.up("target").await;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Not enough memory"));
+    assert!(fixture.loaded().await.is_empty());
+    assert_eq!(fs::read_to_string(&failures).unwrap(), "extra attempt");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn startup_oom_cannot_interrupt_a_stream() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    fixture.alias("target");
+    assert!(fixture.up("lfm3").await.status.success());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut stream = client
+        .post(format!("http://127.0.0.1:{}/v1/messages", fixture.port))
+        .header("x-test-stream", "1")
+        .json(&serde_json::json!({"model":"lfm3","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert!(stream.chunk().await.unwrap().is_some());
+    fixture.alias("idle");
+    assert!(fixture.up("idle").await.status.success());
+    fs::write(home.join("target.failures"), "out of memory\nout of memory").unwrap();
+    // The older model is busy. Evict the newer one, then stop retrying.
+    assert!(!fixture.up("target").await.status.success());
+    assert_eq!(fixture.loaded().await, ["lfm3"]);
+    fs::write(home.join("release-stream"), "").unwrap();
+    assert!(stream.text().await.unwrap().contains("message_stop"));
+    fs::write(home.join("target.failures"), "out of memory").unwrap();
+    assert!(fixture.up("target").await.status.success());
+    assert_eq!(fixture.loaded().await, ["target"]);
     fixture.finish().await;
 }

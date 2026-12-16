@@ -30,7 +30,7 @@ async fn catalog(cook: &Cook, active: Option<&str>) -> Result<()> {
 }
 
 async fn gateway(cook: &Cook, pid: i32) -> Result<()> {
-    let socket = cook.home.path().join("engine.sock");
+    let socket = cook.home.path().join("e0.sock");
     assert_eq!(socket.metadata()?.permissions().mode() & 0o777, 0o600);
     // Inspect only the Splash server that owns this test's private socket.
     let listeners = Command::new("/usr/sbin/lsof")
@@ -156,7 +156,7 @@ async fn macos_splash_and_lfm3() -> Result<()> {
                 && !answer.contains("</think>"),
             "Expected visible text only"
         );
-        let pid = cook.peer("engine.sock").await?;
+        let pid = cook.peer("e0.sock").await?;
         assert_eq!(*engine.get_or_insert(pid), pid);
     }
     eprintln!("Splash sampled peak RSS {} MiB", peak / 1024);
@@ -164,7 +164,7 @@ async fn macos_splash_and_lfm3() -> Result<()> {
     gateway(&cook, pid).await?;
     catalog(&cook, Some("qwen4")).await?;
     cook.check(&["down", "qwen4"]).await?;
-    assert!(!home.join("engine.sock").exists());
+    assert!(!home.join("e0.sock").exists());
     assert_ne!(unsafe { libc::kill(-pid, 0) }, 0);
     catalog(&cook, None).await?;
     let reply = cook.check(&["up", "lfm3", "Say hello"]).await?;

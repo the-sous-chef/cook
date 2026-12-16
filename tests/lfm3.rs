@@ -48,7 +48,7 @@ impl Cook {
                 "Diagnostic on stdout: {diagnostic}"
             );
         }
-        self.peer("engine.sock").await
+        self.peer("e0.sock").await
     }
 
     async fn chat(&self) -> Result<()> {
@@ -145,7 +145,7 @@ async fn macos_lfm3() -> Result<()> {
 
     cook.check(&["down", "lfm3"]).await?;
     cook.catalog(false, &recipe).await?;
-    assert!(!home.join("engine.sock").exists());
+    assert!(!home.join("e0.sock").exists());
     assert_ne!(
         unsafe { libc::kill(-engine, 0) },
         0,
@@ -154,9 +154,9 @@ async fn macos_lfm3() -> Result<()> {
     cook.check(&["up", "lfm3"]).await?;
     cook.chat().await?;
     assert_eq!(manifest.metadata()?.modified()?, cached);
-    let restarted = cook.peer("engine.sock").await?;
+    let restarted = cook.peer("e0.sock").await?;
     cook.check(&["stop"]).await?;
-    assert!(!home.join("control.sock").exists() && !home.join("engine.sock").exists());
+    assert!(!home.join("control.sock").exists() && !home.join("e0.sock").exists());
     assert_ne!(
         unsafe { libc::kill(-restarted, 0) },
         0,
@@ -167,7 +167,7 @@ async fn macos_lfm3() -> Result<()> {
     cook.check(&["remove", "lfm3"]).await?;
     assert_eq!(cook.check(&["models", "--json"]).await?, "[]");
     assert!(home.join("control.sock").exists());
-    assert!(!home.join("engine.sock").exists());
+    assert!(!home.join("e0.sock").exists());
     assert_ne!(
         unsafe { libc::kill(-active, 0) },
         0,
@@ -185,7 +185,7 @@ async fn macos_lfm3() -> Result<()> {
     let manifest = pull.home.path().join(&snapshot).join("complete.json");
     assert!(manifest.is_file());
     assert!(!pull.home.path().join("runtimes").exists());
-    assert!(!pull.home.path().join("engine.sock").exists());
+    assert!(!pull.home.path().join("e0.sock").exists());
     pull.check(&["stop"]).await?;
 
     // Removal must work even with a damaged manifest.

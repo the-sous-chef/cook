@@ -104,6 +104,13 @@ impl Engine for VllmMetal {
         Ok(command)
     }
 
+    fn memory_failure(&self, output: &str) -> bool {
+        // A fixed KV budget or context limit won't change when other models stop.
+        output.contains("close other applications to free memory")
+            || output.contains("the machine is paging, and the memory left")
+            || (output.contains("free memory on device") && output.contains("less than desired"))
+    }
+
     fn startup_stage(&self, output: &str) -> Option<Stage> {
         // A read can cover several stages. Report the latest recognized one.
         let stage = if output.contains("Starting vLLM server on")

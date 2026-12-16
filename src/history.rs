@@ -148,14 +148,15 @@ impl History {
             .collect()
     }
 
-    pub fn details(&self, loaded: Option<&str>) -> Vec<ModelDetails> {
+    pub fn details<'a>(&self, loaded: impl IntoIterator<Item = &'a str>) -> Vec<ModelDetails> {
+        let loaded: Vec<_> = loaded.into_iter().collect();
         self.records
             .lock()
             .unwrap()
             .iter()
             .cloned()
             .map(|model| ModelDetails {
-                loaded: loaded == Some(model.name.as_str()),
+                loaded: loaded.contains(&model.name.as_str()),
                 model,
             })
             .collect()
@@ -181,12 +182,11 @@ impl History {
             .map(openai_model)
     }
 
-    pub fn pulled(&self, recipe: &Recipe, snapshot: &Path) -> Result<()> {
-        self.register(snapshot_metadata(
-            recipe,
-            snapshot,
-            self.path.parent().unwrap(),
-        )?)
+    pub fn pulled(&self, recipe: &Recipe, snapshot: &Path) -> Result<u64> {
+        let metadata = snapshot_metadata(recipe, snapshot, self.path.parent().unwrap())?;
+        let bytes = metadata.size_bytes.context("Unknown snapshot size")?;
+        self.register(metadata)?;
+        Ok(bytes)
     }
 
     pub fn remove<'a>(

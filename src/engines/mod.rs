@@ -78,6 +78,8 @@ pub(crate) trait Engine: Send + Sync {
         "/health"
     }
     fn command(&self, launch: Launch<'_>) -> Result<Command>;
+    /// Engine-specific signs of temporary memory pressure in lowercased startup output.
+    fn memory_failure(&self, output: &str) -> bool;
     fn startup_stage(&self, output: &str) -> Option<Stage>;
     fn set_thinking(&self, request: &mut Value, enabled: bool);
 }

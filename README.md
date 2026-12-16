@@ -5,7 +5,7 @@ HTTP API and CLI. Clients can use its OpenAI and Anthropic endpoints or pass
 a prompt to `cook up` and capture the answer. Cook prepares missing dependencies
 and reuses model files and inference runtimes.
 
-Cook runs one text model at a time on Apple Silicon. Build it with Rust and Cargo using `cargo build --locked`.
+Cook runs local text models on Apple Silicon. Build it with Rust and Cargo using `cargo build --locked`.
 
 | Model | Engine | Requirements | Model download |
 | --- | --- | --- | --- |
@@ -24,14 +24,25 @@ runtime, and waits for the model to be ready. Without a prompt it prints the
 API endpoint and exits. With a prompt it prints one answer and exits. Both
 forms leave the model loaded for later requests.
 
-To switch engines, unload the current model first. Cook keeps the same
-gateway address and caches both models.
+Load another model with `cook up`. Models that fit together share the same
+gateway. Set the request's `model` field to the recipe name.
 
 ```sh
-cook down lfm3
+cook up lfm3
 cook up qwen4 "Say hello" --thinking false
 cook models --json
+cook down lfm3
 ```
+
+Cook tries to start the model first. If the engine reports a memory shortage
+during startup and the model appears to fit on this Mac, Cook unloads the
+least recently used idle model and retries. It repeats one model at a time
+until startup succeeds or there are no idle models left. Active requests
+and streams stay connected. Unloading leaves the files cached.
+
+For this retry decision, Cook compares the combined size of the model and
+draft snapshots with installed RAM. The estimate can differ from actual
+memory use.
 
 `cook pull qwen4` downloads the 4-bit Qwen4-35B-A3B model and its draft
 without installing Splash. On the first `up`, Cook installs the verified

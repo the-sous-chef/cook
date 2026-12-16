@@ -94,8 +94,8 @@ Edit the runtime versions or server settings in the local file.
 Then restart the model.
 
 To keep a second configuration, save a complete LFM3 recipe as `small.toml`
-in the same directory. Use `cook down lfm3` before `cook up small`. Cook
-loads one model at a time. Use `small` as the API model name and look for
+in the same directory. Run `cook up small` to load it alongside `lfm3`
+if memory allows. Use `small` as the API model name and look for
 `small.log` in the Cook home. The catalog keeps a separate entry for each
 name, even when two recipes share the same weights and runtime.
 
@@ -271,6 +271,11 @@ over Cook's private control socket. The HTTP API has no delete route.
 Cook listens on `127.0.0.1:3500` by default. Any local process, including one
 running as another user, can list models and send inference requests without
 an API key. Both engines listen on a private Unix socket.
+
+With multiple loaded models, include the recipe name in the top-level
+`model` field of each inference request. Cook rejects unknown names and
+ambiguous requests. With just one model, a request without a model name
+goes to that engine.
 
 List known models with curl.
 

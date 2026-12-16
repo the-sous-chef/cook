@@ -182,7 +182,10 @@ impl Engine for Splash {
             socket,
             key,
         } = launch;
-        let state = runtime.directory.join("home");
+        // Splash takes a per-home server lock even for Unix sockets.
+        let instances = runtime.directory.join("instances");
+        security::private_dir(&instances)?;
+        let state = instances.join(recipe.name.as_str());
         security::private_dir(&state)?;
         let mut command = security::command(&runtime.executable);
         command
@@ -227,6 +230,12 @@ impl Engine for Splash {
             .env_remove("HF_TOKEN")
             .env_remove("HUGGING_FACE_HUB_TOKEN");
         Ok(command)
+    }
+
+    fn memory_failure(&self, output: &str) -> bool {
+        output.contains("not enough free memory to start")
+            || output.contains("host available memory does not satisfy the system reserve")
+            || output.contains("likely because memory ran out")
     }
 
     fn startup_stage(&self, output: &str) -> Option<Stage> {

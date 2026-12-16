@@ -120,8 +120,9 @@ impl Config {
         self.home.join(format!("{model}.log"))
     }
 
-    fn engine_socket(&self) -> PathBuf {
-        self.home.join("engine.sock")
+    fn engine_socket(&self, slot: usize) -> PathBuf {
+        // Keep the socket short even for long recipe names on macOS.
+        self.home.join(format!("e{slot}.sock"))
     }
 
     fn endpoint(&self) -> String {
