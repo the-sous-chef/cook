@@ -1,16 +1,20 @@
 //! Only reviewed, built-in engines may turn recipe data into a command.
+mod splash;
 mod vllm_metal;
 
 use std::{path::Path, time::Duration};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 use tokio::process::Command;
 
-use crate::{ModelName, recipe, uv};
+use crate::{
+    recipe::{self, Recipe, Role, Source},
+    runtime,
+};
 
 pub(crate) fn reserved_name(name: &str) -> bool {
-    name == vllm_metal::NAME
+    matches!(name, vllm_metal::NAME | splash::NAME)
 }
 
 pub(crate) fn resolve(
@@ -18,25 +22,34 @@ pub(crate) fn resolve(
     extends: &str,
     runtime: toml::Table,
     server: toml::Table,
+    draft: Option<&Source>,
 ) -> Result<Box<dyn Engine>> {
     match extends {
+        splash::FILE => {
+            ensure!(draft.is_some(), "Splash requires a pinned [draft] model");
+            let parent = recipe::local_override(home, "cookbooks/engines", splash::FILE)?;
+            Ok(Box::new(splash::Splash::resolve(parent, runtime, server)?))
+        }
         vllm_metal::FILE => {
+            ensure!(draft.is_none(), "vLLM-Metal does not accept a draft model");
             let parent = recipe::local_override(home, "cookbooks/engines", vllm_metal::FILE)?;
             Ok(Box::new(vllm_metal::VllmMetal::resolve(
                 parent, runtime, server,
             )?))
         }
         _ => bail!(
-            "Unsupported engine definition. Expected {}",
-            vllm_metal::FILE
+            "Unsupported engine definition. Expected {} or {}",
+            vllm_metal::FILE,
+            splash::FILE
         ),
     }
 }
 
 pub(crate) struct Launch<'a> {
-    pub model: &'a ModelName,
-    pub runtime: &'a uv::Environment,
+    pub recipe: &'a Recipe,
+    pub runtime: &'a runtime::Environment,
     pub snapshot: &'a Path,
+    pub draft: Option<&'a Path>,
     pub socket: &'a Path,
     pub key: &'a str,
 }
@@ -57,10 +70,34 @@ pub(crate) trait Engine: Send + Sync {
     fn context_length(&self) -> Option<u32>;
     fn startup_timeout(&self) -> Duration;
     fn check_platform(&self) -> Result<()>;
-    fn project(&self) -> &uv::Project;
+    fn project(&self) -> runtime::Project<'_>;
     fn check_runtime(&self, directory: &Path) -> Result<()>;
-    fn check_model(&self, config: &Value) -> Result<()>;
+    fn required_metadata(&self, role: Role) -> &'static [&'static str];
+    fn check_model(&self, role: Role, config: &Value) -> Result<()>;
+    fn readiness_path(&self) -> &'static str {
+        "/health"
+    }
     fn command(&self, launch: Launch<'_>) -> Result<Command>;
     fn startup_stage(&self, output: &str) -> Option<Stage>;
     fn set_thinking(&self, request: &mut Value, enabled: bool);
+}
+
+fn macos_version(engine: &str) -> Result<(u32, u32)> {
+    ensure!(
+        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        "{engine} requires Apple Silicon macOS"
+    );
+    let output = std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Cannot determine the macOS version"
+    );
+    let version = String::from_utf8(output.stdout)?;
+    let mut parts = version.trim().split('.');
+    Ok((
+        parts.next().unwrap_or("").parse()?,
+        parts.next().unwrap_or("0").parse()?,
+    ))
 }

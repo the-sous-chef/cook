@@ -1,0 +1,12 @@
+# Only this reviewed CLI archive can be selected by a Splash recipe.
+[tool.cook]
+engine = "splash"
+
+[tool.cook.target]
+os = "macos"
+arch = "aarch64"
+
+[tool.cook.release]
+version = "1.8.2"
+url = "https://github.com/incoai/splash/releases/download/1.8.2/splash-1.8.2-arm64-macos26.tar.gz"
+sha256 = "8c4c9fa83cec4aebeaea3a4e2a2d393b8c47b720511ccd51a563008aac50ecbd"

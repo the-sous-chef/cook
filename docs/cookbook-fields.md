@@ -3,12 +3,14 @@
 A cookbook contains recipes for Cook. A recipe tells Cook which model to
 download, which software to install, and how to run the model.
 
-Cook uses two TOML files for LFM3.
+Each model pairs a recipe with an engine definition.
 
 | File | Purpose |
 | --- | --- |
 | [`cookbooks/models/lfm3.toml`](../cookbooks/models/lfm3.toml) | The model recipe selects the model and the software versions. It also sets limits for the server. |
 | [`cookbooks/engines/vllm-metal.toml`](../cookbooks/engines/vllm-metal.toml) | The parent file defines the engine, the platform, and the package sources. It can also set server defaults. |
+| [`cookbooks/models/qwen4.toml`](../cookbooks/models/qwen4.toml) | The recipe selects the target, draft, Splash version, and context. |
+| [`cookbooks/engines/splash.toml`](../cookbooks/engines/splash.toml) | The parent fixes the platform and the reviewed release archive. |
 
 In TOML, a heading such as `[server]` starts a section. Each field has a name
 and a value. Cook rejects unknown fields.
@@ -26,7 +28,7 @@ and a value. Cook rejects unknown fields.
 ## Parent file
 
 The required field `extends` names a file in `cookbooks/engines/`. Cook
-currently accepts only `"vllm-metal.toml"`. Use the filename alone.
+accepts `"vllm-metal.toml"` and `"splash.toml"`. Use the filename alone.
 
 ```toml
 extends = "vllm-metal.toml"
@@ -42,7 +44,7 @@ Cook reads [local overrides](cookbook.md#local-overrides) from
   [other sections](#protected-parent-fields) must match the parent file that
   comes with Cook.
 
-For each server field, Cook uses the first value it finds in this list.
+For each vLLM-Metal server field, Cook uses the first value it finds in this list.
 
 1. `[server]` in the selected model recipe
 2. `[tool.cook.server]` in the local parent file
@@ -63,11 +65,28 @@ The `[model]` section requires both fields.
 
 The recipe filename sets the [local name](cookbook.md#local-overrides).
 For example, `cook up small` reads `small.toml` and serves the checkpoint
-as `small`. Cook currently accepts only models with the LFM3 text architecture.
+as `small`. Cook checks the architecture against the selected engine.
+
+## Splash settings
+
+The Splash handler supports text generation with 4-bit MLX Qwen4-35B-A3B and
+its DFlash2 draft. All settings below are required for `extends = "splash.toml"`.
+The parent file must match the bundled definition, including the version,
+URL and SHA-256 checksum in `[tool.cook.release]`.
+
+| Field | Accepted value |
+| --- | --- |
+| `runtime.splash` | The reviewed release version, currently `"1.8.2"` |
+| `model.id`, `model.revision` | Target repository and immutable revision |
+| `draft.id`, `draft.revision` | A separate repository and revision following the same [source rules](#model-files) |
+| `server.max-context` | 1 to 1048576 tokens, configured at 32768 in the bundled recipe |
+
+The startup and pull timeout for Splash is four hours. The vLLM-Metal
+settings below apply only to recipes that extend `vllm-metal.toml`.
 
 ## Server settings
 
-All fields in `[server]` are optional in the model recipe. The parent file
+For vLLM-Metal, all fields in `[server]` are optional in the model recipe. The parent file
 accepts the same fields in `[tool.cook.server]`.
 
 This example shows the complete `[server]` section of the LFM3 recipe.
@@ -111,7 +130,7 @@ recipe. The LFM3 chat template enables thinking by default.
 
 ## Runtime
 
-The runtime is the Python environment that runs the engine. Cook uses
+The vLLM-Metal runtime is the Python environment that runs the engine. Cook uses
 `uv` to install Python and the packages. A change to a server field does
 not require a new runtime.
 
@@ -248,7 +267,7 @@ the catalog shows the smaller of that limit and the server limit.
 
 ## Protected parent fields
 
-Cook rejects changes to these fields in a local parent file. The
+Cook rejects changes to these fields in a local vLLM-Metal parent file. The
 [server settings](#server-settings) are the only fields that you can change
 in that file.
 

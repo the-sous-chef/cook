@@ -70,21 +70,27 @@ pub(crate) async fn run(
     if cancel.is_cancelled() {
         return Ok(());
     }
-    let snapshot = snapshot.path;
-    history.pulled(recipe, &snapshot)?;
+    history.pulled(recipe, &snapshot.path)?;
 
     let starting = Stage::Starting(engine.name());
     phase.send_replace(Phase::Engine(starting));
     let socket = EngineSocket::new(&config.engine_socket())?;
     let engine_key = security::random_key()?;
     let command = engine.command(Launch {
-        model: &recipe.name,
+        recipe,
         runtime: &runtime,
-        snapshot: &snapshot,
+        snapshot: &snapshot.path,
+        draft: snapshot.draft.as_deref(),
         socket: &socket.0,
         key: &engine_key,
     })?;
-    let client = Backend::new(&socket.0, engine_key, recipe.name.clone(), engine.name())?;
+    let client = Backend::new(
+        &socket.0,
+        engine_key,
+        recipe.name.clone(),
+        engine.name(),
+        engine.readiness_path(),
+    )?;
     let output = security::private_file(&log, true)?;
     let mut startup = Startup {
         stage: starting,

@@ -18,12 +18,24 @@ with `extends = "vllm-metal.toml"`. Cook looks up that filename in `engines/`.
 ```text
 cookbooks/
 ├── engines/
+│   ├── splash.toml
 │   └── vllm-metal.toml
 └── models/
-    └── lfm3.toml
+    ├── lfm3.toml
+    └── qwen4.toml
 ```
 
-| Parent: common engine behavior | Child: tested recipe choices |
+The [Qwen4 recipe](../cookbooks/models/qwen4.toml) extends
+[`splash.toml`](../cookbooks/engines/splash.toml). The parent pins the
+reviewed [Splash release](https://github.com/incoai/splash/releases/tag/1.8.2)
+and its SHA-256 hash. The recipe selects that version and declares the
+[MLX target](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit),
+[DFlash2 draft](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) and
+[serving context](cookbook-fields.md#splash-settings).
+
+The vLLM-Metal files divide responsibilities as follows.
+
+| Parent | Child |
 | --- | --- |
 | Engine identity and Apple Silicon target | Python version and minimum macOS version |
 | Approved vLLM and vLLM-Metal release origins | Exact release versions, wheel filenames, and SHA-256 hashes |
@@ -39,7 +51,7 @@ independently of the selected release versions.
 
 ## Runtime pins
 
-The child declares its exact combination in `[runtime]`, `[runtime.vllm]`,
+The vLLM-Metal child declares its exact combination in `[runtime]`, `[runtime.vllm]`,
 `[runtime.vllm-metal]`, and optionally `[runtime.pytorch]`. Each engine package
 has a version, wheel basename, and SHA-256 hash. Cook constructs download URLs
 under the parent's approved GitHub release origins. The child cannot supply
@@ -68,7 +80,7 @@ Cook uses the same layout under `COOK_HOME`, which defaults to
 
 Cook looks up each file independently. If a file is missing from its new
 directory, Cook checks the old `COOK_HOME/cookbook/` directory, then uses
-the bundled file if available. Only `lfm3` has a bundled model recipe.
+the bundled file if available. Cook bundles both `lfm3` and `qwen4`.
 
 To create your first local override, run these commands from the repository root.
 
@@ -89,9 +101,9 @@ name, even when two recipes share the same weights and runtime.
 
 Names start with a lowercase ASCII letter or digit and can contain up to 128
 lowercase letters, digits, periods, hyphens, and underscores. Cook reserves
-`controller` for its log and `vllm-metal` for the parent recipe.
+`controller` for its log and `vllm-metal` and `splash` for the engine definitions.
 
-All server fields are optional. Cook uses the value in the model recipe
+For vLLM-Metal, all server fields are optional. Cook uses the value in the model recipe
 first. If the recipe omits the field, Cook checks `[tool.cook.server]`
 in the local parent file. All other sections of the local parent file must
 match the parent file that comes with Cook.
@@ -151,7 +163,14 @@ not select a different runtime or alter the uv project.
 
 ## Runtime preparation
 
-Cook combines the common engine mechanics with validated child pins into a
+For Splash, Cook verifies the release archive before extracting it into a
+private staging directory. It publishes the package under `COOK_HOME/runtimes`
+and checks the release version and required files before launch. Splash uses
+its bundled Python and native Metal engine. Cook passes local directories for
+both checkpoints with `--offline` and `--language-only`. The web UI and disk
+cache are disabled. Cook controls the idle timeout.
+
+For vLLM-Metal, Cook combines the common engine mechanics with validated child pins into a
 private cached `pyproject.toml` and runs uv on the user's machine. A private
 `uv.toml` supplies the approved indexes instead of discovering unrelated uv
 configuration. Model identity and serving overrides do not affect installation.
@@ -161,7 +180,7 @@ managed Python environment. Later starts use `uv sync --locked`. Recipes with
 the same runtime requirements share an environment. Model acquisition is a
 separate Rust operation owned by Cook.
 
-The current engine handler supports the LFM3 text architecture. Cook
+The vLLM-Metal handler supports the LFM3 text architecture. Cook
 validates checkpoint metadata before startup and checks the engine's versions
 and plugin registrations. It runs the known vLLM module with isolated Python,
 safetensors loading, and remote code loading disabled.
@@ -178,9 +197,14 @@ Before launching inference, Cook prepares a local snapshot at
 `COOK_HOME/models/<owner>/<repository>/<commit>`. It downloads the model config,
 tokenizer assets, and safetensors weights from the recipe's exact Hugging Face
 revision. A sharded checkpoint's index determines the required weight files;
-Cook validates the metadata and shard names before fetching weights. The
-current LFM3 handler uses a fixed list of supported tokenizer and config assets
+Cook validates the metadata and shard names before fetching weights. Cook uses a fixed list of supported tokenizer and config assets
 and does not acquire Python model files or pickle weights.
+
+For Qwen4, the draft has its own revision, download lock, and manifest.
+It shares the main tokenizer. Cook lists the model after both snapshots pass
+validation. The catalog's `draft` contains its `id` and `revision`, and
+`size_bytes` counts both snapshots. Removing a model keeps any snapshot
+still used by another catalog entry or active worker.
 
 Cook downloads missing files directly into its own snapshot. It ignores
 the shared Hugging Face cache, even if another app has already downloaded
@@ -232,7 +256,8 @@ model and leaves the Cook server running.
 Cook deletes the model's catalog entry, `<model>.log` and `logs/<model>.jsonl`.
 When no other Cook model or active job uses the revision, Cook deletes the snapshot,
 including the weights, tokenizer, download files and private Hugging Face
-directory. Recipes, Python runtimes and other apps' caches stay in place.
+directory. For Qwen4 the same rule applies to the draft. Recipes, runtimes
+and other apps' caches stay in place.
 Removal normally prints nothing. Cook reports when another model or job
 still needs the files. You can run `cook pull lfm3` or `cook up lfm3` to get
 the model again.
@@ -245,7 +270,7 @@ over Cook's private control socket. The HTTP API has no delete route.
 
 Cook listens on `127.0.0.1:3500` by default. Any local process, including one
 running as another user, can list models and send inference requests without
-an API key. The underlying vLLM HTTP API listens only on a private Unix socket.
+an API key. Both engines listen on a private Unix socket.
 
 List known models with curl.
 
@@ -339,8 +364,8 @@ Cook exposes only the following routes.
 - `POST /v1/completions`, `POST /v1/chat/completions`, and `POST /v1/responses`.
 - `POST /v1/messages` and `POST /v1/messages/count_tokens`.
 
-Anthropic clients use `http://127.0.0.1:3500` as their base URL and `lfm3`
-as the model name. Cook forwards requests to vLLM's native API handlers,
+Anthropic clients use `http://127.0.0.1:3500` as their base URL and the
+loaded recipe name, such as `lfm3` or `qwen4`. Cook forwards requests to the loaded engine's API handlers,
 including streaming responses, without translating bodies. Compatibility is
 limited to the selected engine's support; Cook does not emulate unsupported
 features. Responses retrieval/cancellation and other engine routes are not
@@ -357,6 +382,10 @@ The default Cook port is 3500. Set `COOK_PORT` when starting the Cook server to
 use a different port. Changing it requires restarting the server.
 
 ## Thinking
+
+For Qwen4, `--thinking false` sends `"reasoning_effort": "none"` and
+`--thinking true` sends `"reasoning_effort": "high"`. Omitting the flag
+leaves the choice to Splash.
 
 Use `cook up lfm3 "Say hello" --thinking false` to disable thinking for one
 request or `--thinking true` to enable it. The flag requires a prompt.

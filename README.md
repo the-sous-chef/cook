@@ -5,8 +5,12 @@ HTTP API and CLI. Clients can use its OpenAI and Anthropic endpoints or pass
 a prompt to `cook up` and capture the answer. Cook prepares missing dependencies
 and reuses model files and inference runtimes.
 
-The current implementation supports the `lfm3` text model on Apple Silicon
-with macOS 15 or later. It requires Rust with Cargo and `uv` on your `PATH`.
+Cook runs one text model at a time on Apple Silicon. Build it with Rust and Cargo using `cargo build --locked`.
+
+| Model | Engine | Requirements | Model download |
+| --- | --- | --- | --- |
+| [`lfm3`](cookbooks/models/lfm3.toml) | vLLM-Metal | macOS 15 or later and `uv` on your `PATH` | About 1 GB |
+| [`qwen4`](cookbooks/models/qwen4.toml) | [Splash 1.8.2](https://github.com/incoai/splash/releases/tag/1.8.2) | Apple M3 or newer and macOS 26.4 or later | About 33 GB including the DFlash2 draft |
 
 ## Load a model or generate text
 
@@ -19,6 +23,19 @@ cook up lfm3 "Say hello"  # Load if needed and print one answer
 runtime, and waits for the model to be ready. Without a prompt it prints the
 API endpoint and exits. With a prompt it prints one answer and exits. Both
 forms leave the model loaded for later requests.
+
+To switch engines, unload the current model first. Cook keeps the same
+gateway address and caches both models.
+
+```sh
+cook down lfm3
+cook up qwen4 "Say hello" --thinking false
+cook models --json
+```
+
+`cook pull qwen4` downloads the 4-bit Qwen4-35B-A3B model and its draft
+without installing Splash. On the first `up`, Cook installs the verified
+Splash release in its own cache. The package includes Python.
 
 Use `-` as the prompt to read UTF-8 text from stdin until EOF.
 
@@ -70,7 +87,7 @@ curl http://127.0.0.1:3500/v1/models
 ```
 
 OpenAI clients use `http://127.0.0.1:3500/v1`. Anthropic clients use
-`http://127.0.0.1:3500`. The model name is `lfm3`. If your SDK requires an
+`http://127.0.0.1:3500`. Use the loaded model name, `lfm3` or `qwen4`. If your SDK requires an
 API key, use a placeholder such as `local`. See
 [API examples and routes](docs/cookbook.md#local-api).
 

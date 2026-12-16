@@ -38,6 +38,7 @@ pub(crate) struct Backend {
     engine_key: String,
     model: ModelName,
     engine: &'static str,
+    readiness_path: &'static str,
 }
 
 impl Backend {
@@ -46,6 +47,7 @@ impl Backend {
         engine_key: String,
         model: ModelName,
         engine: &'static str,
+        readiness_path: &'static str,
     ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .unix_socket(socket)
@@ -58,13 +60,16 @@ impl Backend {
             engine_key,
             model,
             engine,
+            readiness_path,
         })
     }
 
     pub async fn healthy(&self) -> bool {
         timeout(
             Duration::from_secs(2),
-            self.client.get("http://engine/health").send(),
+            self.client
+                .get(format!("http://engine{}", self.readiness_path))
+                .send(),
         )
         .await
         .is_ok_and(|result| result.is_ok_and(|response| response.status().is_success()))

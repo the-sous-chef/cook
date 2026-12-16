@@ -8,10 +8,12 @@ mod lifetime;
 mod logs;
 mod model;
 mod models;
+mod native;
 mod preflight;
 mod process;
 mod progress;
 mod recipe;
+mod runtime;
 mod security;
 mod uv;
 
@@ -415,7 +417,7 @@ async fn send_request(mut stream: UnixStream, request: &impl Serialize) -> Resul
     stream.write_all(&bytes).await?;
     let mut reader = BufReader::new(stream);
     let mut display = progress::Line::default();
-    timeout(Duration::from_secs(1900), async {
+    timeout(runtime::MAX_STARTUP + Duration::from_secs(100), async {
         loop {
             let mut line = String::new();
             (&mut reader).take(64 * 1024).read_line(&mut line).await?;

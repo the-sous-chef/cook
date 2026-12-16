@@ -20,17 +20,19 @@ use tokio::{
 
 use crate::{
     controller::Phase,
+    engines::Engine,
     preflight,
     progress::Transfer,
-    recipe::{Model, Recipe},
+    recipe::{Recipe, Role, Source},
     security,
 };
 
 pub(crate) const HF_DIRECTORY: &str = ".huggingface";
 
-const REQUIRED: [&str; 2] = ["config.json", "tokenizer.json"];
 const INDEX: &str = "model.safetensors.index.json";
-const OPTIONAL: &[&str] = &[
+const METADATA: &[&str] = &[
+    "config.json",
+    "tokenizer.json",
     "tokenizer_config.json",
     "generation_config.json",
     "special_tokens_map.json",
@@ -60,15 +62,14 @@ struct Artifact {
 /// Move the recorded snapshot aside so a failed catalog write can restore it.
 pub(crate) fn stage_removal(
     mut path: PathBuf,
-    source: &str,
-    revision: &str,
+    source: &Source,
 ) -> Result<Option<(PathBuf, PathBuf)>> {
     // The catalog is persisted input. Validate it independently of today's recipe.
-    Model::validate_source(source, revision)?;
+    source.validate()?;
     for component in ["models"]
         .into_iter()
-        .chain(source.split('/'))
-        .chain([revision])
+        .chain(source.id.split('/'))
+        .chain([source.revision.as_str()])
     {
         path.push(component);
         let metadata = match fs::symlink_metadata(&path) {
@@ -115,6 +116,7 @@ pub(crate) fn stage_removal(
 
 pub(crate) struct Snapshot {
     pub path: PathBuf,
+    pub draft: Option<PathBuf>,
     pub cached: bool,
 }
 
@@ -143,105 +145,148 @@ async fn acquire_with_client(
     origin: &str,
     phase: &watch::Sender<Phase>,
 ) -> Result<Snapshot> {
-    let mut snapshot = home.join("models");
-    security::private_dir(&snapshot)?;
-    for component in recipe.model.id.split('/') {
-        snapshot.push(component);
-        security::private_dir(&snapshot)?;
-    }
-    snapshot.push(&recipe.model.revision);
-    security::private_dir(&snapshot)?;
-    let lock = security::private_file(&snapshot.join("download.lock"), false)?;
-    loop {
-        match lock.try_lock_exclusive() {
-            Ok(()) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                sleep(Duration::from_millis(50)).await
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let manifest_path = snapshot.join("complete.json");
-    if let Some(text) = security::read(&manifest_path)? {
-        let manifest: Manifest =
-            serde_json::from_str(&text).context("Invalid cached model manifest")?;
-        ensure!(
-            manifest.model == recipe.model.id && manifest.revision == recipe.model.revision,
-            "Cached model identity does not match the recipe"
-        );
-        let mut complete = true;
-        for artifact in &manifest.files {
-            ensure!(
-                safe_name(&artifact.name) && supported(&artifact.name),
-                "Unexpected cached model artifact"
-            );
-            match fs::metadata(snapshot.join(&artifact.name)) {
-                Ok(metadata) if metadata.is_file() && metadata.len() == artifact.size => {}
-                _ => {
-                    complete = false;
-                    let _ = fs::remove_file(snapshot.join(&artifact.name));
-                }
-            }
-        }
-        if complete {
-            validate_complete(recipe, &snapshot, &manifest.files)?;
-            record(log, "Using cached model snapshot")?;
-            return Ok(Snapshot {
-                path: snapshot,
-                cached: true,
-            });
-        }
-        fs::remove_file(&manifest_path)?;
-    }
-    record(
+    let download = Download {
+        home,
         log,
-        &format!(
-            "Preparing model {} at {}",
-            recipe.model.id, recipe.model.revision
-        ),
-    )?;
-    let mut fetch = Fetch {
-        recipe,
         client,
         origin,
-        snapshot: &snapshot,
         phase,
-        log,
-        completed: 0,
-        total: None,
+        engine: recipe.engine.as_ref(),
     };
-    let mut files = Vec::new();
-    for name in fetch.metadata_names().await? {
-        if let Some(file) = fetch.file(name, REQUIRED.contains(&name)).await? {
-            files.push(file);
-        }
-    }
-    // Reject code imports, model redirects, and escaping shard names before
-    // using the index to decide which large weight files to download.
-    preflight::model(&snapshot, recipe.engine.as_ref())?;
-    let weights = weight_files(&snapshot)?;
-    fetch.total = Some(fetch.completed + fetch.missing_weights(&weights));
-    for name in weights {
-        files.push(fetch.file(&name, true).await?.unwrap());
-    }
-    validate_complete(recipe, &snapshot, &files)?;
-    let manifest = Manifest {
-        model: recipe.model.id.clone(),
-        revision: recipe.model.revision.clone(),
-        files,
+    let (path, mut cached) = download.snapshot(&recipe.model.source, Role::Main).await?;
+    let draft = if let Some(source) = &recipe.draft {
+        let (path, hit) = download
+            .snapshot(source, Role::Draft)
+            .await
+            .context("Cannot prepare draft model")?;
+        cached &= hit;
+        Some(path)
+    } else {
+        None
     };
-    let temporary = Partial::new(&snapshot)?;
-    security::write(&temporary.0, &serde_json::to_string_pretty(&manifest)?)?;
-    fs::rename(&temporary.0, &manifest_path)?;
-    record(log, "Model snapshot ready for local inference")?;
     Ok(Snapshot {
-        path: snapshot,
-        cached: false,
+        path,
+        draft,
+        cached,
     })
 }
 
+#[derive(Clone, Copy)]
+struct Download<'a> {
+    home: &'a Path,
+    log: &'a Path,
+    client: &'a reqwest::Client,
+    origin: &'a str,
+    phase: &'a watch::Sender<Phase>,
+    engine: &'a dyn Engine,
+}
+
+impl Download<'_> {
+    async fn snapshot(self, source: &Source, role: Role) -> Result<(PathBuf, bool)> {
+        let Self {
+            home,
+            log,
+            client,
+            origin,
+            phase,
+            engine,
+        } = self;
+        let mut snapshot = home.join("models");
+        security::private_dir(&snapshot)?;
+        for component in source.id.split('/') {
+            snapshot.push(component);
+            security::private_dir(&snapshot)?;
+        }
+        snapshot.push(&source.revision);
+        security::private_dir(&snapshot)?;
+        let lock = security::private_file(&snapshot.join("download.lock"), false)?;
+        loop {
+            match lock.try_lock_exclusive() {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    sleep(Duration::from_millis(50)).await
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let manifest_path = snapshot.join("complete.json");
+        if let Some(text) = security::read(&manifest_path)? {
+            let manifest: Manifest =
+                serde_json::from_str(&text).context("Invalid cached model manifest")?;
+            ensure!(
+                manifest.model == source.id && manifest.revision == source.revision,
+                "Cached model identity does not match the recipe"
+            );
+            let mut complete = true;
+            for artifact in &manifest.files {
+                ensure!(
+                    safe_name(&artifact.name) && supported(&artifact.name),
+                    "Unexpected cached model artifact"
+                );
+                match fs::metadata(snapshot.join(&artifact.name)) {
+                    Ok(metadata) if metadata.is_file() && metadata.len() == artifact.size => {}
+                    _ => {
+                        complete = false;
+                        let _ = fs::remove_file(snapshot.join(&artifact.name));
+                    }
+                }
+            }
+            if complete {
+                validate_complete(engine, role, &snapshot, &manifest.files)?;
+                record(log, "Using cached model snapshot")?;
+                return Ok((snapshot, true));
+            }
+            fs::remove_file(&manifest_path)?;
+        }
+        record(
+            log,
+            &format!("Preparing model {} at {}", source.id, source.revision),
+        )?;
+        let required = engine.required_metadata(role);
+        let mut fetch = Fetch {
+            source,
+            role,
+            required,
+            client,
+            origin,
+            snapshot: &snapshot,
+            phase,
+            log,
+            completed: 0,
+            total: None,
+        };
+        let mut files = Vec::new();
+        for name in fetch.metadata_names().await? {
+            if let Some(file) = fetch.file(name, required.contains(&name)).await? {
+                files.push(file);
+            }
+        }
+        // Reject code imports, model redirects, and escaping shard names before
+        // using the index to decide which large weight files to download.
+        preflight::model(&snapshot, engine, role)?;
+        let weights = weight_files(&snapshot)?;
+        fetch.total = Some(fetch.completed + fetch.missing_weights(&weights));
+        for name in weights {
+            files.push(fetch.file(&name, true).await?.unwrap());
+        }
+        validate_complete(engine, role, &snapshot, &files)?;
+        let manifest = Manifest {
+            model: source.id.clone(),
+            revision: source.revision.clone(),
+            files,
+        };
+        let temporary = Partial::new(&snapshot)?;
+        security::write(&temporary.0, &serde_json::to_string_pretty(&manifest)?)?;
+        fs::rename(&temporary.0, &manifest_path)?;
+        record(log, "Model snapshot ready for local inference")?;
+        Ok((snapshot, false))
+    }
+}
+
 struct Fetch<'a> {
-    recipe: &'a Recipe,
+    source: &'a Source,
+    role: Role,
+    required: &'static [&'static str],
     client: &'a reqwest::Client,
     origin: &'a str,
     snapshot: &'a Path,
@@ -275,7 +320,7 @@ impl Fetch<'_> {
         let mut response = self
             .request(format!(
                 "{}/api/models/{}/revision/{}?expand=siblings",
-                self.origin, self.recipe.model.id, self.recipe.model.revision
+                self.origin, self.source.id, self.source.revision
             ))
             .send()
             .await?
@@ -296,7 +341,7 @@ impl Fetch<'_> {
             .filter(|name| safe_name(name) && supported(name))
             .collect();
         ensure!(
-            REQUIRED.iter().all(|name| names.contains(*name))
+            self.required.iter().all(|name| names.contains(*name))
                 && (names.contains(INDEX) || names.contains("model.safetensors")),
             "Incomplete model listing"
         );
@@ -311,10 +356,10 @@ impl Fetch<'_> {
     }
 
     async fn metadata_names(&mut self) -> Result<Vec<&'static str>> {
-        let mut names: Vec<_> = REQUIRED
-            .into_iter()
-            .chain(OPTIONAL.iter().copied())
-            .collect();
+        let mut names = match self.role {
+            Role::Main => METADATA.to_vec(),
+            Role::Draft => vec!["config.json", INDEX],
+        };
         let cached = |name: &str| self.snapshot.join(name).is_file();
         if names.iter().all(|name| cached(name)) {
             return Ok(names);
@@ -362,7 +407,10 @@ impl Fetch<'_> {
         record(self.log, &format!("Downloading model artifact {name}"))?;
         // Reset the previous file's counters while waiting for this response.
         let mut transfer = Transfer {
-            filename: name.into(),
+            filename: match self.role {
+                Role::Main => name.into(),
+                Role::Draft => format!("draft/{name}"),
+            },
             position: self.total.map(|count| (self.completed + 1, count)),
             ..Transfer::default()
         };
@@ -370,7 +418,7 @@ impl Fetch<'_> {
             .send_replace(Phase::Downloading(Some(transfer.clone())));
         let request = self.request(format!(
             "{}/{}/resolve/{}/{name}",
-            self.origin, self.recipe.model.id, self.recipe.model.revision
+            self.origin, self.source.id, self.source.revision
         ));
         let mut response = request
             .send()
@@ -442,7 +490,7 @@ fn safe_name(name: &str) -> bool {
 }
 
 fn supported(name: &str) -> bool {
-    REQUIRED.contains(&name) || OPTIONAL.contains(&name) || name.ends_with(".safetensors")
+    METADATA.contains(&name) || name.ends_with(".safetensors")
 }
 
 fn weight_files(snapshot: &Path) -> Result<BTreeSet<String>> {
@@ -468,10 +516,17 @@ fn weight_files(snapshot: &Path) -> Result<BTreeSet<String>> {
     }
 }
 
-fn validate_complete(recipe: &Recipe, snapshot: &Path, files: &[Artifact]) -> Result<()> {
-    preflight::model(snapshot, recipe.engine.as_ref())?;
-    for name in REQUIRED
-        .into_iter()
+fn validate_complete(
+    engine: &dyn Engine,
+    role: Role,
+    snapshot: &Path,
+    files: &[Artifact],
+) -> Result<()> {
+    preflight::model(snapshot, engine, role)?;
+    for name in engine
+        .required_metadata(role)
+        .iter()
+        .copied()
         .map(String::from)
         .chain(weight_files(snapshot)?)
     {
@@ -796,7 +851,9 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let log = home.path().join("test.log");
         let mut fetch = Fetch {
-            recipe: &recipe,
+            source: &recipe.model.source,
+            role: Role::Main,
+            required: recipe.engine.required_metadata(Role::Main),
             client: &client,
             origin: &origin,
             snapshot: home.path(),
@@ -830,7 +887,9 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let log = home.path().join("test.log");
         let mut fetch = Fetch {
-            recipe: &recipe,
+            source: &recipe.model.source,
+            role: Role::Main,
+            required: recipe.engine.required_metadata(Role::Main),
             client: &client,
             origin: &origin,
             snapshot: home.path(),
@@ -849,5 +908,102 @@ mod tests {
                 .to_string_lossy()
                 .ends_with(".partial")
         }));
+    }
+
+    #[tokio::test]
+    async fn qwen_downloads_both_revisions_and_recovers_a_failed_draft() {
+        let home = tempfile::tempdir().unwrap();
+        let recipe = Recipe::load(home.path(), &"qwen4".parse().unwrap()).unwrap();
+        let main = &recipe.model.source;
+        let draft = recipe.draft.as_ref().unwrap();
+        let main_path = main.path(home.path());
+        let draft_path = draft.path(home.path());
+        let fail = Arc::new(AtomicBool::new(true));
+        let flag = fail.clone();
+        let mut app = Router::new();
+        for (source, config, has_tokenizer) in [
+            (
+                main,
+                serde_json::json!({
+                    "model_type":"qwen4_moe", "architectures":["Qwen4MoeForConditionalGeneration"],
+                    "quantization":{"bits":4,"mode":"affine"},
+                    "text_config":{"hidden_size":2048,"num_hidden_layers":40,"vocab_size":248320}
+                }),
+                true,
+            ),
+            (
+                draft,
+                serde_json::json!({
+                    "architectures":["DFlash2DraftModel"],"hidden_size":2048,"vocab_size":248320,
+                    "dflash_config":{"block_size":8,"target_layer_ids":[19,23,27,31,35]}
+                }),
+                false,
+            ),
+        ] {
+            let base = format!("/{}/resolve/{}", source.id, source.revision);
+            let mut names = vec!["config.json", "model.safetensors"];
+            if has_tokenizer {
+                for name in ["tokenizer.json", "tokenizer_config.json"] {
+                    names.push(name);
+                    app = app.route(
+                        &format!("{base}/{name}"),
+                        axum::routing::get(|| async { "{}" }),
+                    );
+                }
+            }
+            let siblings: Vec<_> = names
+                .into_iter()
+                .map(|n| serde_json::json!({"rfilename":n}))
+                .collect();
+            let flag = flag.clone();
+            app = app
+                .route(
+                    &format!("/api/models/{}/revision/{}", source.id, source.revision),
+                    axum::routing::get(move || async move {
+                        axum::Json(serde_json::json!({"siblings":siblings}))
+                    }),
+                )
+                .route(
+                    &format!("{base}/config.json"),
+                    axum::routing::get(move || async move { axum::Json(config) }),
+                )
+                .route(
+                    &format!("{base}/model.safetensors"),
+                    axum::routing::get(move || async move {
+                        if !has_tokenizer && flag.load(Ordering::SeqCst) {
+                            StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        } else {
+                            "weights".into_response()
+                        }
+                    }),
+                );
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let phase = watch::channel(Phase::Downloading(None)).0;
+        let log = home.path().join("test.log");
+        let acquire = || acquire_with_client(&recipe, home.path(), &log, &client, &origin, &phase);
+        assert!(acquire().await.is_err());
+        assert!(main_path.join("complete.json").is_file());
+        assert!(!draft_path.join("complete.json").exists());
+        fail.store(false, Ordering::SeqCst);
+        let first = acquire().await.unwrap();
+        assert!(!first.cached);
+        assert_eq!(first.path, main_path);
+        assert_eq!(first.draft.as_ref(), Some(&draft_path));
+        assert!(!draft_path.join("tokenizer.json").exists());
+        server.abort();
+        assert!(acquire().await.unwrap().cached);
+
+        // Cached drafts receive the same checks as new downloads.
+        let path = draft_path.join("config.json");
+        let bad = fs::read_to_string(&path)
+            .unwrap()
+            .replace("DFlash2", "Invalid");
+        fs::write(path, bad).unwrap();
+        let error = acquire().await.err().unwrap();
+        assert!(format!("{error:#}").contains("DFlash2"));
     }
 }

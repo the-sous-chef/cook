@@ -1,16 +1,13 @@
 //! Prepare a validated Python project using uv. Model files stay outside the runtime.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use tokio::{
-    process::Command,
-    time::{Instant, timeout_at},
-};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    process::{Process, ProcessExit},
+    runtime::{Environment, install_command},
     security,
 };
 
@@ -19,11 +16,6 @@ pub(crate) struct Project {
     directory: String,
     manifest: String,
     config: String,
-}
-
-pub(crate) struct Environment {
-    pub directory: PathBuf,
-    pub python: PathBuf,
 }
 
 impl Project {
@@ -88,7 +80,14 @@ impl Project {
             .env_remove("HUGGING_FACE_HUB_TOKEN")
             .env_remove("VIRTUAL_ENV")
             .current_dir(&runtime);
-        install_command(command, log, cancel, deadline).await?;
+        install_command(
+            command,
+            "Cannot launch process (is uv installed and on PATH?)",
+            log,
+            cancel,
+            deadline,
+        )
+        .await?;
 
         let python = runtime.join(".venv/bin/python");
         ensure!(
@@ -97,31 +96,9 @@ impl Project {
         );
         Ok(Environment {
             directory: runtime,
-            python,
+            executable: python,
         })
     }
-}
-
-async fn install_command(
-    command: Command,
-    log: &Path,
-    cancel: &CancellationToken,
-    deadline: Instant,
-) -> Result<()> {
-    let output = security::private_file(log, true)?;
-    let mut process = Process::spawn(command, &output)
-        .context("Cannot launch process (is uv installed and on PATH?)")?;
-    let result = tokio::select! {
-        _ = cancel.cancelled() => Err(anyhow::anyhow!("Startup cancelled")),
-        status = timeout_at(deadline, process.child.wait()) => match status {
-            Ok(Ok(status)) if status.success() => Ok(()),
-            Ok(Ok(status)) => Err(ProcessExit::Setup(status).into()),
-            Ok(Err(error)) => Err(error.into()),
-            Err(_) => Err(anyhow::anyhow!("Runtime preparation timed out")),
-        }
-    };
-    process.shutdown().await;
-    result
 }
 
 #[cfg(test)]

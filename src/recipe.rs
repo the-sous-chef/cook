@@ -9,6 +9,7 @@ use crate::{
 };
 
 const LFM3: &str = include_str!("../cookbooks/models/lfm3.toml");
+const QWEN4: &str = include_str!("../cookbooks/models/qwen4.toml");
 const MODEL_DIR: &str = "cookbooks/models";
 
 /// A local recipe stem, distinct from the upstream owner/repository ID.
@@ -18,6 +19,7 @@ pub(crate) struct ModelName(String);
 
 impl ModelName {
     pub const LFM3: &str = "lfm3";
+    pub const QWEN4: &str = "qwen4";
 
     pub fn lfm3() -> Self {
         Self(Self::LFM3.into())
@@ -87,6 +89,7 @@ impl fmt::Display for ModelName {
 pub(crate) struct Recipe {
     pub name: ModelName,
     pub model: Model,
+    pub draft: Option<Source>,
     pub engine: Box<dyn Engine>,
 }
 
@@ -95,6 +98,7 @@ pub(crate) struct Recipe {
 struct ModelRecipe {
     extends: String,
     model: Model,
+    draft: Option<Source>,
     runtime: toml::Table,
     #[serde(default)]
     server: toml::Table,
@@ -103,10 +107,33 @@ struct ModelRecipe {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Model {
-    pub id: String,
-    pub revision: String,
+    #[serde(flatten)]
+    pub source: Source,
     #[serde(default)]
     pub metadata: ModelMetadata,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Source {
+    pub id: String,
+    pub revision: String,
+}
+
+impl Source {
+    pub fn identity(&self) -> (&str, &str) {
+        (&self.id, &self.revision)
+    }
+
+    pub fn path(&self, home: &Path) -> std::path::PathBuf {
+        home.join("models").join(&self.id).join(&self.revision)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Main,
+    Draft,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -182,9 +209,10 @@ impl Recipe {
         let contents = match local_override(home, MODEL_DIR, &filename)? {
             Some(contents) => contents,
             None if name.as_str() == ModelName::LFM3 => LFM3.into(),
+            None if name.as_str() == ModelName::QWEN4 => QWEN4.into(),
             None => {
                 let dir = home.join(MODEL_DIR);
-                let mut names = vec![ModelName::lfm3()];
+                let mut names = vec![ModelName::lfm3(), ModelName(ModelName::QWEN4.into())];
                 if let Ok(files) = std::fs::read_dir(&dir) {
                     for file in files.flatten() {
                         if let Some(stem) = file
@@ -206,23 +234,34 @@ impl Recipe {
         let child: ModelRecipe =
             toml::from_str(&contents).with_context(|| format!("Invalid {name}.toml"))?;
 
-        child.model.validate()?;
-        let engine = engines::resolve(home, &child.extends, child.runtime, child.server)?;
+        child.model.source.validate()?;
+        child.model.metadata.validate()?;
+        if let Some(draft) = &child.draft {
+            draft.validate()?;
+            ensure!(
+                draft != &child.model.source,
+                "Main and draft models must differ"
+            );
+        }
+        let engine = engines::resolve(
+            home,
+            &child.extends,
+            child.runtime,
+            child.server,
+            child.draft.as_ref(),
+        )?;
         Ok(Self {
             name: name.clone(),
             model: child.model,
+            draft: child.draft,
             engine,
         })
     }
 }
 
-impl Model {
-    fn validate(&self) -> Result<()> {
-        Self::validate_source(&self.id, &self.revision)?;
-        self.metadata.validate()
-    }
-
-    pub(crate) fn validate_source(id: &str, revision: &str) -> Result<()> {
+impl Source {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let (id, revision) = self.identity();
         let parts: Vec<_> = id.split('/').collect();
         ensure!(
             parts.len() == 2
@@ -347,7 +386,7 @@ fn valid_date(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{engines::Launch, uv::Environment};
+    use crate::{engines::Launch, runtime::Environment};
 
     const ENGINE: &str = include_str!("../cookbooks/engines/vllm-metal.toml");
     const ENGINE_FILE: &str = "vllm-metal.toml";
@@ -356,15 +395,16 @@ mod tests {
     fn arguments(recipe: &Recipe, home: &Path) -> Vec<String> {
         let runtime = Environment {
             directory: home.to_owned(),
-            python: home.join("python"),
+            executable: home.join("python"),
         };
         let command = recipe
             .engine
             .command(Launch {
-                model: &recipe.name,
+                recipe,
                 socket: &home.join("engine.sock"),
                 runtime: &runtime,
                 snapshot: home,
+                draft: None,
                 key: "test",
             })
             .unwrap();

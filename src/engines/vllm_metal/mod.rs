@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use super::{Engine, Launch, Stage};
-use crate::{ModelName, artifacts, security, uv};
+use crate::{ModelName, artifacts, recipe::Role, runtime, security, uv};
 use config::{Dtype, ReasoningParser, Runtime, Server};
 
 pub(super) const NAME: &str = "vllm-metal";
@@ -37,24 +37,7 @@ impl Engine for VllmMetal {
     }
 
     fn check_platform(&self) -> Result<()> {
-        ensure!(
-            cfg!(all(target_os = "macos", target_arch = "aarch64")),
-            "vLLM-Metal requires Apple Silicon macOS"
-        );
-        let output = std::process::Command::new("/usr/bin/sw_vers")
-            .arg("-productVersion")
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "Cannot determine the macOS version"
-        );
-        let version = String::from_utf8(output.stdout)?;
-        let major = version
-            .trim()
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .parse::<u32>()?;
+        let (major, _) = super::macos_version("vLLM-Metal")?;
         ensure!(
             major >= self.runtime.minimum_macos,
             "This recipe requires macOS {} or later",
@@ -63,15 +46,19 @@ impl Engine for VllmMetal {
         Ok(())
     }
 
-    fn project(&self) -> &uv::Project {
-        &self.project
+    fn project(&self) -> runtime::Project<'_> {
+        runtime::Project::Uv(&self.project)
     }
 
     fn check_runtime(&self, directory: &Path) -> Result<()> {
         preflight::runtime(&self.runtime, directory)
     }
 
-    fn check_model(&self, config: &Value) -> Result<()> {
+    fn required_metadata(&self, _role: Role) -> &'static [&'static str] {
+        &["config.json", "tokenizer.json"]
+    }
+
+    fn check_model(&self, _role: Role, config: &Value) -> Result<()> {
         ensure!(
             config["model_type"] == "lfm3" && config["architectures"] == json!(["Lfm3ForCausalLM"]),
             "This recipe requires the built-in LFM3 text architecture"
@@ -81,9 +68,10 @@ impl Engine for VllmMetal {
 
     fn command(&self, launch: Launch<'_>) -> Result<Command> {
         let Launch {
-            model,
+            recipe,
             runtime,
             snapshot,
+            draft: _,
             socket,
             key,
         } = launch;
@@ -93,9 +81,9 @@ impl Engine for VllmMetal {
         let hub = hf_home.join("hub");
         security::private_dir(&hf_home)?;
         security::private_dir(&hub)?;
-        let mut command = security::command(&runtime.python);
+        let mut command = security::command(&runtime.executable);
         command
-            .args(self.arguments(model, socket, snapshot))
+            .args(self.arguments(&recipe.name, socket, snapshot))
             .env("VLLM_API_KEY", key)
             .env("VLLM_PLUGINS", VLLM_PLUGINS)
             .env("VLLM_METAL_BACKEND", "mlx")

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     artifacts, logs, preflight,
-    recipe::{Api, Capabilities, Modalities, ModelName, Recipe},
+    recipe::{Api, Capabilities, Modalities, ModelName, Recipe, Source},
     security,
 };
 
@@ -23,6 +23,8 @@ pub(crate) struct ModelRecord {
     pub last_used: Option<u64>,
     pub source: Option<String>,
     pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Source>,
     pub size_bytes: Option<u64>,
     pub context_length: Option<u32>,
     pub quantization: Option<Quantization>,
@@ -125,13 +127,11 @@ impl History {
                 continue;
             };
             let same_revision = record.source.is_none()
-                || (record.source.as_deref() == Some(&recipe.model.id)
-                    && record.revision.as_deref() == Some(&recipe.model.revision));
-            let snapshot = home
-                .join("models")
-                .join(&recipe.model.id)
-                .join(&recipe.model.revision);
-            if same_revision && let Ok(metadata) = snapshot_metadata(&recipe, &snapshot) {
+                || (record.source.as_deref() == Some(&recipe.model.source.id)
+                    && record.revision.as_deref() == Some(&recipe.model.source.revision)
+                    && record.draft == recipe.draft);
+            let snapshot = recipe.model.source.path(home);
+            if same_revision && let Ok(metadata) = snapshot_metadata(&recipe, &snapshot, home) {
                 self.register(metadata)?;
             }
         }
@@ -182,13 +182,17 @@ impl History {
     }
 
     pub fn pulled(&self, recipe: &Recipe, snapshot: &Path) -> Result<()> {
-        self.register(snapshot_metadata(recipe, snapshot)?)
+        self.register(snapshot_metadata(
+            recipe,
+            snapshot,
+            self.path.parent().unwrap(),
+        )?)
     }
 
     pub fn remove<'a>(
         &self,
         name: &ModelName,
-        pending: Option<(String, String)>,
+        pending: Option<Vec<Source>>,
         active: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<String> {
         self.remove_entry(name, pending, active)
@@ -204,44 +208,57 @@ impl History {
     fn remove_entry<'a>(
         &self,
         name: &ModelName,
-        pending: Option<(String, String)>,
+        pending: Option<Vec<Source>>,
         active: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<String> {
         let mut current = self.records.lock().unwrap();
         let mut records = current.clone();
-        let snapshot = if let Some(index) = records.iter().position(|m| m.name == name.as_str()) {
+        let mut snapshots = pending.unwrap_or_default();
+        if let Some(index) = records.iter().position(|m| m.name == name.as_str()) {
             let removed = records.remove(index);
-            removed.source.zip(removed.revision).or(pending)
-        } else {
-            // A first pull or load can be cancelled before it reaches the catalog.
-            Some(pending.with_context(|| {
-                let hint = name
-                    .suggestion(records.iter().map(|record| record.name.as_str()))
-                    .unwrap_or_else(|| "Run 'cook models' to list local models".to_string());
-                format!("model \"{name}\" not found. {hint}")
-            })?)
-        };
-        let home = self.path.parent().unwrap();
-        let mut staged = None;
-        let mut message = String::new();
-        // Old name-only catalogs have no reliable path to delete.
-        if let Some((source, revision)) = snapshot {
-            let same_snapshot = |(id, rev): (&str, &str)| {
-                id.eq_ignore_ascii_case(&source) && rev.eq_ignore_ascii_case(&revision)
-            };
-            let mut others = records
-                .iter()
-                .filter_map(|m| m.source.as_deref().zip(m.revision.as_deref()));
-            if others.any(same_snapshot) || active.into_iter().any(same_snapshot) {
-                message = format!("Removed {name}. Kept model files shared with other models");
-            } else {
-                staged = artifacts::stage_removal(home.to_owned(), &source, &revision)?;
+            if let Some((id, revision)) = removed.source.zip(removed.revision) {
+                snapshots.push(Source { id, revision });
             }
+            snapshots.extend(removed.draft);
+        } else if snapshots.is_empty() {
+            let hint = name
+                .suggestion(records.iter().map(|record| record.name.as_str()))
+                .unwrap_or_else(|| "Run 'cook models' to list local models".to_string());
+            anyhow::bail!("model \"{name}\" not found. {hint}");
         }
-        if records != *current
-            && let Err(error) = self.save(&records)
-        {
-            if let Some((original, temporary)) = staged {
+        let home = self.path.parent().unwrap();
+        let others: Vec<_> = records
+            .iter()
+            .flat_map(|m| {
+                m.source
+                    .as_deref()
+                    .zip(m.revision.as_deref())
+                    .into_iter()
+                    .chain(m.draft.iter().map(Source::identity))
+            })
+            .collect();
+        let active: Vec<_> = active.into_iter().collect();
+        let mut staged = Vec::new();
+        let mut message = String::new();
+        // Keep the main and draft snapshots in one catalog transaction.
+        let result = (|| -> Result<()> {
+            for source in snapshots {
+                if others.iter().chain(&active).any(|(id, rev)| {
+                    id.eq_ignore_ascii_case(&source.id)
+                        && rev.eq_ignore_ascii_case(&source.revision)
+                }) {
+                    message = format!("Removed {name}. Kept model files shared with other models");
+                } else if let Some(paths) = artifacts::stage_removal(home.to_owned(), &source)? {
+                    staged.push(paths);
+                }
+            }
+            if records != *current {
+                self.save(&records)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for (original, temporary) in staged.into_iter().rev() {
                 fs::rename(&temporary, original).with_context(|| {
                     format!("Cannot restore snapshot from {}", temporary.display())
                 })?;
@@ -250,7 +267,7 @@ impl History {
         }
         *current = records;
         drop(current);
-        if let Some((_, temporary)) = staged {
+        for (_, temporary) in staged {
             fs::remove_dir_all(&temporary).with_context(|| {
                 format!(
                     "Removed {name} from catalog but could not delete {}",
@@ -336,22 +353,34 @@ impl History {
     }
 }
 
-fn snapshot_metadata(recipe: &Recipe, snapshot: &Path) -> Result<ModelRecord> {
-    let path = snapshot.join("complete.json");
+fn manifest_size(source: &Source, path: &Path) -> Result<u64> {
     let manifest: serde_json::Value =
-        serde_json::from_str(&security::read(&path)?.context("Model snapshot is incomplete")?)?;
+        serde_json::from_str(&security::read(path)?.context("Model snapshot is incomplete")?)?;
     ensure!(
-        manifest["model"] == recipe.model.id && manifest["revision"] == recipe.model.revision,
+        manifest["model"] == source.id && manifest["revision"] == source.revision,
         "Model snapshot identity mismatch"
     );
-    let size = manifest["files"]
+    manifest["files"]
         .as_array()
         .context("Invalid model manifest")?
         .iter()
         .try_fold(0u64, |sum, file| {
             sum.checked_add(file["size"].as_u64().context("Invalid artifact size")?)
                 .context("Model size overflow")
-        })?;
+        })
+}
+
+fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<ModelRecord> {
+    let path = snapshot.join("complete.json");
+    let mut size = manifest_size(&recipe.model.source, &path)?;
+    if let Some(draft) = &recipe.draft {
+        size = size
+            .checked_add(manifest_size(
+                draft,
+                &draft.path(home).join("complete.json"),
+            )?)
+            .context("Model size overflow")?;
+    }
     let config: serde_json::Value =
         serde_json::from_str(&preflight::read_text(&snapshot.join("config.json"))?)?;
     let metadata = fs::metadata(&path)?;
@@ -383,8 +412,9 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path) -> Result<ModelRecord> {
         created,
         updated,
         last_used: None,
-        source: Some(recipe.model.id.clone()),
-        revision: Some(recipe.model.revision.clone()),
+        source: Some(recipe.model.source.id.clone()),
+        revision: Some(recipe.model.source.revision.clone()),
+        draft: recipe.draft.clone(),
         size_bytes: Some(size),
         context_length: context,
         quantization,
@@ -410,6 +440,7 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path) -> Result<ModelRecord> {
 fn metadata_changed(a: &ModelRecord, b: &ModelRecord) -> bool {
     a.source != b.source
         || a.revision != b.revision
+        || a.draft != b.draft
         || a.size_bytes != b.size_bytes
         || a.context_length != b.context_length
         || a.quantization != b.quantization
@@ -464,7 +495,7 @@ mod tests {
 
     fn snapshot(home: &Path) -> Recipe {
         let recipe = Recipe::load(home, &crate::ModelName::lfm3()).unwrap();
-        security::write(&home.join("complete.json"), &serde_json::json!({"model":recipe.model.id,"revision":recipe.model.revision,"files":[{"name":"model.safetensors","size":123}]}).to_string()).unwrap();
+        security::write(&home.join("complete.json"), &serde_json::json!({"model":recipe.model.source.id,"revision":recipe.model.source.revision,"files":[{"name":"model.safetensors","size":123}]}).to_string()).unwrap();
         security::write(&home.join("config.json"), r#"{"model_type":"lfm3","max_position_embeddings":262144,"quantization":{"bits":4,"group_size":64,"mode":"affine"}}"#).unwrap();
         recipe
     }
@@ -477,8 +508,8 @@ mod tests {
         let mut recipe = snapshot(root);
         let directory = root
             .join("models")
-            .join(&recipe.model.id)
-            .join(&recipe.model.revision);
+            .join(&recipe.model.source.id)
+            .join(&recipe.model.source.revision);
         security::private_dir(&directory).unwrap();
         let weights = directory.join("model.safetensors");
         security::write(&weights, "weights").unwrap();
@@ -504,7 +535,10 @@ mod tests {
             .remove(
                 &recipe.name,
                 None,
-                [(recipe.model.id.as_str(), recipe.model.revision.as_str())],
+                [(
+                    recipe.model.source.id.as_str(),
+                    recipe.model.source.revision.as_str(),
+                )],
             )
             .unwrap();
         assert!(weights.exists());
@@ -599,8 +633,8 @@ mod tests {
         let directory = home
             .path()
             .join("models")
-            .join(&recipe.model.id)
-            .join(&recipe.model.revision);
+            .join(&recipe.model.source.id)
+            .join(&recipe.model.source.revision);
         security::private_dir(&directory).unwrap();
         snapshot(&directory);
         security::write(&home.path().join("models.json"), r#"["lfm3"]"#).unwrap();
@@ -633,8 +667,8 @@ mod tests {
         let directory = home
             .path()
             .join("models")
-            .join(&recipe.model.id)
-            .join(&recipe.model.revision);
+            .join(&recipe.model.source.id)
+            .join(&recipe.model.source.revision);
         security::private_dir(&directory).unwrap();
         snapshot(&directory);
         // This is the catalog shape before cookbook metadata was introduced.
@@ -643,7 +677,7 @@ mod tests {
             &serde_json::json!([
                 {"name":"other","created":1,"updated":2,"last_used":12},
                 {"name":"lfm3","created":3,"updated":4,"last_used":11,
-                 "source":recipe.model.id,"revision":recipe.model.revision,
+                 "source":recipe.model.source.id,"revision":recipe.model.source.revision,
                  "size_bytes":123,"context_length":8192,"engine":"vllm-metal"}
             ])
             .to_string(),
@@ -741,5 +775,48 @@ mod tests {
             details[0]["limits"],
             serde_json::json!({"context":8192,"model_context":null,"input":null,"output":null})
         );
+    }
+
+    #[test]
+    fn draft_lifetime_follows_the_last_recipe_and_removal_rolls_back_both_parts() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let history = History::load(root).unwrap();
+        let mut recipe = Recipe::load(root, &"qwen4".parse().unwrap()).unwrap();
+        let first = recipe.name.clone();
+        let seed = |source: &Source, size| {
+            let path = source.path(root);
+            security::private_dir(&path).unwrap();
+            let manifest = serde_json::json!({"model":source.id,"revision":source.revision,"files":[{"name":"model.safetensors","size":size}]});
+            security::write(&path.join("complete.json"), &manifest.to_string()).unwrap();
+            security::write(&path.join("config.json"), "{}").unwrap();
+            path
+        };
+        let target = seed(&recipe.model.source, 100);
+        let draft = seed(recipe.draft.as_ref().unwrap(), 5);
+        history.pulled(&recipe, &target).unwrap();
+        let record = &history.details(Some("qwen4"))[0];
+        assert_eq!(record.model.size_bytes, Some(105));
+        assert_eq!(record.model.engine.as_deref(), Some("splash"));
+        assert_eq!(record.model.draft, recipe.draft);
+        assert!(record.loaded);
+
+        recipe.name = "other".parse().unwrap();
+        recipe.model.source.revision = "a".repeat(40);
+        let other = seed(&recipe.model.source, 200);
+        history.pulled(&recipe, &other).unwrap();
+        let history = History::load(root).unwrap();
+        history.remove(&first, None, []).unwrap();
+        assert!(!target.exists() && draft.exists() && other.exists());
+
+        // A failure staging the second snapshot restores the first.
+        let unexpected = draft.join("unexpected.txt");
+        fs::write(&unexpected, "keep").unwrap();
+        assert!(history.remove(&recipe.name, None, []).is_err());
+        assert!(other.exists() && draft.exists());
+        assert_eq!(history.names(), ["other"]);
+        fs::remove_file(unexpected).unwrap();
+        history.remove(&recipe.name, None, []).unwrap();
+        assert!(!other.exists() && !draft.exists());
     }
 }

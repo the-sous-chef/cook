@@ -28,7 +28,7 @@ use crate::{
     model,
     process::ProcessExit,
     progress::Transfer,
-    recipe::Recipe,
+    recipe::{Recipe, Source},
     security,
 };
 
@@ -44,8 +44,7 @@ pub(crate) enum Phase {
 struct Instance {
     model: ModelName,
     started: Instant,
-    source: String,
-    revision: String,
+    sources: Vec<Source>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
     phase: watch::Receiver<Phase>,
@@ -325,8 +324,10 @@ async fn work(
             )
         } else {
             let recipe = Recipe::load(&config.home, &model)?;
-            let source = recipe.model.id.clone();
-            let revision = recipe.model.revision.clone();
+            let sources = std::iter::once(&recipe.model.source)
+                .chain(&recipe.draft)
+                .cloned()
+                .collect();
             let cancel = CancellationToken::new();
             let puller = (!run).then(|| Arc::new(cancel.clone().drop_guard()));
             let (sender, receiver) = watch::channel(if run {
@@ -368,8 +369,7 @@ async fn work(
             *slot = Some(Instance {
                 model: model.clone(),
                 started,
-                source,
-                revision,
+                sources,
                 cancel,
                 task,
                 phase: receiver.clone(),
@@ -510,13 +510,13 @@ async fn remove(state: &State, model: &ModelName) -> Result<String> {
     let pending = jobs
         .active()
         .find(|job| &job.model == model)
-        .map(|job| (job.source.clone(), job.revision.clone()));
+        .map(|job| job.sources.clone());
     jobs.stop(Some(model)).await;
     state.history.remove(
         model,
         pending,
         jobs.active()
-            .map(|job| (job.source.as_str(), job.revision.as_str())),
+            .flat_map(|job| job.sources.iter().map(Source::identity)),
     )
 }
 

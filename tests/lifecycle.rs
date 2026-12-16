@@ -2964,3 +2964,73 @@ async fn gateway_streams_events_before_the_engine_finishes() {
     assert!(result.is_ok(), "stop left an active stream hanging");
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn qwen_pull_tracks_both_snapshots_without_installing_splash() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    let recipe: toml::Value =
+        toml::from_str(include_str!("../cookbooks/models/qwen4.toml")).unwrap();
+    let snapshot = |key: &str| {
+        home.join("models")
+            .join(recipe[key]["id"].as_str().unwrap())
+            .join(recipe[key]["revision"].as_str().unwrap())
+    };
+    let target = snapshot("model");
+    let draft = snapshot("draft");
+    Fixture::seed_snapshot(&target);
+    fs::write(
+        target.join("config.json"),
+        serde_json::json!({
+            "model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"],
+            "quantization":{"bits":4,"mode":"affine"},
+            "text_config":{"hidden_size":2048,"num_hidden_layers":40,"vocab_size":248320}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(&draft).unwrap();
+    fs::write(
+        draft.join("config.json"),
+        serde_json::json!({
+            "architectures":["DFlash2DraftModel"],"hidden_size":2048,"vocab_size":248320,
+            "dflash_config":{"block_size":8,"target_layer_ids":[19,23,27,31,35]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for file in ["model.safetensors.index.json", "model.safetensors"] {
+        fs::copy(target.join(file), draft.join(file)).unwrap();
+    }
+    for cached in [false, true] {
+        let output = fixture
+            .server_command("pull")
+            .arg("qwen4")
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stderr == b"qwen4 is already downloaded\n", cached);
+        assert!(target.join("complete.json").exists() && draft.join("complete.json").exists());
+        assert!(!home.join("runtimes").exists());
+    }
+    assert!(fixture.run("up").await.status.success());
+    let output = fixture
+        .server_command("models")
+        .arg("--json")
+        .output()
+        .await
+        .unwrap();
+    let models: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let qwen = models.iter().find(|m| m["name"] == "qwen4").unwrap();
+    assert_eq!(qwen["engine"], "splash");
+    assert_eq!(qwen["loaded"], false);
+    assert_eq!(qwen["context_length"], 32768);
+    assert_eq!(qwen["draft"]["id"], recipe["draft"]["id"].as_str().unwrap());
+    let lfm = models.iter().find(|m| m["name"] == "lfm3").unwrap();
+    assert_eq!(lfm["loaded"], true);
+    assert!(fixture.remove("qwen4").await.status.success());
+    assert!(!target.exists() && !draft.exists());
+    assert!(home.join("engine.sock").exists());
+    fixture.finish().await;
+}

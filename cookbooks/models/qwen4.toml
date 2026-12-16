@@ -1,0 +1,36 @@
+# Text-only MLX target and matching BF16 DFlash2 draft.
+extends = "splash.toml"
+
+[runtime]
+splash = "1.8.2"
+
+[model]
+id = "mlx-community/Qwen4-35B-A3B-4bit"
+revision = "8f55c0174eea7d6ee46ccaefdc1b59b219800209"
+
+[model.metadata]
+display-name = "Qwen4-35B-A3B"
+family = "qwen"
+lab = "Alibaba"
+license = "Apache-2.0"
+supported-apis = ["completions", "chat-completions", "responses", "messages"]
+
+[model.metadata.modalities]
+input = ["text"]
+output = ["text"]
+
+[model.metadata.capabilities]
+reasoning = true
+temperature = true
+top-p = true
+top-k = true
+
+[model.metadata.limits]
+context = 1048576
+
+[draft]
+id = "incoai/Qwen4-35B-A3B-DFlash2"
+revision = "c5a9152602aa9af9165e518f1df3aa09688217fe"
+
+[server]
+max-context = 32768
