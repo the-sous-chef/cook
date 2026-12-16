@@ -34,7 +34,7 @@ pub(crate) async fn remove(config: &Config, model: ModelName) -> Result<()> {
             History::load(&config.home)?.remove(&model, None, [])?
         }
     };
-    println!("{message}");
+    crate::notice(&message);
     Ok(())
 }
 
@@ -87,6 +87,9 @@ fn terminal_width() -> Option<usize> {
 }
 
 fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
+    if models.is_empty() {
+        return "No local models. Run 'cook pull lfm3' to download one\n".into();
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -197,7 +200,7 @@ fn truncate(value: &str, width: usize) -> String {
     clipped
 }
 
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
     let mut value = bytes as f64;
     let mut unit = 0;

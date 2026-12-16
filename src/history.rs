@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    artifacts, preflight,
+    artifacts, logs, preflight,
     recipe::{Api, Capabilities, Modalities, ModelName, Recipe},
     security,
 };
@@ -191,6 +191,22 @@ impl History {
         pending: Option<(String, String)>,
         active: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<String> {
+        self.remove_entry(name, pending, active)
+            .inspect_err(|error| {
+                if error.is::<std::io::Error>() {
+                    logs::Event::error("remove", "removal_failed")
+                        .cause(error)
+                        .record(self.path.parent().unwrap());
+                }
+            })
+    }
+
+    fn remove_entry<'a>(
+        &self,
+        name: &ModelName,
+        pending: Option<(String, String)>,
+        active: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<String> {
         let mut current = self.records.lock().unwrap();
         let mut records = current.clone();
         let snapshot = if let Some(index) = records.iter().position(|m| m.name == name.as_str()) {
@@ -198,11 +214,16 @@ impl History {
             removed.source.zip(removed.revision).or(pending)
         } else {
             // A first pull or load can be cancelled before it reaches the catalog.
-            Some(pending.with_context(|| format!("Model {name} not found"))?)
+            Some(pending.with_context(|| {
+                let hint = name
+                    .suggestion(records.iter().map(|record| record.name.as_str()))
+                    .unwrap_or_else(|| "Run 'cook models' to list local models".to_string());
+                format!("model \"{name}\" not found. {hint}")
+            })?)
         };
         let home = self.path.parent().unwrap();
         let mut staged = None;
-        let mut message = format!("Removed {name}");
+        let mut message = String::new();
         // Old name-only catalogs have no reliable path to delete.
         if let Some((source, revision)) = snapshot {
             let same_snapshot = |(id, rev): (&str, &str)| {
@@ -212,7 +233,7 @@ impl History {
                 .iter()
                 .filter_map(|m| m.source.as_deref().zip(m.revision.as_deref()));
             if others.any(same_snapshot) || active.into_iter().any(same_snapshot) {
-                message.push_str(" (kept shared model files)");
+                message = format!("Removed {name}. Kept model files shared with other models");
             } else {
                 staged = artifacts::stage_removal(home.to_owned(), &source, &revision)?;
             }
@@ -244,13 +265,7 @@ impl History {
                 }
             }
         }
-        let log = home.join(format!("{name}.log"));
-        if let Err(error) = fs::remove_file(&log)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(error)
-                .with_context(|| format!("Removed {name} but could not delete {}", log.display()));
-        }
+        logs::remove(home, name)?;
         Ok(message)
     }
 

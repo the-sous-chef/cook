@@ -1,4 +1,10 @@
-use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{
+    fs,
+    io::ErrorKind,
+    os::unix::fs::PermissionsExt,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use fs2::FileExt;
@@ -10,22 +16,26 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
     Config, ModelAction, ModelName, Request, Response, artifacts,
     gateway::{Backend, Gateway},
     history::History,
     lifetime::{Lifetime, Ttl},
+    logs::Event,
     model,
+    progress::Transfer,
     recipe::Recipe,
     security,
 };
 
 #[derive(Clone)]
 pub(crate) enum Phase {
-    Starting,
-    Ready,
+    Preparing,
+    Downloading(Option<Transfer>),
+    Loading,
+    Ready { cached: bool },
     Finished(String),
 }
 
@@ -36,6 +46,9 @@ struct Instance {
     cancel: CancellationToken,
     task: JoinHandle<()>,
     phase: watch::Receiver<Phase>,
+    // Only connected pull clients hold strong references. A running engine
+    // has its own lifetime and does not use this guard.
+    pullers: Weak<DropGuard>,
 }
 
 struct Jobs {
@@ -62,6 +75,7 @@ pub(crate) fn try_lock(config: &Config) -> Result<Option<fs::File>> {
 pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
     config.create_home()?;
     let Some(lock) = try_lock(&config)? else {
+        eprintln!("Cook is already running");
         return Ok(());
     };
     match fs::remove_file(config.socket()) {
@@ -72,11 +86,19 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
     // The server owns its API for its entire lifetime, even with no model loaded.
     let http = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port))
         .await
-        .with_context(|| {
-            format!(
-                "{} is unavailable; stop its server or set COOK_PORT",
-                config.endpoint()
-            )
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AddrInUse {
+                std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "port {} is in use. Set COOK_PORT to use a different port",
+                        config.port
+                    ),
+                )
+                .into()
+            } else {
+                anyhow::Error::new(error).context(format!("cannot listen on {}", config.endpoint()))
+            }
         })?;
     let history = History::load(&config.home)?;
     history.refresh(&config.home)?;
@@ -93,9 +115,10 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
     });
     let shutdown = CancellationToken::new();
     let api_shutdown = shutdown.clone();
-    let router = Gateway::new(receiver, history, lifetime.clone()).router();
+    let router = Gateway::new(config.home.clone(), receiver, history, lifetime.clone()).router();
     let listener = UnixListener::bind(config.socket())?;
     fs::set_permissions(config.socket(), fs::Permissions::from_mode(0o600))?;
+    eprintln!("Listening on {}", config.endpoint());
     let mut api = tokio::spawn(async move {
         axum::serve(http, router)
             .with_graceful_shutdown(api_shutdown.cancelled_owned())
@@ -125,7 +148,14 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
                     let state = state.clone();
                     let shutdown = shutdown.clone();
                     handlers.spawn(async move {
-                        if let Err(error) = handle(stream, config, state, shutdown).await {
+                        if let Err(error) = handle(stream, config.clone(), state, shutdown).await {
+                            // A client can disconnect while a progress or final reply is in flight.
+                            if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                                matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted)
+                            }) {
+                                return;
+                            }
+                            Event::error("controller", "control_request_failed").cause(&error).record(&config.home);
                             eprintln!("Control request: {error:#}");
                         }
                     });
@@ -160,18 +190,23 @@ async fn handle(
         "Control client belongs to another user"
     );
     let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
     let mut line = String::new();
     timeout(
         Duration::from_secs(5),
-        BufReader::new(read).take(1024).read_line(&mut line),
+        (&mut read).take(1024).read_line(&mut line),
     )
     .await??;
+    if line.is_empty() {
+        return Ok(());
+    }
     let request = serde_json::from_str::<Request>(&line).or_else(|error| {
         // Pre-selection clients sent just the LFM3 action.
         serde_json::from_str::<ModelAction>(&line)
             .map(|action| Request::Model {
                 model: ModelName::lfm3(),
                 action,
+                progress: false,
             })
             .map_err(|_| error)
     });
@@ -192,27 +227,41 @@ async fn handle(
     };
     let exiting = matches!(request, Ok(Request::Shutdown));
     let result = match request {
-        Ok(Request::Ping | Request::Start { .. }) => {
-            Ok(format!("Cook is running at {}", config.endpoint()))
-        }
+        Ok(Request::Ping | Request::Start { .. }) => Ok(config.endpoint()),
         Ok(Request::Model {
             model,
             action: ModelAction::StopModel,
+            ..
         }) => {
-            let active = state.jobs.lock().await.stop(Some(&model)).await;
-            Ok(if active {
-                format!("Stopped {model}")
+            let mut jobs = state.jobs.lock().await;
+            if jobs.stop(Some(&model)).await {
+                Ok(String::new())
+            } else if let Some(hint) = model.suggestion(jobs.active().map(|job| job.model.as_str()))
+                && state.history.openai_model(model.as_str()).is_none()
+            {
+                Err(anyhow::anyhow!("model \"{model}\" is not running. {hint}"))
             } else {
-                format!("{model} is already stopped")
-            })
+                Ok(format!("{model} is already stopped"))
+            }
         }
-        Ok(Request::Model { model, action }) => {
-            work(config, &state, model, !matches!(action, ModelAction::Pull)).await
+        Ok(Request::Model {
+            model,
+            action,
+            progress,
+        }) => {
+            let run = !matches!(action, ModelAction::Pull);
+            // Each socket carries one request. Watch for EOF independently of
+            // progress writes, including quiet pulls and stalled downloads.
+            tokio::select! {
+                biased;
+                _ = read.fill_buf(), if !run => return Ok(()),
+                result = work(config, &state, model, run, progress.then_some(&mut write)) => result,
+            }
         }
         Ok(Request::Remove { model }) => remove(&state, &model).await,
         Ok(Request::Shutdown) => {
             state.jobs.lock().await.stop(None).await;
-            Ok("Stopped Cook".into())
+            Ok(String::new())
         }
         Err(error) => Err(error).context("Invalid control request"),
     };
@@ -233,8 +282,14 @@ async fn handle(
     Ok(())
 }
 
-async fn work(config: Config, state: &State, model: ModelName, run: bool) -> Result<String> {
-    let mut phase = {
+async fn work(
+    config: Config,
+    state: &State,
+    model: ModelName,
+    run: bool,
+    mut display: Option<&mut tokio::net::unix::OwnedWriteHalf>,
+) -> Result<String> {
+    let (mut phase, reused, _puller) = {
         let mut jobs = state.jobs.lock().await;
         let Jobs {
             running,
@@ -242,27 +297,39 @@ async fn work(config: Config, state: &State, model: ModelName, run: bool) -> Res
             backend,
         } = &mut *jobs;
         let slot = if run { running } else { pulling };
-        if slot.as_ref().is_some_and(|job| job.task.is_finished())
-            && let Some(previous) = slot.take()
+        // Upgrading is atomic with the last client dropping its guard. A new
+        // pull must never attach to a worker that has begun cancelling.
+        let puller = slot.as_ref().and_then(|job| job.pullers.upgrade());
+        if let Some(previous) = slot
+            && (previous.task.is_finished() || (!run && puller.is_none()))
         {
-            let _ = previous.task.await;
+            let _ = (&mut previous.task).await;
+            *slot = None;
         }
         if let Some(job) = slot.as_ref() {
             anyhow::ensure!(
                 job.model == model,
-                "Cook is already {} {}. Use `cook down {}` before {} {model}",
+                "already {} \"{}\". Run 'cook down {}' first",
                 if run { "serving" } else { "pulling" },
                 job.model,
                 job.model,
-                if run { "loading" } else { "pulling" },
             );
-            job.phase.clone()
+            (
+                job.phase.clone(),
+                matches!(*job.phase.borrow(), Phase::Ready { .. }),
+                puller,
+            )
         } else {
             let recipe = Recipe::load(&config.home, &model)?;
             let source = recipe.model.id.clone();
             let revision = recipe.model.revision.clone();
             let cancel = CancellationToken::new();
-            let (sender, receiver) = watch::channel(Phase::Starting);
+            let puller = (!run).then(|| Arc::new(cancel.clone().drop_guard()));
+            let (sender, receiver) = watch::channel(if run {
+                Phase::Preparing
+            } else {
+                Phase::Downloading(None)
+            });
             let worker_cancel = cancel.clone();
             let worker_config = config.clone();
             let backend = backend.clone();
@@ -270,29 +337,28 @@ async fn work(config: Config, state: &State, model: ModelName, run: bool) -> Res
             let task = tokio::spawn(async move {
                 let result = if run {
                     model::run(
-                        worker_config,
+                        &worker_config,
                         &recipe,
-                        worker_cancel,
+                        &worker_cancel,
                         &sender,
                         &backend,
                         &history,
                     )
                     .await
                 } else {
-                    pull(&worker_config, &recipe, &worker_cancel, &history).await
+                    pull(&worker_config, &recipe, &worker_cancel, &history, &sender).await
                 };
-                match result {
-                    Ok(()) if !run => {
-                        sender.send_replace(Phase::Ready);
-                    }
-                    Ok(()) => {
-                        sender
-                            .send_replace(Phase::Finished(format!("{} was stopped", recipe.name)));
+                let outcome = match result {
+                    Ok(()) if !run => return,
+                    Ok(()) => format!("{} was stopped", recipe.name),
+                    Err(_) if worker_cancel.is_cancelled() => {
+                        format!("{} was stopped", recipe.name)
                     }
                     Err(error) => {
-                        sender.send_replace(Phase::Finished(format!("{error:#}")));
+                        worker_failure(&worker_config, &recipe.name, run, &sender.borrow(), error)
                     }
-                }
+                };
+                sender.send_replace(Phase::Finished(outcome));
             });
             *slot = Some(Instance {
                 model: model.clone(),
@@ -301,30 +367,92 @@ async fn work(config: Config, state: &State, model: ModelName, run: bool) -> Res
                 cancel,
                 task,
                 phase: receiver.clone(),
+                pullers: puller.as_ref().map(Arc::downgrade).unwrap_or_default(),
             });
-            receiver
+            (receiver, false, puller)
         }
     };
     loop {
-        let current = phase.borrow().clone();
-        match current {
-            Phase::Ready => {
+        let current = phase.borrow_and_update().clone();
+        let transferring = matches!(&current, Phase::Downloading(Some(file))
+            if file.position.is_some() || file.bytes > 0);
+        let progress = match current {
+            Phase::Ready { cached } => {
                 if run {
                     state.history.used(model.as_str())?;
+                    let state = if reused { "already running" } else { "ready" };
+                    return Ok(format!("{model} is {state} at {}/v1", config.endpoint()));
                 }
-                return Ok(if run {
-                    format!("{model} is ready at {}/v1", config.endpoint())
+                return Ok(if cached {
+                    format!("{model} is already downloaded")
                 } else {
-                    format!("Pulled {model}; model files are cached locally")
+                    String::new()
                 });
             }
-            Phase::Finished(error) => {
-                anyhow::bail!("{error}; see {}", config.log(&model).display())
+            Phase::Finished(error) => anyhow::bail!("{error}"),
+            Phase::Preparing => "Preparing vllm-metal...".to_owned(),
+            Phase::Loading => format!("Loading {model}..."),
+            Phase::Downloading(None) => format!("Checking {model}..."),
+            Phase::Downloading(Some(transfer)) => transfer.message(&model),
+        };
+        if let Some(write) = display.as_mut() {
+            // Suppress short-lived steps, notably cache checks.
+            if !transferring {
+                tokio::select! {
+                    result = phase.changed() => {
+                        result.context("Model worker exited")?;
+                        continue;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
             }
-            Phase::Starting => {}
+            let mut line = serde_json::to_vec(&serde_json::json!({"progress": progress}))?;
+            line.push(b'\n');
+            write.write_all(&line).await?;
         }
         phase.changed().await.context("Model worker exited")?;
     }
+}
+
+// Record the failure in the worker exactly once, even if several clients are
+// waiting on the same job or the engine exits after all clients have returned.
+fn worker_failure(
+    config: &Config,
+    name: &ModelName,
+    run: bool,
+    phase: &Phase,
+    error: anyhow::Error,
+) -> String {
+    let exit = error.downcast_ref::<model::ProcessExit>();
+    let code = match phase {
+        _ if matches!(exit, Some(model::ProcessExit::Engine(_))) => "engine_exited",
+        Phase::Preparing => "runtime_setup_failed",
+        Phase::Downloading(_) => "download_failed",
+        _ => "engine_failed",
+    };
+    let mut event = Event::error(if run { "up" } else { "pull" }, code)
+        .for_model(name)
+        .cause(&error);
+    if let Some(model::ProcessExit::Engine(status) | model::ProcessExit::Setup(status)) = exit {
+        event.exit_code = status.code();
+    }
+    let path = event.record(&config.home).or_else(|| {
+        let log = config.log(name);
+        log.is_file().then_some(log)
+    });
+    let verb = if run { "load" } else { "download" };
+    let mut message = format!("failed to {verb} \"{name}\". {error:#}");
+    if let Some(path) = path {
+        let path = std::env::var_os("HOME")
+            .and_then(|home| {
+                path.strip_prefix(home)
+                    .ok()
+                    .map(|suffix| std::path::Path::new("~").join(suffix))
+            })
+            .unwrap_or(path);
+        message.push_str(&format!("\nSee {}", path.display()));
+    }
+    message
 }
 
 async fn pull(
@@ -332,13 +460,16 @@ async fn pull(
     recipe: &Recipe,
     cancel: &CancellationToken,
     history: &History,
+    phase: &watch::Sender<Phase>,
 ) -> Result<()> {
     let log = config.log(&recipe.name);
     tokio::select! {
+        biased;
         _ = cancel.cancelled() => anyhow::bail!("Model download cancelled"),
-        result = timeout(Duration::from_secs(recipe.server.startup_timeout_secs), artifacts::acquire(recipe, &config.home, &log)) => {
+        result = timeout(Duration::from_secs(recipe.server.startup_timeout_secs), artifacts::acquire(recipe, &config.home, &log, phase)) => {
             let snapshot = result.context("Model download timed out")??;
-            history.pulled(recipe, &snapshot)?;
+            history.pulled(recipe, &snapshot.path)?;
+            phase.send_replace(Phase::Ready {cached:snapshot.cached});
             Ok(())
         },
     }

@@ -181,6 +181,21 @@ the shared Hugging Face cache, even if another app has already downloaded
 the same revision. Two Cook recipes that use the same repository and
 revision share one snapshot. Cook uses download credentials such as
 `HF_TOKEN` only during acquisition and logs progress in `<model>.log`.
+In a terminal, `pull` and `up` show the current file and its position, such
+as `[2/8] tokenizer.json`. Cook uses the pinned revision's file list
+to count missing files. On a retry, the count excludes completed files.
+If the list is unavailable, Cook checks optional files individually and
+shows the count once it knows which weights to fetch. The byte count and
+transfer rate are per file. Cook shows the file size and percentage when
+the server supplies a content length.
+
+Multiple `cook pull` clients for the same model share one download. Each
+terminal shows the current progress, even if it joined partway through.
+Ctrl+C exits that client with status 130. The download continues while any
+pull client remains connected, including a client with redirected output.
+When the last one disconnects, Cook cancels the transfer and deletes the
+partial file. A separate `cook up` continues independently. Use
+`cook down <model>` to stop both operations for everyone.
 
 Downloads go through temporary files and are renamed only after completion.
 A `complete.json` manifest records model identity, revision, filenames, and
@@ -208,11 +223,13 @@ Cook automatically stops the named model and cancels any load or download
 in progress for it. This interrupts active inference requests for that
 model and leaves the Cook server running.
 
-Cook deletes the model's catalog entry and log. When no other Cook model
-or active job uses the revision, Cook also deletes the entire snapshot,
+Cook deletes the model's catalog entry, `<model>.log` and `logs/<model>.jsonl`.
+When no other Cook model or active job uses the revision, Cook deletes the snapshot,
 including the weights, tokenizer, download files and private Hugging Face
 directory. Recipes, Python runtimes and other apps' caches stay in place.
-You can run `cook pull lfm3` or `cook up lfm3` to get the model again.
+Removal normally prints nothing. Cook reports when another model or job
+still needs the files. You can run `cook pull lfm3` or `cook up lfm3` to get
+the model again.
 
 Removal works with the server running or stopped. An unknown model name
 returns an error. When the server is running, the CLI sends the request
@@ -247,7 +264,7 @@ ignores it.
 size, quantization, serving context, engine, status (`loaded` or `stopped`), and
 last use. Unknown values appear as `-`; a model with no recorded use shows
 `never`. A stopped model is not running; its downloaded files remain on disk.
-An empty catalog prints only the column headings.
+An empty catalog suggests `cook pull lfm3`. In JSON mode it returns `[]`.
 
 The table adapts to stdout's terminal width. Narrow views hide engine, last use,
 context, and quantization first, keeping name, size, and status where space allows.

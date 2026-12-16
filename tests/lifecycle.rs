@@ -133,7 +133,7 @@ impl Fixture {
                         // A parallel test can claim the port between bind and spawn.
                         let error = fs::read_to_string(&log).unwrap();
                         assert!(
-                            error.contains("Address already in use"),
+                            error.contains("is in use"),
                             "Controller failed to start: {error}"
                         );
                         continue 'bind;
@@ -196,6 +196,45 @@ impl Fixture {
         self.home
             .path()
             .join("models/LiquidAI/LFM3-1.7B-MLX-4bit/91f34088d6946482cbcae11b85d4657093618c34")
+    }
+
+    fn add_small_recipe(&self) {
+        let mut recipe: toml::Value =
+            toml::from_str(include_str!("../cookbooks/models/lfm3.toml")).unwrap();
+        recipe["model"]["id"] = "test/another-checkpoint".into();
+        recipe["model"]["revision"] = "b".repeat(40).into();
+        fs::write(
+            self.home.path().join("cookbooks/models/small.toml"),
+            toml::to_string(&recipe).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn block_download(&self) -> fs::File {
+        let lock = fs::File::create(self.cached_snapshot().join("download.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        lock.set_permissions(fs::Permissions::from_mode(0o644))
+            .unwrap();
+        lock
+    }
+
+    async fn watch_pull(&self) -> tokio::io::Lines<tokio::io::BufReader<tokio::net::UnixStream>> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut stream = tokio::net::UnixStream::connect(self.home.path().join("control.sock"))
+            .await
+            .unwrap();
+        stream
+            .write_all(b"{\"model\":{\"model\":\"lfm3\",\"action\":\"pull\",\"progress\":true}}\n")
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let first = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, r#"{"progress":"Checking lfm3..."}"#);
+        lines
     }
 
     async fn finish(mut self) {
@@ -557,7 +596,7 @@ async fn up_generates_once_from_argument_or_stdin_and_reuses_the_loaded_model() 
         String::from_utf8(first.stdout).unwrap(),
         format!("reply: {prompt}\n")
     );
-    assert!(String::from_utf8_lossy(&first.stderr).contains("lfm3 is ready"));
+    assert!(first.stderr.is_empty());
     let engine = pid(&fixture.home.path().join("engine.pid"));
     assert!(alive(engine));
 
@@ -573,7 +612,7 @@ async fn up_generates_once_from_argument_or_stdin_and_reuses_the_loaded_model() 
         .stdin
         .take()
         .unwrap()
-        .write_all(b"Second prompt\n")
+        .write_all(b"Second prompt.\n")
         .await
         .unwrap();
     let second = timeout(Duration::from_secs(20), second.wait_with_output())
@@ -585,7 +624,7 @@ async fn up_generates_once_from_argument_or_stdin_and_reuses_the_loaded_model() 
         "{}",
         String::from_utf8_lossy(&second.stderr)
     );
-    assert_eq!(second.stdout, b"reply: Second prompt\n");
+    assert_eq!(second.stdout, b"reply: Second prompt.\n");
     assert_eq!(
         fs::read_to_string(fixture.home.path().join("launches")).unwrap(),
         "start\n"
@@ -600,7 +639,7 @@ async fn up_generates_once_from_argument_or_stdin_and_reuses_the_loaded_model() 
             .filter(|request: &serde_json::Value| request["path"] == "/v1/chat/completions")
             .collect();
     assert_eq!(requests.len(), 2);
-    for (request, prompt) in requests.iter().zip([prompt, "Second prompt\n"]) {
+    for (request, prompt) in requests.iter().zip([prompt, "Second prompt.\n"]) {
         assert_eq!(request["method"], "POST");
         let body: serde_json::Value =
             serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
@@ -619,15 +658,7 @@ async fn up_generates_once_from_argument_or_stdin_and_reuses_the_loaded_model() 
 async fn selected_recipe_controls_the_engine_request_logs_and_catalog() {
     let fixture = Fixture::new().await;
     let home = fixture.home.path();
-    let mut recipe: toml::Value =
-        toml::from_str(include_str!("../cookbooks/models/lfm3.toml")).unwrap();
-    recipe["model"]["id"] = "test/another-checkpoint".into();
-    recipe["model"]["revision"] = "b".repeat(40).into();
-    fs::write(
-        home.join("cookbooks/models/small.toml"),
-        toml::to_string(&recipe).unwrap(),
-    )
-    .unwrap();
+    fixture.add_small_recipe();
 
     let pulled = fixture
         .server_command("pull")
@@ -640,7 +671,7 @@ async fn selected_recipe_controls_the_engine_request_logs_and_catalog() {
         "{}",
         String::from_utf8_lossy(&pulled.stderr)
     );
-    assert!(String::from_utf8_lossy(&pulled.stdout).contains("Pulled small"));
+    assert!(pulled.stdout.is_empty() && pulled.stderr.is_empty());
     assert!(home.join("small.log").exists());
     assert!(!home.join("lfm3.log").exists());
     assert!(!home.join("runtimes").exists());
@@ -797,9 +828,9 @@ async fn up_rejects_blank_prompts_and_missing_stdin_before_loading() {
         .await
         .unwrap()
         .unwrap();
-        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("prompt"));
+        assert_eq!(output.stderr, b"a non-empty prompt is required\n");
     }
     // Explicit stdin must not open an interactive session.
     let (mut master, mut slave) = (-1, -1);
@@ -826,7 +857,10 @@ async fn up_rejects_blank_prompts_and_missing_stdin_before_loading() {
     .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Pipe a prompt"));
+    assert_eq!(
+        output.stderr,
+        b"pipe a prompt to 'cook up <model> -' or pass the prompt as an argument\n"
+    );
     let thinking = fixture
         .command("up")
         .args(["--thinking", "false"])
@@ -851,7 +885,7 @@ async fn prompted_up_reports_startup_and_inference_errors_only_on_stderr() {
     let failed = fixture.command("up").arg("hello").output().await.unwrap();
     assert!(!failed.status.success());
     assert!(failed.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("Inference server exited"));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("The engine exited unexpectedly"));
     fs::remove_file(fixture.home.path().join("fail")).unwrap();
 
     for (status, body, expected) in [
@@ -860,7 +894,7 @@ async fn prompted_up_reports_startup_and_inference_errors_only_on_stderr() {
             r#"{"error":{"message":"native problem"}}"#,
             "native problem",
         ),
-        (200, "not json", "Invalid text response"),
+        (200, "not json", "invalid text response"),
         (200, r#"{"choices":[]}"#, "contains no text"),
         (
             200,
@@ -878,6 +912,13 @@ async fn prompted_up_reports_startup_and_inference_errors_only_on_stderr() {
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+    let diagnostics =
+        fs::read_to_string(fixture.home.path().join("logs/controller.jsonl")).unwrap();
+    assert_eq!(diagnostics.lines().count(), 3);
+    for line in diagnostics.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["code"], "invalid_inference_response");
     }
     fixture.finish().await;
 }
@@ -923,7 +964,14 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     fs::write(&recipe, "invalid recipe").unwrap();
     let started = fixture.server_command("start").output().await.unwrap();
     assert!(started.status.success());
-    assert!(String::from_utf8_lossy(&started.stdout).contains("Cook is running"));
+    assert!(started.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(started.stderr.clone()).unwrap(),
+        format!(
+            "Cook is already running at http://127.0.0.1:{}\n",
+            fixture.port
+        )
+    );
     assert!(!String::from_utf8_lossy(&started.stderr).contains("API key"));
     assert!(!fixture.home.path().join("api-key").exists());
     assert!(!fixture.home.path().join("runtimes").exists());
@@ -970,7 +1018,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
         "{}",
         String::from_utf8_lossy(&pulled.stderr)
     );
-    assert!(String::from_utf8_lossy(&pulled.stdout).contains("Pulled lfm3"));
+    assert!(pulled.stdout.is_empty() && pulled.stderr.is_empty());
     assert!(!fixture.home.path().join("runtimes").exists());
     assert!(!fixture.home.path().join("syncs").exists());
     assert!(!fixture.home.path().join("launches").exists());
@@ -1184,6 +1232,324 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
 }
 
 #[tokio::test]
+async fn routine_changes_are_silent_and_notices_use_stderr() {
+    let mut fixture = Fixture::new().await;
+    let quiet = |out: Output| {
+        assert!(
+            out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+            "{out:?}"
+        );
+    };
+    quiet(fixture.run("pull").await);
+    let cached = fixture.run("pull").await;
+    assert!(cached.status.success() && cached.stdout.is_empty());
+    assert_eq!(cached.stderr, b"lfm3 is already downloaded\n");
+    let ready = fixture.run("up").await;
+    assert!(ready.stderr.is_empty());
+    assert_eq!(
+        ready.stdout,
+        format!("lfm3 is ready at http://127.0.0.1:{}/v1\n", fixture.port).as_bytes()
+    );
+    let reused = fixture
+        .command("serve")
+        .args(["--ttl", "1h"])
+        .output()
+        .await
+        .unwrap();
+    assert!(reused.status.success() && reused.stderr.is_empty());
+    assert_eq!(
+        reused.stdout,
+        format!(
+            "lfm3 is already running at http://127.0.0.1:{}/v1\n",
+            fixture.port
+        )
+        .as_bytes()
+    );
+    quiet(fixture.run("down").await);
+    let down = fixture.run("down").await;
+    assert!(down.status.success() && down.stdout.is_empty());
+    assert_eq!(down.stderr, b"lfm3 is already stopped\n");
+    quiet(fixture.run("rm").await);
+    quiet(fixture.server_command("stop").output().await.unwrap());
+    assert!(fixture.controller.wait().await.unwrap().success());
+    let stopped = fixture.server_command("stop").output().await.unwrap();
+    assert!(stopped.status.success() && stopped.stdout.is_empty());
+    assert_eq!(stopped.stderr, b"Cook is already stopped\n");
+    let down = fixture.run("down").await;
+    assert!(down.status.success() && down.stdout.is_empty());
+    assert_eq!(down.stderr, b"lfm3 is already stopped\n");
+    quiet(fixture.server_command("start").output().await.unwrap());
+    quiet(
+        fixture
+            .server_command("start")
+            .args(["--ttl", "1h"])
+            .output()
+            .await
+            .unwrap(),
+    );
+    quiet(fixture.server_command("stop").output().await.unwrap());
+}
+
+#[tokio::test]
+async fn model_name_suggestions_never_execute_the_suggested_command() {
+    let mut fixture = Fixture::new().await;
+    assert!(fixture.run("up").await.status.success());
+    for action in ["pull", "up", "down", "remove", "rm"] {
+        let out = fixture
+            .server_command(action)
+            .arg("lmf3")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Did you mean \"lfm3\"?"));
+    }
+    assert!(alive(pid(&fixture.home.path().join("engine.pid"))));
+    assert!(
+        fixture
+            .server_command("stop")
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(fixture.controller.wait().await.unwrap().success());
+    let out = fixture.remove("lmf3").await;
+    assert_eq!(
+        out.stderr,
+        b"model \"lmf3\" not found. Did you mean \"lfm3\"?\n"
+    );
+    assert!(
+        fixture
+            .cached_snapshot()
+            .join("model.safetensors")
+            .is_file()
+    );
+    assert!(!fixture.home.path().join("logs/lmf3.jsonl").exists());
+}
+
+#[tokio::test]
+async fn interactive_progress_is_cleared_before_the_answer() {
+    use std::io::Read;
+    let fixture = Fixture::new().await;
+    let (mut master, mut slave) = (-1, -1);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let mut terminal = unsafe { fs::File::from_raw_fd(master) };
+    let tty = unsafe { fs::File::from_raw_fd(slave) };
+    let mut child = fixture
+        .command("up")
+        .arg("test")
+        .env("TERM", "xterm")
+        .stdout(tty.try_clone().unwrap())
+        .stderr(tty.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    assert!(
+        timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    // Darwin discards pending output when the last slave descriptor closes.
+    // Leave our slave open and drain what the completed process wrote.
+    assert_eq!(
+        unsafe { libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK) },
+        0
+    );
+    let mut bytes = Vec::new();
+    if let Err(error) = terminal.read_to_end(&mut bytes) {
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("Loading lfm3..."), "{text:?}");
+    assert!(
+        text.trim_end().ends_with("\r\x1b[2Kreply: test"),
+        "{text:?}"
+    );
+    assert!(!text.contains("is ready") && !text.contains("Logs:"));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn clients_waiting_on_one_worker_share_one_failure_record() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    fs::write(home.join("not-ready"), "").unwrap();
+    let first = fixture
+        .command("up")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(|| home.join("engine.pid").is_file()).await;
+    // A second client seeing the loading phase confirms that both clients
+    // are waiting on the same engine before we stop the fixture.
+    let mut stream = tokio::net::UnixStream::connect(home.join("control.sock"))
+        .await
+        .unwrap();
+    stream.write_all(b"{\"model\":{\"model\":\"lfm3\",\"action\":{\"load\":{\"ttl\":null}},\"progress\":true}}\n").await.unwrap();
+    let mut lines = BufReader::new(stream).lines();
+    let progress = timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(progress.contains("Loading lfm3..."), "{progress}");
+    unsafe {
+        libc::kill(pid(&home.join("engine.pid")), libc::SIGTERM);
+    }
+    assert!(!first.wait_with_output().await.unwrap().status.success());
+    let result = lines.next_line().await.unwrap().unwrap();
+    assert!(result.contains("exited unexpectedly"), "{result}");
+    let events = fs::read_to_string(home.join("logs/lfm3.jsonl")).unwrap();
+    assert_eq!(events.lines().count(), 1);
+    assert!(events.contains("engine_exited"));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn structured_errors_are_private_and_removed_alongside_raw_logs() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    let path = home.join("logs/lfm3.jsonl");
+    fs::write(home.join("fail"), "").unwrap();
+    let out = fixture
+        .command("up")
+        .arg("private prompt")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "failed to load \"lfm3\". The engine exited unexpectedly\nSee {}\n",
+            path.display()
+        )
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(home.join("logs"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    fs::remove_file(home.join("fail")).unwrap();
+    fs::write(
+        home.join("completion-body"),
+        r#"{"error":{"message":"private response"}}"#,
+    )
+    .unwrap();
+    fs::write(home.join("completion-status"), "500").unwrap();
+    let out = fixture
+        .command("up")
+        .arg("private prompt")
+        .output()
+        .await
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let text = fs::read_to_string(&path).unwrap();
+    for secret in [
+        "private prompt",
+        "private response",
+        "download-only-test-token",
+        "Bearer ",
+        "authorization",
+    ] {
+        assert!(!text.contains(secret));
+    }
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    let first = &events[0];
+    assert_eq!(first["level"], "error");
+    assert_eq!(first["code"], "engine_exited");
+    assert_eq!(first["command"], "up");
+    assert_eq!(first["exit_code"], 42);
+    assert_eq!(first["engine"], "vllm-metal");
+    assert_eq!(first["model"], "lfm3");
+    assert!(first["timestamp"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(events[1]["code"], "inference_failed");
+    assert_eq!(events[1]["http_status"], 500);
+    assert!(fixture.run("remove").await.status.success());
+    assert!(!path.exists() && !home.join("lfm3.log").exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn unavailable_json_log_preserves_the_engine_failure_and_raw_log() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    fs::write(home.join("logs"), "occupied").unwrap();
+    fs::write(home.join("fail"), "").unwrap();
+    let output = fixture.run("up").await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("The engine exited unexpectedly"));
+    assert!(error.contains(&home.join("lfm3.log").display().to_string()));
+    assert_eq!(fs::read_to_string(home.join("logs")).unwrap(), "occupied");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn controller_startup_errors_reach_the_terminal_and_controller_log() {
+    let fixture = Fixture::new().await;
+    let other = tempfile::tempdir_in("/tmp").unwrap();
+    fs::write(
+        other.path().join("controller.log"),
+        "previous startup failed\n",
+    )
+    .unwrap();
+    let output = fixture
+        .server_command("start")
+        .env("COOK_HOME", other.path())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!(
+            "port {} is in use. Set COOK_PORT to use a different port\n",
+            fixture.port
+        )
+    );
+    let entry: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(other.path().join("logs/controller.jsonl")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(entry["code"], "port_in_use");
+    assert_eq!(entry["command"], "start");
+    assert!(entry.get("model").is_none());
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn remove_stops_only_the_named_model_and_keeps_shared_files_until_last_use() {
     let fixture = Fixture::new().await;
     let home = fixture.home.path();
@@ -1213,7 +1579,11 @@ async fn remove_stops_only_the_named_model_and_keeps_shared_files_until_last_use
         "{}",
         String::from_utf8_lossy(&removed.stderr)
     );
-    assert!(String::from_utf8_lossy(&removed.stdout).contains("Removed shared"));
+    assert!(removed.stdout.is_empty());
+    assert_eq!(
+        removed.stderr,
+        b"Removed shared. Kept model files shared with other models\n"
+    );
     assert!(alive(engine));
     assert!(metadata.is_file() && home.join("lfm3.log").is_file());
     assert!(!home.join("shared.log").exists());
@@ -1262,7 +1632,10 @@ async fn remove_stops_only_the_named_model_and_keeps_shared_files_until_last_use
     assert_eq!(fs::read_to_string(home.join("models.json")).unwrap(), "[]");
     let absent = fixture.remove("lfm3").await;
     assert!(!absent.status.success());
-    assert!(String::from_utf8_lossy(&absent.stderr).contains("lfm3 not found"));
+    assert_eq!(
+        absent.stderr,
+        b"model \"lfm3\" not found. Run 'cook models' to list local models\n"
+    );
     Fixture::seed_snapshot(&snapshot);
     assert!(fixture.run("pull").await.status.success());
     assert!(snapshot.join("model.safetensors").is_file());
@@ -1355,6 +1728,94 @@ async fn remove_cancels_an_initial_load_before_registration() {
 }
 
 #[tokio::test]
+async fn pull_clients_share_progress_and_finish_after_the_first_client_leaves() {
+    let fixture = Fixture::new().await;
+    let lock = fixture.block_download();
+    let first = fixture.watch_pull().await;
+    let mut second = fixture.watch_pull().await;
+    drop(first);
+    let mut late = fixture.watch_pull().await;
+    drop(lock);
+
+    for client in [&mut second, &mut late] {
+        let reply = timeout(Duration::from_secs(5), client.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, r#"{"ok":true,"message":""}"#);
+    }
+    let log = fs::read_to_string(fixture.home.path().join("lfm3.log")).unwrap();
+    assert_eq!(log.matches("Preparing model").count(), 1);
+    assert!(!log.contains("Using cached model snapshot"));
+    assert!(!fixture.home.path().join("logs/controller.jsonl").exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn last_disconnected_puller_cancels_even_without_progress_updates() {
+    let fixture = Fixture::new().await;
+    fixture.add_small_recipe();
+    let lock = fixture.block_download();
+    let quiet = fixture
+        .command("pull")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The worker tightens the lock's permissions before waiting for it.
+    wait_for(|| lock.metadata().unwrap().permissions().mode() & 0o777 == 0o600).await;
+    let mut other = fixture.watch_pull().await;
+    assert_eq!(
+        unsafe { libc::kill(quiet.id().unwrap() as i32, libc::SIGINT) },
+        0
+    );
+    let out = timeout(Duration::from_secs(5), quiet.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+
+    // The second client still owns the download. A different model must wait.
+    let busy = fixture
+        .server_command("pull")
+        .arg("small")
+        .output()
+        .await
+        .unwrap();
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("already pulling"));
+
+    // EOF must release the last subscription even while the worker is blocked.
+    other.get_mut().get_mut().shutdown().await.unwrap();
+    assert!(
+        timeout(Duration::from_secs(5), other.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    let next = fixture
+        .server_command("pull")
+        .arg("small")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    drop(lock);
+    assert!(!fixture.cached_snapshot().join("complete.json").exists());
+    assert!(!fixture.home.path().join("logs/lfm3.jsonl").exists());
+    assert!(!fixture.home.path().join("logs/controller.jsonl").exists());
+    assert!(fixture.run("pull").await.status.success());
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn remove_cancels_a_pending_pull_and_preserves_the_other_models_snapshot() {
     let fixture = Fixture::new().await;
     let home = fixture.home.path();
@@ -1368,10 +1829,7 @@ async fn remove_cancels_a_pending_pull_and_preserves_the_other_models_snapshot()
     // Hold the snapshot lock. Cook tightens permissions when it opens the
     // lock file, so we know the second pull is waiting before removing it.
     let snapshot = fixture.cached_snapshot();
-    let lock = fs::File::open(snapshot.join("download.lock")).unwrap();
-    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
-    lock.set_permissions(fs::Permissions::from_mode(0o644))
-        .unwrap();
+    let lock = fixture.block_download();
     let pulling = fixture
         .server_command("pull")
         .arg("shared")
@@ -1479,8 +1937,8 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
     let listing = command().output().await.unwrap();
     assert!(listing.status.success());
     assert_eq!(
-        String::from_utf8(listing.stdout).unwrap().lines().count(),
-        1
+        listing.stdout,
+        b"No local models. Run 'cook pull lfm3' to download one\n"
     );
     let catalog = serde_json::json!([
         {"name":"recent","size_bytes":991059565,"context_length":8192,"quantization":{"bits":4},"engine":"vllm-metal"},
@@ -1681,7 +2139,7 @@ async fn failed_start_can_retry_and_down_cancels_pending_readiness() {
     fs::write(fixture.home.path().join("fail"), "").unwrap();
     let failed = fixture.run("load").await;
     assert!(!failed.status.success());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("Inference server exited"));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("The engine exited unexpectedly"));
     fs::remove_file(fixture.home.path().join("fail")).unwrap();
     fs::write(fixture.home.path().join("not-ready"), "").unwrap();
     let mut starting = fixture

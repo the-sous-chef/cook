@@ -4,13 +4,15 @@ mod gateway;
 mod history;
 mod inference;
 mod lifetime;
+mod logs;
 mod model;
 mod models;
 mod preflight;
+mod progress;
 mod recipe;
 mod security;
 
-use std::{env, path::PathBuf, process::Stdio, time::Duration};
+use std::{env, os::unix::fs::FileExt, path::PathBuf, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -25,7 +27,7 @@ use lifetime::Ttl;
 use recipe::ModelName;
 
 #[derive(Parser)]
-#[command(version, about = "Run models from cookbooks. Use them anywhere.")]
+#[command(color = clap::ColorChoice::Never, version, about = "Run models from cookbooks. Use them anywhere")]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -46,7 +48,7 @@ enum Action {
         #[arg(long)]
         ttl: Option<Ttl>,
     },
-    /// Stop serving a model immediately
+    /// Stop serving a model and cancel any pulls for it
     Down { model: ModelName },
     /// Download a model
     Pull { model: ModelName },
@@ -137,6 +139,8 @@ pub(crate) enum Request {
     Model {
         model: ModelName,
         action: ModelAction,
+        #[serde(default)]
+        progress: bool,
     },
     Remove {
         model: ModelName,
@@ -163,11 +167,41 @@ pub(crate) struct Response {
     message: String,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Frame {
+    Progress { progress: String },
+    Done(Response),
+}
+
+fn notice(message: &str) {
+    if !message.is_empty() {
+        eprintln!("{message}");
+    }
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
-        eprintln!("cook: {error:#}");
-        std::process::exit(1);
+        let kind = error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind);
+        let mut message = format!("{error:#}");
+        // Keep acronyms and variable names like COOK_HOME intact.
+        if message
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_lowercase)
+            && let Some(first) = message.get_mut(..1)
+        {
+            first.make_ascii_lowercase();
+        }
+        eprintln!("{message}");
+        std::process::exit(if kind == Some(std::io::ErrorKind::InvalidInput) {
+            2
+        } else {
+            1
+        });
     }
 }
 
@@ -179,26 +213,48 @@ async fn run() -> Result<()> {
         Action::Start {
             foreground: true,
             ttl,
-        } => controller::serve(config, ttl.unwrap_or_default()).await,
+        } => controller::serve(config.clone(), ttl.unwrap_or_default())
+            .await
+            .inspect_err(|e| {
+                let code = match e.downcast_ref::<std::io::Error>() {
+                    Some(e) if e.kind() == std::io::ErrorKind::AddrInUse => "port_in_use",
+                    _ => "controller_failed",
+                };
+                logs::Event::error("start", code)
+                    .cause(e)
+                    .record(&config.home);
+            }),
         Action::Start {
             foreground: false,
             ttl,
         } => {
-            let stream = connect_or_launch(&config).await?;
+            let (stream, reused) = connect_or_launch(&config).await?;
             let request = match ttl {
                 Some(_) => Request::Start { ttl },
                 None => Request::Ping,
             };
-            println!("{}", exchange(&config, stream, request).await?);
+            let endpoint = exchange(&config, stream, request).await?;
+            if reused && ttl.is_none() {
+                eprintln!("Cook is already running at {endpoint}");
+            }
             Ok(())
         }
         Action::Remove { model } => models::remove(&config, model).await,
-        Action::Models { json } => models::list(&config, json).await,
+        Action::Models { json } => models::list(&config, json).await.inspect_err(|error| {
+            logs::Event::error("models", "catalog_read_failed")
+                .cause(error)
+                .record(&config.home);
+        }),
         Action::Pull { model } => {
-            println!(
-                "{}",
-                prepare_model(&config, &model, ModelAction::Pull).await?
-            );
+            // Dropping this request closes only our connection and clears
+            // terminal progress. The controller owns the shared download.
+            tokio::select! {
+                result = prepare_model(&config, &model, ModelAction::Pull) => notice(&result?),
+                interrupted = tokio::signal::ctrl_c() => {
+                    interrupted?;
+                    std::process::exit(130);
+                }
+            }
             Ok(())
         }
         Action::Up {
@@ -210,7 +266,6 @@ async fn run() -> Result<()> {
             let prompt = prompt.map(inference::read_prompt).transpose()?;
             let ready = prepare_model(&config, &model, ModelAction::Load { ttl }).await?;
             if let Some(prompt) = prompt {
-                eprintln!("{ready}");
                 inference::generate(&config, model.as_str(), &prompt, thinking, ttl).await
             } else {
                 println!("{ready}");
@@ -218,7 +273,7 @@ async fn run() -> Result<()> {
             }
         }
         Action::Down { model } => stop(&config, Some(model)).await,
-        Action::Search { .. } => bail!("Cookbook search is not available yet"),
+        Action::Search { .. } => bail!("cookbook search is not available yet"),
         Action::Stop => stop(&config, None).await,
     }
 }
@@ -240,7 +295,7 @@ async fn connect_if_running(config: &Config) -> Result<Option<UnixStream>> {
 
 async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
     let Some(stream) = connect_if_running(config).await? else {
-        println!(
+        eprintln!(
             "{} is already stopped",
             model.as_ref().map_or("Cook", ModelName::as_str)
         );
@@ -251,11 +306,12 @@ async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
         Some(model) => Request::Model {
             model,
             action: ModelAction::StopModel,
+            progress: false,
         },
         None => Request::Shutdown,
     };
     let message = exchange(config, stream, request).await?;
-    println!("{message}");
+    notice(&message);
     if shutdown {
         timeout(Duration::from_secs(15), async {
             while config.socket().exists() {
@@ -274,28 +330,25 @@ async fn prepare_model(config: &Config, model: &ModelName, action: ModelAction) 
     if !pull {
         recipe.check_platform()?;
     }
-    eprintln!(
-        "{} {model}; missing files will be downloaded.",
-        if pull { "Pulling" } else { "Loading" }
-    );
-    eprintln!("Logs: {}", config.log(model).display());
-    let stream = connect_or_launch(config).await?;
+    let (stream, _) = connect_or_launch(config).await?;
     exchange(
         config,
         stream,
         Request::Model {
             model: model.clone(),
             action,
+            progress: progress::Line::enabled(),
         },
     )
     .await
 }
 
-async fn connect_or_launch(config: &Config) -> Result<UnixStream> {
+async fn connect_or_launch(config: &Config) -> Result<(UnixStream, bool)> {
     if let Some(stream) = connect_if_running(config).await? {
-        return Ok(stream);
+        return Ok((stream, true));
     }
     let log = security::private_file(&config.home.join("controller.log"), true)?;
+    let offset = log.metadata()?.len();
     let mut command = security::command(env::current_exe()?);
     command
         .args(["start", "--foreground"])
@@ -304,7 +357,7 @@ async fn connect_or_launch(config: &Config) -> Result<UnixStream> {
         .env("COOK_PORT", config.port.to_string())
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log);
+        .stderr(log.try_clone()?);
     // Keep Cook and its models running after the caller's terminal closes.
     unsafe {
         command.pre_exec(|| {
@@ -322,11 +375,20 @@ async fn connect_or_launch(config: &Config) -> Result<UnixStream> {
         if let Ok(stream) = UnixStream::connect(config.socket()).await {
             // Reap a losing concurrent controller if it has already exited.
             let _ = controller.try_wait();
-            return Ok(stream);
+            return Ok((stream, false));
         }
         if let Some(status) = controller.try_wait()?
             && !status.success()
         {
+            // Report startup errors from this launch only. Older log entries
+            // may describe an unrelated failure.
+            let mut bytes = [0; 4096];
+            if let Ok(len) = log.read_at(&mut bytes, offset)
+                && let Ok(text) = std::str::from_utf8(&bytes[..len])
+                && let Some(reason) = text.lines().find(|line| !line.trim().is_empty())
+            {
+                bail!("{reason}");
+            }
             bail!(
                 "Cook server exited with {status}; see {}",
                 config.home.join("controller.log").display()
@@ -350,14 +412,22 @@ async fn send_request(mut stream: UnixStream, request: &impl Serialize) -> Resul
     let mut bytes = serde_json::to_vec(request)?;
     bytes.push(b'\n');
     stream.write_all(&bytes).await?;
-    let mut line = String::new();
-    timeout(
-        Duration::from_secs(1900),
-        BufReader::new(stream).take(64 * 1024).read_line(&mut line),
-    )
+    let mut reader = BufReader::new(stream);
+    let mut display = progress::Line::default();
+    timeout(Duration::from_secs(1900), async {
+        loop {
+            let mut line = String::new();
+            (&mut reader).take(64 * 1024).read_line(&mut line).await?;
+            match serde_json::from_str(&line)
+                .context("controller disconnected. Check controller.log")?
+            {
+                Frame::Progress { progress } => display.show(&progress),
+                Frame::Done(response) => return Ok(response),
+            }
+        }
+    })
     .await
-    .context("Timed out waiting for Cook; check the log and use cook down <model> to cancel")??;
-    serde_json::from_str(&line).context("Controller disconnected; check controller.log")
+    .context("timed out waiting for Cook. Check the log or use 'cook down <model>' to cancel")?
 }
 
 async fn exchange(config: &Config, stream: UnixStream, request: Request) -> Result<String> {
@@ -368,7 +438,7 @@ async fn exchange(config: &Config, stream: UnixStream, request: Request) -> Resu
         && response
             .message
             .starts_with("Invalid control request: unknown variant `model`")
-        && let Request::Model { model, action } = &request
+        && let Request::Model { model, action, .. } = &request
     {
         if model.as_str() != ModelName::LFM3 {
             bail!("The running Cook server only supports LFM3. Run `cook stop`, then retry");

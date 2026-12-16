@@ -3,27 +3,37 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::{
     Config,
     lifetime::{TTL_HEADER, Ttl},
+    logs::Event,
 };
 
 pub(crate) fn read_prompt(mut prompt: String) -> Result<String> {
     if prompt == "-" {
         let mut stdin = io::stdin();
-        ensure!(
-            !stdin.is_terminal(),
-            "Pipe a prompt to cook up <model> - or pass the prompt as an argument"
-        );
+        if stdin.is_terminal() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pipe a prompt to 'cook up <model> -' or pass the prompt as an argument",
+            )
+            .into());
+        }
         prompt.clear();
         stdin
             .read_to_string(&mut prompt)
             .context("Cannot read prompt from stdin as UTF-8")?;
     }
-    ensure!(!prompt.trim().is_empty(), "A non-empty prompt is required");
+    if prompt.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a non-empty prompt is required",
+        )
+        .into());
+    }
     Ok(prompt)
 }
 
@@ -72,12 +82,22 @@ pub(crate) async fn generate(
     let response = request
         .send()
         .await
-        .context("Cannot generate text through the Cook API")?;
+        .context("Cannot generate text through the Cook API")
+        .inspect_err(|error| {
+            Event::error("up", "inference_request_failed")
+                .cause(error)
+                .record(&config.home);
+        })?;
     let status = response.status();
     let bytes = response
         .bytes()
         .await
-        .context("Cannot read inference response")?;
+        .context("Cannot read inference response")
+        .inspect_err(|error| {
+            Event::error("up", "inference_read_failed")
+                .cause(error)
+                .record(&config.home);
+        })?;
     if !status.is_success() {
         let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         let message = error["error"]["message"]
@@ -85,14 +105,9 @@ pub(crate) async fn generate(
             .unwrap_or("Cook API request failed");
         bail!("Inference failed ({status}): {message}");
     }
-    let completion: Completion =
-        serde_json::from_slice(&bytes).context("Invalid text response from the Cook API")?;
-    let text = completion
-        .choices
-        .into_iter()
-        .next()
-        .and_then(|choice| choice.message.content)
-        .context("Inference response contains no text")?;
+    let text = completion_text(&bytes).inspect_err(|_| {
+        Event::error("up", "invalid_inference_response").record(&config.home);
+    })?;
 
     // Buffer the response so errors never publish a partial result to clients.
     let mut stdout = io::stdout().lock();
@@ -102,4 +117,15 @@ pub(crate) async fn generate(
     }
     stdout.flush()?;
     Ok(())
+}
+
+fn completion_text(bytes: &[u8]) -> Result<String> {
+    let completion: Completion =
+        serde_json::from_slice(bytes).context("Invalid text response from the Cook API")?;
+    completion
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|choice| choice.message.content)
+        .context("Inference response contains no text")
 }

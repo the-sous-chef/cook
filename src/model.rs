@@ -1,4 +1,10 @@
-use std::{os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration};
+use std::{
+    fmt,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use tokio::{
@@ -18,10 +24,27 @@ use crate::{
     security,
 };
 
+#[derive(Debug)]
+pub(crate) enum ProcessExit {
+    Engine(ExitStatus),
+    Setup(ExitStatus),
+}
+
+impl fmt::Display for ProcessExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Engine(_) => write!(f, "The engine exited unexpectedly"),
+            Self::Setup(status) => write!(f, "Runtime preparation exited with {status}"),
+        }
+    }
+}
+
+impl std::error::Error for ProcessExit {}
+
 pub(crate) async fn run(
-    config: Config,
+    config: &Config,
     recipe: &Recipe,
-    cancel: CancellationToken,
+    cancel: &CancellationToken,
     phase: &watch::Sender<Phase>,
     backend: &watch::Sender<Option<Backend>>,
     history: &History,
@@ -29,20 +52,22 @@ pub(crate) async fn run(
     recipe.check_platform()?;
     let deadline = Instant::now() + Duration::from_secs(recipe.server.startup_timeout_secs);
     let runtime = recipe.runtime_dir(&config.home);
-    prepare(&config, recipe, &runtime, &cancel, deadline).await?;
+    prepare(config, recipe, &runtime, cancel, deadline).await?;
     preflight::runtime(recipe, &runtime)?;
     let log = config.log(&recipe.name);
     let snapshot = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        result = timeout_at(deadline, artifacts::acquire(recipe, &config.home, &log)) => result.context("Model acquisition timed out")??,
+        result = timeout_at(deadline, artifacts::acquire(recipe, &config.home, &log, phase)) => result.context("Model acquisition timed out")??,
     };
     if cancel.is_cancelled() {
         return Ok(());
     }
+    let snapshot = snapshot.path;
     history.pulled(recipe, &snapshot)?;
+    phase.send_replace(Phase::Loading);
     let socket = EngineSocket::new(&config.engine_socket())?;
     let engine_key = security::random_key()?;
-    let engine = Backend::new(&socket.0, engine_key.clone(), recipe.name.as_str())?;
+    let engine = Backend::new(&socket.0, engine_key.clone(), recipe.name.clone())?;
     // The engine's offline cache follows the snapshot through removal,
     // including after an interrupted run.
     let hf_home = snapshot.join(artifacts::HF_DIRECTORY);
@@ -75,7 +100,10 @@ pub(crate) async fn run(
         tokio::select! {
             _ = cancel.cancelled() => break Ok(()),
             status = process.child.wait() => {
-                break Err(anyhow::anyhow!("Inference server exited: {status:?}"));
+                break Err(match status {
+                    Ok(status) => ProcessExit::Engine(status).into(),
+                    Err(error) => error.into(),
+                });
             }
             _ = tick.tick(), if !ready => {
                 if Instant::now() >= deadline {
@@ -84,7 +112,7 @@ pub(crate) async fn run(
                 if engine.healthy().await {
                     match process.child.try_wait() {
                         Ok(None) => {},
-                        Ok(Some(status)) => break Err(anyhow::anyhow!("Inference server exited with {status}")),
+                        Ok(Some(status)) => break Err(ProcessExit::Engine(status).into()),
                         Err(error) => break Err(error.into()),
                     }
                     if let Err(error) = std::fs::set_permissions(&socket.0, std::fs::Permissions::from_mode(0o600)) {
@@ -92,7 +120,7 @@ pub(crate) async fn run(
                     }
                     ready = true;
                     backend.send_replace(Some(engine.clone()));
-                    phase.send_replace(Phase::Ready);
+                    phase.send_replace(Phase::Ready { cached: false });
                 }
             }
         }
@@ -176,7 +204,7 @@ async fn install_command(
         _ = cancel.cancelled() => Err(anyhow::anyhow!("Startup cancelled")),
         status = timeout_at(deadline, process.child.wait()) => match status {
             Ok(Ok(status)) if status.success() => Ok(()),
-            Ok(Ok(status)) => Err(anyhow::anyhow!("Runtime preparation exited with {status}")),
+            Ok(Ok(status)) => Err(ProcessExit::Setup(status).into()),
             Ok(Err(error)) => Err(error.into()),
             Err(_) => Err(anyhow::anyhow!("Runtime preparation timed out")),
         }

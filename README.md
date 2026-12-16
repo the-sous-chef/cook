@@ -37,8 +37,9 @@ The flag requires a prompt. See [thinking](docs/cookbook.md#thinking) for API us
 - `up` never asks questions, opens a chat session, or keeps conversation history.
 - On success, stdout contains only the generated text, with a final newline
   added if needed. The response is buffered until generation succeeds.
-- Status, log locations, and errors go to stderr. Input, startup, and inference
-  failures return a nonzero exit code and leave stdout empty.
+- A prompt suppresses the readiness message. Errors and notices go to stderr.
+  Input, startup, and inference failures return a nonzero exit code and leave
+  stdout empty.
 - Cook and the model stay running after the command exits, until the idle
   timeout expires. Use `cook down lfm3` to unload the model or `cook stop` to
   stop the server immediately.
@@ -110,13 +111,25 @@ cook rm lfm3        # Stop the model and delete its local files
 cook stop           # Stop Cook and all model work
 ```
 
+Run `cook pull lfm3` in another terminal to follow the same download.
+Ctrl+C disconnects your terminal. When the last pull client leaves, Cook
+cancels the transfer and keeps completed files for the next attempt.
+
 Cook keeps weights and Hugging Face metadata together under `COOK_HOME/models`,
 separate from the Hugging Face cache used by other apps. Stopping Cook keeps
 these files on disk.
 
+Routine changes finish quietly. Cook shows temporary progress in an interactive
+terminal and reports when the requested state already holds. `cook up lfm3`
+prints the endpoint when the model is ready. Use `cook start --foreground`
+to keep the server in the terminal and see where it is listening.
+
 `cook remove lfm3` (or `cook rm lfm3`) stops the model, removes its catalog
-entry and log, and deletes the weights and metadata once no other Cook model
+entry and logs, and deletes the weights and metadata once no other Cook model
 uses them. Recipes and runtimes stay installed.
+
+For troubleshooting, Cook records structured errors
+under `COOK_HOME/logs`. Detailed engine output stays in `COOK_HOME/<model>.log`.
 
 `cook search` is unavailable in this build.
 

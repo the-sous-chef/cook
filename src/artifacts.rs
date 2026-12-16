@@ -14,17 +14,22 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::AsyncWriteExt,
+    sync::watch,
     time::{Instant, sleep},
 };
 
 use crate::{
+    controller::Phase,
     preflight,
+    progress::Transfer,
     recipe::{Model, Recipe},
     security,
 };
 
 pub(crate) const HF_DIRECTORY: &str = ".huggingface";
 
+const REQUIRED: [&str; 2] = ["config.json", "tokenizer.json"];
+const INDEX: &str = "model.safetensors.index.json";
 const OPTIONAL: &[&str] = &[
     "tokenizer_config.json",
     "generation_config.json",
@@ -34,7 +39,7 @@ const OPTIONAL: &[&str] = &[
     "merges.txt",
     "tokenizer.model",
     "chat_template.jinja",
-    "model.safetensors.index.json",
+    INDEX,
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -108,7 +113,18 @@ pub(crate) fn stage_removal(
     Ok(Some((path, staged)))
 }
 
-pub(crate) async fn acquire(recipe: &Recipe, home: &Path, log: &Path) -> Result<PathBuf> {
+pub(crate) struct Snapshot {
+    pub path: PathBuf,
+    pub cached: bool,
+}
+
+pub(crate) async fn acquire(
+    recipe: &Recipe,
+    home: &Path,
+    log: &Path,
+    phase: &watch::Sender<Phase>,
+) -> Result<Snapshot> {
+    phase.send_replace(Phase::Downloading(None));
     let client = reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
@@ -116,7 +132,7 @@ pub(crate) async fn acquire(recipe: &Recipe, home: &Path, log: &Path) -> Result<
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
         .build()?;
-    acquire_with_client(recipe, home, log, &client, "https://huggingface.co").await
+    acquire_with_client(recipe, home, log, &client, "https://huggingface.co", phase).await
 }
 
 async fn acquire_with_client(
@@ -125,7 +141,8 @@ async fn acquire_with_client(
     log: &Path,
     client: &reqwest::Client,
     origin: &str,
-) -> Result<PathBuf> {
+    phase: &watch::Sender<Phase>,
+) -> Result<Snapshot> {
     let mut snapshot = home.join("models");
     security::private_dir(&snapshot)?;
     for component in recipe.model.id.split('/') {
@@ -169,7 +186,10 @@ async fn acquire_with_client(
         if complete {
             validate_complete(&snapshot, &manifest.files)?;
             record(log, "Using cached model snapshot")?;
-            return Ok(snapshot);
+            return Ok(Snapshot {
+                path: snapshot,
+                cached: true,
+            });
         }
         fs::remove_file(&manifest_path)?;
     }
@@ -180,19 +200,19 @@ async fn acquire_with_client(
             recipe.model.id, recipe.model.revision
         ),
     )?;
-    let fetch = Fetch {
+    let mut fetch = Fetch {
         recipe,
         client,
         origin,
         snapshot: &snapshot,
+        phase,
         log,
+        completed: 0,
+        total: None,
     };
     let mut files = Vec::new();
-    for name in ["config.json", "tokenizer.json"] {
-        files.push(fetch.file(name, true).await?.unwrap());
-    }
-    for name in OPTIONAL {
-        if let Some(file) = fetch.file(name, false).await? {
+    for name in fetch.metadata_names().await? {
+        if let Some(file) = fetch.file(name, REQUIRED.contains(&name)).await? {
             files.push(file);
         }
     }
@@ -200,6 +220,7 @@ async fn acquire_with_client(
     // using the index to decide which large weight files to download.
     preflight::model(&snapshot)?;
     let weights = weight_files(&snapshot)?;
+    fetch.total = Some(fetch.completed + fetch.missing_weights(&weights));
     for name in weights {
         files.push(fetch.file(&name, true).await?.unwrap());
     }
@@ -213,7 +234,10 @@ async fn acquire_with_client(
     security::write(&temporary.0, &serde_json::to_string_pretty(&manifest)?)?;
     fs::rename(&temporary.0, &manifest_path)?;
     record(log, "Model snapshot ready for local inference")?;
-    Ok(snapshot)
+    Ok(Snapshot {
+        path: snapshot,
+        cached: false,
+    })
 }
 
 struct Fetch<'a> {
@@ -221,11 +245,107 @@ struct Fetch<'a> {
     client: &'a reqwest::Client,
     origin: &'a str,
     snapshot: &'a Path,
+    phase: &'a watch::Sender<Phase>,
     log: &'a Path,
+    completed: usize,
+    total: Option<usize>,
 }
 
 impl Fetch<'_> {
-    async fn file(&self, name: &str, required: bool) -> Result<Option<Artifact>> {
+    fn request(&self, url: String) -> reqwest::RequestBuilder {
+        let mut request = self.client.get(url);
+        if let Some(token) =
+            env::var_os("HF_TOKEN").or_else(|| env::var_os("HUGGING_FACE_HUB_TOKEN"))
+        {
+            request = request.bearer_auth(token.to_string_lossy());
+        }
+        request
+    }
+
+    async fn inventory(&self) -> Result<BTreeSet<String>> {
+        #[derive(Deserialize)]
+        struct Listing {
+            siblings: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            rfilename: String,
+        }
+
+        let mut response = self
+            .request(format!(
+                "{}/api/models/{}/revision/{}?expand=siblings",
+                self.origin, self.recipe.model.id, self.recipe.model.revision
+            ))
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= 2 * 1024 * 1024,
+                "Model listing is too large"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        let listing: Listing = serde_json::from_slice(&bytes)?;
+        let names: BTreeSet<_> = listing
+            .siblings
+            .into_iter()
+            .map(|entry| entry.rfilename)
+            .filter(|name| safe_name(name) && supported(name))
+            .collect();
+        ensure!(
+            REQUIRED.iter().all(|name| names.contains(*name))
+                && (names.contains(INDEX) || names.contains("model.safetensors")),
+            "Incomplete model listing"
+        );
+        Ok(names)
+    }
+
+    fn missing_weights(&self, weights: &BTreeSet<String>) -> usize {
+        weights
+            .iter()
+            .filter(|name| !self.snapshot.join(name).is_file())
+            .count()
+    }
+
+    async fn metadata_names(&mut self) -> Result<Vec<&'static str>> {
+        let mut names: Vec<_> = REQUIRED
+            .into_iter()
+            .chain(OPTIONAL.iter().copied())
+            .collect();
+        let cached = |name: &str| self.snapshot.join(name).is_file();
+        if names.iter().all(|name| cached(name)) {
+            return Ok(names);
+        }
+        // A listing gives us a count up front. If unavailable, probe each
+        // optional file and start showing the count once we know the weights.
+        let Ok(Ok(listed)) = tokio::time::timeout(Duration::from_secs(5), self.inventory()).await
+        else {
+            return Ok(names);
+        };
+        names.retain(|name| cached(name) || listed.contains(*name));
+        let missing = names.iter().filter(|name| !cached(name)).count();
+        let missing_weights = if listed.contains(INDEX) && !cached(INDEX) {
+            // Repositories may include alternative weights alongside the shards.
+            // Only the index can disambiguate multiple candidates.
+            let mut candidates = listed.iter().filter(|name| name.ends_with(".safetensors"));
+            match (candidates.next(), candidates.next()) {
+                (Some(name), None) => usize::from(!cached(name)),
+                _ => {
+                    self.file(INDEX, true).await?;
+                    self.missing_weights(&weight_files(self.snapshot)?)
+                }
+            }
+        } else {
+            self.missing_weights(&weight_files(self.snapshot)?)
+        };
+        self.total = Some(missing + missing_weights);
+        Ok(names)
+    }
+
+    async fn file(&mut self, name: &str, required: bool) -> Result<Option<Artifact>> {
         ensure!(
             safe_name(name) && supported(name),
             "Unsupported model artifact: {name}"
@@ -240,55 +360,71 @@ impl Fetch<'_> {
             }));
         }
         record(self.log, &format!("Downloading model artifact {name}"))?;
-        let mut request = self.client.get(format!(
+        // Reset the previous file's counters while waiting for this response.
+        let mut transfer = Transfer {
+            filename: name.into(),
+            position: self.total.map(|count| (self.completed + 1, count)),
+            ..Transfer::default()
+        };
+        self.phase
+            .send_replace(Phase::Downloading(Some(transfer.clone())));
+        let request = self.request(format!(
             "{}/{}/resolve/{}/{name}",
             self.origin, self.recipe.model.id, self.recipe.model.revision
         ));
-        if let Some(token) =
-            env::var_os("HF_TOKEN").or_else(|| env::var_os("HUGGING_FACE_HUB_TOKEN"))
-        {
-            request = request.bearer_auth(token.to_string_lossy());
-        }
         let mut response = request
             .send()
             .await
             .with_context(|| format!("Cannot download {name}"))?;
         if response.status() == reqwest::StatusCode::NOT_FOUND && !required {
+            self.total = self.total.map(|count| count - 1);
             return Ok(None);
         }
         response
             .error_for_status_ref()
             .with_context(|| format!("Cannot download required model artifact {name}"))?;
-        let expected = response.content_length();
+        transfer.total = response.content_length();
         let partial = Partial::new(self.snapshot)?;
         let mut output = tokio::fs::File::from_std(security::private_file(&partial.0, false)?);
-        let mut size = 0u64;
-        let mut progress = Instant::now();
+        let start = Instant::now();
+        let mut progress = start;
+        let mut last_log = start;
         while let Some(chunk) = response.chunk().await? {
-            size += chunk.len() as u64;
+            transfer.bytes += chunk.len() as u64;
             let limit = if name.ends_with(".safetensors") {
                 1024 * 1024 * 1024 * 1024u64
             } else {
                 128 * 1024 * 1024
             };
-            ensure!(size <= limit, "Model artifact is too large: {name}");
+            ensure!(
+                transfer.bytes <= limit,
+                "Model artifact is too large: {name}"
+            );
             output.write_all(&chunk).await?;
-            if progress.elapsed() >= Duration::from_secs(5) {
-                record(
-                    self.log,
-                    &format!("Downloading {name}: {} MiB", size / (1024 * 1024)),
-                )?;
+            if progress.elapsed() >= Duration::from_millis(250) {
+                transfer.elapsed = start.elapsed();
+                self.phase
+                    .send_replace(Phase::Downloading(Some(transfer.clone())));
                 progress = Instant::now();
             }
+            if last_log.elapsed() >= Duration::from_secs(5) {
+                record(
+                    self.log,
+                    &format!("Downloading {name}: {} MiB", transfer.bytes / (1024 * 1024)),
+                )?;
+                last_log = Instant::now();
+            }
         }
+        let size = transfer.bytes;
         ensure!(
-            size > 0 && expected.is_none_or(|expected| size == expected),
+            size > 0 && transfer.total.is_none_or(|expected| size == expected),
             "Incomplete model artifact: {name}"
         );
         output.flush().await?;
         output.sync_all().await?;
         drop(output);
         fs::rename(&partial.0, &destination)?;
+        self.completed += 1;
         Ok(Some(Artifact {
             name: name.into(),
             size,
@@ -306,22 +442,26 @@ fn safe_name(name: &str) -> bool {
 }
 
 fn supported(name: &str) -> bool {
-    name == "config.json"
-        || name == "tokenizer.json"
-        || OPTIONAL.contains(&name)
-        || name.ends_with(".safetensors")
+    REQUIRED.contains(&name) || OPTIONAL.contains(&name) || name.ends_with(".safetensors")
 }
 
 fn weight_files(snapshot: &Path) -> Result<BTreeSet<String>> {
-    let index = snapshot.join("model.safetensors.index.json");
+    let index = snapshot.join(INDEX);
     if index.exists() {
-        let metadata: serde_json::Value = serde_json::from_str(&fs::read_to_string(index)?)?;
+        let metadata: serde_json::Value = serde_json::from_str(&preflight::read_text(&index)?)?;
         let map = metadata["weight_map"]
             .as_object()
             .context("Invalid weight map")?;
         ensure!(!map.is_empty(), "Model weight map is empty");
         map.values()
-            .map(|name| Ok(name.as_str().context("Invalid shard name")?.to_owned()))
+            .map(|name| {
+                let name = name.as_str().context("Invalid shard name")?;
+                ensure!(
+                    safe_name(name) && name.ends_with(".safetensors"),
+                    "Invalid shard name"
+                );
+                Ok(name.to_owned())
+            })
             .collect()
     } else {
         Ok(BTreeSet::from(["model.safetensors".into()]))
@@ -330,7 +470,7 @@ fn weight_files(snapshot: &Path) -> Result<BTreeSet<String>> {
 
 fn validate_complete(snapshot: &Path, files: &[Artifact]) -> Result<()> {
     preflight::model(snapshot)?;
-    for name in ["config.json", "tokenizer.json"]
+    for name in REQUIRED
         .into_iter()
         .map(String::from)
         .chain(weight_files(snapshot)?)
@@ -388,6 +528,9 @@ mod tests {
     #[derive(Clone, Default)]
     struct Hub {
         requests: Arc<AtomicUsize>,
+        no_listing: bool,
+        alternative_weights: bool,
+        positions: Option<watch::Receiver<Phase>>,
         fail_weight: Arc<AtomicBool>,
         block_weight: Arc<AtomicBool>,
         weight_started: Arc<AtomicBool>,
@@ -395,6 +538,33 @@ mod tests {
 
     async fn serve(State(hub): State<Hub>, request: Request) -> Response {
         hub.requests.fetch_add(1, Ordering::SeqCst);
+        if request.uri().path().starts_with("/api/models/") {
+            assert_eq!(
+                request.uri().path_and_query().unwrap().as_str(),
+                format!(
+                    "/api/models/cook-tests/download-model/revision/{}?expand=siblings",
+                    "d".repeat(40)
+                )
+            );
+            if hub.no_listing {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let mut files = vec![
+                "README.md",
+                "config.json",
+                "tokenizer.json",
+                INDEX,
+                "model-1.safetensors",
+            ];
+            if hub.alternative_weights {
+                files.push("alternative.safetensors");
+            }
+            let siblings: Vec<_> = files
+                .into_iter()
+                .map(|name| serde_json::json!({"rfilename": name}))
+                .collect();
+            return axum::Json(serde_json::json!({ "siblings": siblings })).into_response();
+        }
         assert!(
             request
                 .uri()
@@ -402,13 +572,28 @@ mod tests {
                 .contains(&format!("/resolve/{}/", "d".repeat(40)))
         );
         let name = request.uri().path().rsplit('/').next().unwrap();
+        if let Some(phase) = &hub.positions {
+            let Phase::Downloading(Some(transfer)) = &*phase.borrow() else {
+                panic!("Expected progress before requesting {name}");
+            };
+            assert_eq!(transfer.filename, name);
+            match (name, hub.alternative_weights) {
+                ("config.json", false) => assert_eq!(transfer.position, Some((1, 4))),
+                ("tokenizer.json", false) => assert_eq!(transfer.position, Some((2, 4))),
+                (INDEX, false) => assert_eq!(transfer.position, Some((3, 4))),
+                ("config.json", true) => assert_eq!(transfer.position, Some((2, 4))),
+                ("tokenizer.json", true) => assert_eq!(transfer.position, Some((3, 4))),
+                _ => {}
+            }
+        }
         match name {
             "config.json" => {
                 r#"{"model_type":"lfm3","architectures":["Lfm3ForCausalLM"]}"#.into_response()
             }
             "tokenizer.json" => "tokenizer bytes".into_response(),
             "model.safetensors.index.json" => {
-                r#"{"weight_map":{"weight":"model-1.safetensors"}}"#.into_response()
+                r#"{"weight_map":{"a":"model-1.safetensors","b":"model-1.safetensors"}}"#
+                    .into_response()
             }
             "model-1.safetensors" => {
                 hub.weight_started.store(true, Ordering::SeqCst);
@@ -440,9 +625,23 @@ mod tests {
 
     #[tokio::test]
     async fn cook_downloads_shards_retries_failures_and_reuses_complete_snapshots_offline() {
+        check_download_and_retry(false).await;
+    }
+
+    #[tokio::test]
+    async fn download_count_excludes_weights_outside_the_index() {
+        check_download_and_retry(true).await;
+    }
+
+    async fn check_download_and_retry(alternative_weights: bool) {
         let home = tempfile::tempdir().unwrap();
         let recipe = recipe(home.path());
-        let hub = Hub::default();
+        let (phase, updates) = watch::channel(Phase::Downloading(None));
+        let hub = Hub {
+            alternative_weights,
+            positions: Some(updates),
+            ..Hub::default()
+        };
         hub.fail_weight.store(true, Ordering::SeqCst);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -459,19 +658,30 @@ mod tests {
             .join("models/cook-tests/download-model")
             .join("d".repeat(40));
         assert!(
-            acquire_with_client(&recipe, home.path(), &log, &client, &origin)
+            acquire_with_client(&recipe, home.path(), &log, &client, &origin, &phase)
                 .await
                 .is_err()
         );
         assert!(!snapshot.join("complete.json").exists());
         assert!(!snapshot.join("model-1.safetensors").exists());
+        let Phase::Downloading(Some(transfer)) = phase.borrow().clone() else {
+            panic!("Expected progress for failed weight");
+        };
+        assert_eq!(transfer.position, Some((4, 4)));
+        assert_eq!(hub.requests.load(Ordering::SeqCst), 5);
         hub.fail_weight.store(false, Ordering::SeqCst);
         assert_eq!(
-            acquire_with_client(&recipe, home.path(), &log, &client, &origin)
+            acquire_with_client(&recipe, home.path(), &log, &client, &origin, &phase)
                 .await
-                .unwrap(),
+                .unwrap()
+                .path,
             snapshot
         );
+        let Phase::Downloading(Some(transfer)) = phase.borrow().clone() else {
+            panic!("Expected progress for retry");
+        };
+        assert_eq!(transfer.position, Some((1, 1)));
+        assert_eq!(hub.requests.load(Ordering::SeqCst), 7);
         assert_eq!(
             fs::read(snapshot.join("model-1.safetensors")).unwrap(),
             vec![42u8; 256 * 1024]
@@ -480,7 +690,7 @@ mod tests {
         assert!(!snapshot.join("model.safetensors").exists());
         let requests = hub.requests.load(Ordering::SeqCst);
         server.abort();
-        acquire_with_client(&recipe, home.path(), &log, &client, &origin)
+        acquire_with_client(&recipe, home.path(), &log, &client, &origin, &phase)
             .await
             .unwrap();
         assert_eq!(hub.requests.load(Ordering::SeqCst), requests);
@@ -497,7 +707,11 @@ mod tests {
     async fn cancelling_acquisition_never_publishes_an_incomplete_snapshot() {
         let home = tempfile::tempdir().unwrap();
         let recipe = recipe(home.path());
-        let hub = Hub::default();
+        let hub = Hub {
+            no_listing: true,
+            ..Hub::default()
+        };
+        let (phase, _) = watch::channel(Phase::Downloading(None));
         hub.block_weight.store(true, Ordering::SeqCst);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -516,11 +730,16 @@ mod tests {
                 &home.path().join("test.log"),
                 &client,
                 &origin,
+                &phase,
             ),
         )
         .await;
         assert!(result.is_err());
         assert!(hub.weight_started.load(Ordering::SeqCst));
+        let Phase::Downloading(Some(transfer)) = phase.borrow().clone() else {
+            panic!("Expected progress after falling back to probing optional files");
+        };
+        assert_eq!(transfer.position, Some((4, 4)));
         let snapshot = home
             .path()
             .join("models/cook-tests/download-model")
@@ -528,6 +747,69 @@ mod tests {
         assert!(!snapshot.join("complete.json").exists());
         assert!(!snapshot.join("model-1.safetensors").exists());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_progress_names_the_file_before_and_during_transfer() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let home = tempfile::tempdir().unwrap();
+        let recipe = recipe(home.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (phase, mut updates) = watch::channel(Phase::Preparing);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = BufReader::new(&mut stream).lines();
+            while headers
+                .next_line()
+                .await
+                .unwrap()
+                .is_some_and(|line| !line.is_empty())
+            {}
+            updates.changed().await.unwrap();
+            let model = crate::ModelName::lfm3();
+            let Phase::Downloading(Some(start)) = updates.borrow().clone() else {
+                panic!("missing filename before the response");
+            };
+            assert_eq!(
+                start.message(&model),
+                "Downloading lfm3  [2/8] tokenizer.json"
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+                .await
+                .unwrap();
+            sleep(Duration::from_millis(300)).await;
+            stream.write_all(b"123456").await.unwrap();
+            updates.changed().await.unwrap();
+            let Phase::Downloading(Some(part)) = updates.borrow().clone() else {
+                panic!("missing download progress");
+            };
+            assert_eq!((part.bytes, part.total), (6, Some(10)));
+            assert!(
+                part.message(&model)
+                    .starts_with("Downloading lfm3  [2/8] tokenizer.json  6 B / 10 B  60%")
+            );
+            stream.write_all(b"7890").await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let log = home.path().join("test.log");
+        let mut fetch = Fetch {
+            recipe: &recipe,
+            client: &client,
+            origin: &origin,
+            snapshot: home.path(),
+            phase: &phase,
+            log: &log,
+            completed: 1,
+            total: Some(8),
+        };
+        tokio::time::timeout(Duration::from_secs(5), fetch.file("tokenizer.json", true))
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -547,12 +829,15 @@ mod tests {
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let log = home.path().join("test.log");
-        let fetch = Fetch {
+        let mut fetch = Fetch {
             recipe: &recipe,
             client: &client,
             origin: &origin,
             snapshot: home.path(),
+            phase: &watch::channel(Phase::Downloading(None)).0,
             log: &log,
+            completed: 0,
+            total: None,
         };
         assert!(fetch.file("model.safetensors", true).await.is_err());
         server.await.unwrap();

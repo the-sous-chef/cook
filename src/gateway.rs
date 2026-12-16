@@ -1,5 +1,5 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -16,14 +16,17 @@ use axum::{
 use tokio::{sync::watch, time::timeout};
 
 use crate::{
+    ModelName,
     history::History,
     lifetime::{Activity, Lifetime, TTL_HEADER},
+    logs::Event,
 };
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct Gateway {
+    home: PathBuf,
     backend: watch::Receiver<Option<Backend>>,
     history: History,
     lifetime: Lifetime,
@@ -33,11 +36,11 @@ pub(crate) struct Gateway {
 pub(crate) struct Backend {
     client: reqwest::Client,
     engine_key: String,
-    model: String,
+    model: ModelName,
 }
 
 impl Backend {
-    pub fn new(socket: &Path, engine_key: String, model: &str) -> Result<Self> {
+    pub fn new(socket: &Path, engine_key: String, model: ModelName) -> Result<Self> {
         let client = reqwest::Client::builder()
             .unix_socket(socket)
             .no_proxy()
@@ -47,7 +50,7 @@ impl Backend {
         Ok(Self {
             client,
             engine_key,
-            model: model.into(),
+            model,
         })
     }
 
@@ -63,14 +66,30 @@ impl Backend {
 
 impl Gateway {
     pub fn new(
+        home: PathBuf,
         backend: watch::Receiver<Option<Backend>>,
         history: History,
         lifetime: Lifetime,
     ) -> Self {
         Self {
+            home,
             backend,
             history,
             lifetime,
+        }
+    }
+
+    fn log_failure(&self, backend: &Backend, code: &'static str, status: Option<StatusCode>) {
+        // Keep the watch guard until the append finishes. A request that
+        // outlives its model must not recreate a log after removal.
+        let active = self.backend.borrow();
+        if active
+            .as_ref()
+            .is_some_and(|current| current.engine_key == backend.engine_key)
+        {
+            let mut event = Event::error("inference", code).for_model(&backend.model);
+            event.http_status = status.map(|s| s.as_u16());
+            event.record(&self.home);
         }
     }
 
@@ -194,6 +213,11 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
     {
         Ok(response) => response,
         Err(_) => {
+            gateway.log_failure(
+                &backend,
+                "engine_unavailable",
+                Some(StatusCode::BAD_GATEWAY),
+            );
             return error(
                 StatusCode::BAD_GATEWAY,
                 "Inference server is unavailable",
@@ -202,9 +226,13 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
         }
     };
     let status = response.status();
+    if status.is_server_error() {
+        gateway.log_failure(&backend, "inference_failed", Some(status));
+    }
     if status.is_success()
-        && let Err(error) = gateway.history.used(&backend.model)
+        && let Err(error) = gateway.history.used(backend.model.as_str())
     {
+        gateway.log_failure(&backend, "catalog_update_failed", None);
         eprintln!("Cannot record model use: {error:#}");
     }
     let mut headers = response.headers().clone();

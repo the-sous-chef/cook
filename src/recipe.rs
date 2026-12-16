@@ -33,6 +33,26 @@ impl ModelName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    // Suggest only an unambiguous close match. Callers still fail the command.
+    pub fn suggestion<'a>(&self, candidates: impl IntoIterator<Item = &'a str>) -> Option<String> {
+        let limit = if self.0.len() >= 8 { 2 } else { 1 };
+        let mut best = limit + 1;
+        let mut found = None;
+        for candidate in candidates {
+            if self.0.len().abs_diff(candidate.len()) > limit {
+                continue;
+            }
+            let distance = strsim::osa_distance(&self.0, candidate);
+            if distance < best {
+                best = distance;
+                found = Some(candidate);
+            } else if distance == best && found != Some(candidate) {
+                found = None;
+            }
+        }
+        found.map(|name| format!("Did you mean \"{name}\"?"))
+    }
 }
 
 impl TryFrom<String> for ModelName {
@@ -271,10 +291,26 @@ impl Recipe {
         let contents = match local_override(home, MODEL_DIR, &filename)? {
             Some(contents) => contents,
             None if name.as_str() == ModelName::LFM3 => LFM3.into(),
-            None => bail!(
-                "No recipe for {name}; expected {}",
-                home.join(MODEL_DIR).join(filename).display()
-            ),
+            None => {
+                let dir = home.join(MODEL_DIR);
+                let mut names = vec![ModelName::lfm3()];
+                if let Ok(files) = std::fs::read_dir(&dir) {
+                    for file in files.flatten() {
+                        if let Some(stem) = file
+                            .file_name()
+                            .to_str()
+                            .and_then(|s| s.strip_suffix(".toml"))
+                            && let Ok(candidate) = stem.parse::<ModelName>()
+                        {
+                            names.push(candidate);
+                        }
+                    }
+                }
+                let hint = name
+                    .suggestion(names.iter().map(ModelName::as_str))
+                    .unwrap_or_else(|| format!("Expected {}", dir.join(filename).display()));
+                bail!("no recipe for \"{name}\". {hint}");
+            }
         };
         let child: ModelRecipe =
             toml::from_str(&contents).with_context(|| format!("Invalid {name}.toml"))?;
