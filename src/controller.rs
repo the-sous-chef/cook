@@ -14,7 +14,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::{Mutex, watch},
     task::{JoinHandle, JoinSet},
-    time::timeout,
+    time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -24,7 +24,7 @@ use crate::{
     history::History,
     lifetime::{Lifetime, Ttl},
     logs::Event,
-    model,
+    model::{self, EngineStage},
     progress::Transfer,
     recipe::Recipe,
     security,
@@ -34,13 +34,14 @@ use crate::{
 pub(crate) enum Phase {
     Preparing,
     Downloading(Option<Transfer>),
-    Loading,
+    Engine(EngineStage),
     Ready { cached: bool },
     Finished(String),
 }
 
 struct Instance {
     model: ModelName,
+    started: Instant,
     source: String,
     revision: String,
     cancel: CancellationToken,
@@ -289,7 +290,7 @@ async fn work(
     run: bool,
     mut display: Option<&mut tokio::net::unix::OwnedWriteHalf>,
 ) -> Result<String> {
-    let (mut phase, reused, _puller) = {
+    let (mut phase, started, reused, _puller) = {
         let mut jobs = state.jobs.lock().await;
         let Jobs {
             running,
@@ -316,6 +317,7 @@ async fn work(
             );
             (
                 job.phase.clone(),
+                job.started,
                 matches!(*job.phase.borrow(), Phase::Ready { .. }),
                 puller,
             )
@@ -334,6 +336,7 @@ async fn work(
             let worker_config = config.clone();
             let backend = backend.clone();
             let history = state.history.clone();
+            let started = Instant::now();
             let task = tokio::spawn(async move {
                 let result = if run {
                     model::run(
@@ -362,6 +365,7 @@ async fn work(
             });
             *slot = Some(Instance {
                 model: model.clone(),
+                started,
                 source,
                 revision,
                 cancel,
@@ -369,14 +373,16 @@ async fn work(
                 phase: receiver.clone(),
                 pullers: puller.as_ref().map(Arc::downgrade).unwrap_or_default(),
             });
-            (receiver, false, puller)
+            (receiver, started, false, puller)
         }
     };
+    let mut refresh = false;
     loop {
         let current = phase.borrow_and_update().clone();
         let transferring = matches!(&current, Phase::Downloading(Some(file))
             if file.position.is_some() || file.bytes > 0);
-        let progress = match current {
+        let timed = run && !matches!(current, Phase::Downloading(Some(_)));
+        let mut progress = match current {
             Phase::Ready { cached } => {
                 if run {
                     state.history.used(model.as_str())?;
@@ -391,24 +397,44 @@ async fn work(
             }
             Phase::Finished(error) => anyhow::bail!("{error}"),
             Phase::Preparing => "Preparing vllm-metal...".to_owned(),
-            Phase::Loading => format!("Loading {model}..."),
+            Phase::Engine(EngineStage::Starting) => "Starting vllm-metal...".to_owned(),
+            Phase::Engine(EngineStage::Loading) => format!("Loading {model}..."),
+            Phase::Engine(EngineStage::Cache) => "Preparing KV cache...".to_owned(),
+            Phase::Engine(EngineStage::Warmup) => format!("Warming up {model}..."),
+            Phase::Engine(EngineStage::Readiness) => "Checking readiness...".to_owned(),
             Phase::Downloading(None) => format!("Checking {model}..."),
             Phase::Downloading(Some(transfer)) => transfer.message(&model),
         };
         if let Some(write) = display.as_mut() {
             // Suppress short-lived steps, notably cache checks.
-            if !transferring {
+            if !transferring && !refresh {
                 tokio::select! {
                     result = phase.changed() => {
                         result.context("Model worker exited")?;
                         continue;
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                    _ = sleep(Duration::from_millis(150)) => {}
                 }
+            }
+            let seconds = started.elapsed().as_secs();
+            if timed && seconds > 0 {
+                progress.push_str(&format!("  {seconds}s"));
             }
             let mut line = serde_json::to_vec(&serde_json::json!({"progress": progress}))?;
             line.push(b'\n');
             write.write_all(&line).await?;
+            // Align refreshes to the shared worker's clock, even for late joiners.
+            if timed {
+                tokio::select! {
+                    biased;
+                    result = phase.changed() => {
+                        result.context("Model worker exited")?;
+                        refresh = false;
+                    }
+                    _ = sleep_until(started + Duration::from_secs(seconds + 1)) => refresh = true,
+                }
+                continue;
+            }
         }
         phase.changed().await.context("Model worker exited")?;
     }

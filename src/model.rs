@@ -1,6 +1,6 @@
 use std::{
-    fmt,
-    os::unix::fs::PermissionsExt,
+    fmt, fs,
+    os::unix::fs::{FileExt, PermissionsExt},
     path::Path,
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -41,6 +41,56 @@ impl fmt::Display for ProcessExit {
 
 impl std::error::Error for ProcessExit {}
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum EngineStage {
+    Starting,
+    Loading,
+    Cache,
+    Warmup,
+    Readiness,
+}
+
+// vLLM Metal reports milestones. Only forward known stages so raw engine
+// output stays out of the control socket.
+struct Startup {
+    stage: EngineStage,
+    offset: u64,
+}
+
+impl Startup {
+    fn poll(&mut self, log: &fs::File) -> Option<EngineStage> {
+        // Bound work per health check and overlap reads so a marker split
+        // across writes still matches. Missing output never blocks startup.
+        let mut bytes = [0; 16 * 1024];
+        let n = log.read_at(&mut bytes, self.offset).ok()?;
+        self.offset += n.saturating_sub(64) as u64;
+        let text = String::from_utf8_lossy(&bytes[..n]);
+        let stage = if text.contains("Starting vLLM server on")
+            || text.contains("Waiting for application startup")
+            || text.contains("Application startup complete")
+        {
+            EngineStage::Readiness
+        } else if text.contains("Warming up model") || text.contains("Model warm-up complete") {
+            EngineStage::Warmup
+        } else if text.contains("MLX-VLM model loaded in")
+            || text.contains("MLX-LM model loaded in")
+        {
+            EngineStage::Cache
+        } else if text.contains("Resolved architecture:")
+            || text.contains("Initializing a V1 LLM engine")
+        {
+            EngineStage::Loading
+        } else {
+            return None;
+        };
+        if stage <= self.stage {
+            return None;
+        }
+        self.stage = stage;
+        Some(stage)
+    }
+}
+
 pub(crate) async fn run(
     config: &Config,
     recipe: &Recipe,
@@ -64,7 +114,7 @@ pub(crate) async fn run(
     }
     let snapshot = snapshot.path;
     history.pulled(recipe, &snapshot)?;
-    phase.send_replace(Phase::Loading);
+    phase.send_replace(Phase::Engine(EngineStage::Starting));
     let socket = EngineSocket::new(&config.engine_socket())?;
     let engine_key = security::random_key()?;
     let engine = Backend::new(&socket.0, engine_key.clone(), recipe.name.clone())?;
@@ -93,7 +143,12 @@ pub(crate) async fn run(
         .env_remove("HF_TOKEN")
         .env_remove("HUGGING_FACE_HUB_TOKEN")
         .current_dir(&runtime);
-    let mut process = Process::spawn(command, &log)?;
+    let output = security::private_file(&log, true)?;
+    let mut startup = Startup {
+        stage: EngineStage::Starting,
+        offset: output.metadata()?.len(),
+    };
+    let mut process = Process::spawn(command, &output)?;
     let mut tick = interval(Duration::from_millis(500));
     let mut ready = false;
     let outcome = loop {
@@ -108,6 +163,9 @@ pub(crate) async fn run(
             _ = tick.tick(), if !ready => {
                 if Instant::now() >= deadline {
                     break Err(anyhow::anyhow!("Timed out waiting for inference server readiness"));
+                }
+                if let Some(stage) = startup.poll(&output) {
+                    phase.send_replace(Phase::Engine(stage));
                 }
                 if engine.healthy().await {
                     match process.child.try_wait() {
@@ -199,7 +257,7 @@ async fn install_command(
     cancel: &CancellationToken,
     deadline: Instant,
 ) -> Result<()> {
-    let mut process = Process::spawn(command, log)?;
+    let mut process = Process::spawn(command, &security::private_file(log, true)?)?;
     let result = tokio::select! {
         _ = cancel.cancelled() => Err(anyhow::anyhow!("Startup cancelled")),
         status = timeout_at(deadline, process.child.wait()) => match status {
@@ -219,12 +277,11 @@ struct Process {
 }
 
 impl Process {
-    fn spawn(mut command: Command, log: &Path) -> Result<Self> {
-        let output = security::private_file(log, true)?;
+    fn spawn(mut command: Command, output: &fs::File) -> Result<Self> {
         command
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
-            .stderr(output)
+            .stderr(output.try_clone()?)
             .process_group(0)
             .kill_on_drop(true);
         // vLLM binds its own Unix socket. Restrict it from its first creation,
@@ -269,5 +326,30 @@ impl Drop for Process {
         if self.group != 0 {
             self.signal(libc::SIGKILL);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn engine_progress_handles_split_writes_and_never_regresses() {
+        let mut log = tempfile::tempfile().unwrap();
+        let mut startup = Startup {
+            offset: 0,
+            stage: EngineStage::Starting,
+        };
+        log.write_all(&[b'x'; 256]).unwrap();
+        write!(log, "MLX-LM model loa").unwrap();
+        assert_eq!(startup.poll(&log), None);
+        writeln!(log, "ded in 0.08s").unwrap();
+        assert_eq!(startup.poll(&log), Some(EngineStage::Cache));
+        writeln!(log, "Resolved architecture: Lfm3ForCausalLM").unwrap();
+        assert_eq!(startup.poll(&log), None);
+        writeln!(log, "Warming up model...\nStarting vLLM server on unix:").unwrap();
+        assert_eq!(startup.poll(&log), Some(EngineStage::Readiness));
+        assert_eq!(startup.poll(&log), None);
     }
 }

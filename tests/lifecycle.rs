@@ -1375,12 +1375,76 @@ async fn interactive_progress_is_cleared_before_the_answer() {
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
     let text = String::from_utf8(bytes).unwrap();
-    assert!(text.contains("Loading lfm3..."), "{text:?}");
+    assert!(text.contains("Starting vllm-metal..."), "{text:?}");
     assert!(
         text.trim_end().ends_with("\r\x1b[2Kreply: test"),
         "{text:?}"
     );
     assert!(!text.contains("is ready") && !text.contains("Logs:"));
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn startup_reports_elapsed_time_and_only_current_engine_milestones() {
+    use std::io::Write;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    fs::write(home.join("lfm3.log"), "Application startup complete\n").unwrap();
+    fs::write(home.join("not-ready"), "").unwrap();
+    let mut stream = tokio::net::UnixStream::connect(home.join("control.sock"))
+        .await
+        .unwrap();
+    stream.write_all(b"{\"model\":{\"model\":\"lfm3\",\"action\":{\"load\":{\"ttl\":null}},\"progress\":true}}\n").await.unwrap();
+    let mut lines = BufReader::new(stream).lines();
+    wait_for(|| home.join("engine.pid").exists()).await;
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(home.join("lfm3.log"))
+        .unwrap();
+    timeout(Duration::from_secs(12), async {
+        let mut elapsed = 0;
+        for (marker, expected) in [
+            ("unrecognized output", "Starting vllm-metal..."),
+            ("Resolved architecture: Lfm3ForCausalLM", "Loading lfm3..."),
+            ("MLX-VLM model loaded in 0.09s", "Preparing KV cache..."),
+            ("Warming up model...", "Warming up lfm3..."),
+            ("Application startup complete", "Checking readiness..."),
+        ] {
+            writeln!(log, "INFO {marker} private-engine-detail").unwrap();
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                assert!(!line.contains("private-engine-detail"));
+                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let progress = frame["progress"]
+                    .as_str()
+                    .expect("still waiting for health");
+                let Some((label, seconds)) = progress.split_once("  ") else {
+                    continue;
+                };
+                let seconds = seconds.strip_suffix('s').unwrap().parse::<u64>().unwrap();
+                assert!(seconds >= elapsed && seconds > 0);
+                elapsed = seconds;
+                if label == expected {
+                    break;
+                }
+            }
+        }
+        // Even a log message claiming success cannot replace the health probe.
+        fs::remove_file(home.join("not-ready")).unwrap();
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if frame.get("progress").is_none() {
+                assert_eq!(frame["ok"], true);
+                assert!(frame["message"].as_str().unwrap().contains("lfm3 is ready"));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("startup progress stalled");
     fixture.finish().await;
 }
 
@@ -1409,7 +1473,7 @@ async fn clients_waiting_on_one_worker_share_one_failure_record() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(progress.contains("Loading lfm3..."), "{progress}");
+    assert!(progress.contains("Starting vllm-metal..."), "{progress}");
     unsafe {
         libc::kill(pid(&home.join("engine.pid")), libc::SIGTERM);
     }

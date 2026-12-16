@@ -166,6 +166,12 @@ validates checkpoint metadata before startup and checks the engine's versions
 and plugin registrations. It runs the known vLLM module with isolated Python,
 safetensors loading, and remote code loading disabled.
 
+In a terminal, `cook up` shows the current stage and elapsed time since
+startup began. Depending on what the engine reports, you may see model
+loading, KV cache setup, warmup, and readiness checks. Brief stages can
+pass too quickly to appear. vLLM Metal reports no overall loading
+percentage, so Cook shows percentages only for downloads with known sizes.
+
 ## Model acquisition
 
 Before launching inference, Cook prepares a local snapshot at
