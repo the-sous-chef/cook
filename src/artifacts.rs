@@ -184,7 +184,7 @@ async fn acquire_with_client(
             }
         }
         if complete {
-            validate_complete(&snapshot, &manifest.files)?;
+            validate_complete(recipe, &snapshot, &manifest.files)?;
             record(log, "Using cached model snapshot")?;
             return Ok(Snapshot {
                 path: snapshot,
@@ -218,13 +218,13 @@ async fn acquire_with_client(
     }
     // Reject code imports, model redirects, and escaping shard names before
     // using the index to decide which large weight files to download.
-    preflight::model(&snapshot)?;
+    preflight::model(&snapshot, recipe.engine.as_ref())?;
     let weights = weight_files(&snapshot)?;
     fetch.total = Some(fetch.completed + fetch.missing_weights(&weights));
     for name in weights {
         files.push(fetch.file(&name, true).await?.unwrap());
     }
-    validate_complete(&snapshot, &files)?;
+    validate_complete(recipe, &snapshot, &files)?;
     let manifest = Manifest {
         model: recipe.model.id.clone(),
         revision: recipe.model.revision.clone(),
@@ -468,8 +468,8 @@ fn weight_files(snapshot: &Path) -> Result<BTreeSet<String>> {
     }
 }
 
-fn validate_complete(snapshot: &Path, files: &[Artifact]) -> Result<()> {
-    preflight::model(snapshot)?;
+fn validate_complete(recipe: &Recipe, snapshot: &Path, files: &[Artifact]) -> Result<()> {
+    preflight::model(snapshot, recipe.engine.as_ref())?;
     for name in REQUIRED
         .into_iter()
         .map(String::from)
@@ -757,7 +757,7 @@ mod tests {
         let recipe = recipe(home.path());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let (phase, mut updates) = watch::channel(Phase::Preparing);
+        let (phase, mut updates) = watch::channel(Phase::Preparing(recipe.engine.name()));
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut headers = BufReader::new(&mut stream).lines();

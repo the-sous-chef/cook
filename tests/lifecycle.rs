@@ -2631,6 +2631,60 @@ async fn local_api_works_without_a_key_and_rejects_unsafe_recipe_files() {
 }
 
 #[tokio::test]
+async fn local_parent_files_cannot_register_a_new_engine() {
+    let fixture = Fixture::empty().await;
+    let home = fixture.home.path();
+    fs::write(
+        home.join("cookbooks/engines/other.toml"),
+        include_str!("../cookbooks/engines/vllm-metal.toml"),
+    )
+    .unwrap();
+    let mut recipe: toml::Value =
+        toml::from_str(include_str!("../cookbooks/models/lfm3.toml")).unwrap();
+    recipe["extends"] = "other.toml".into();
+    fs::write(
+        home.join("cookbooks/models/lfm3.toml"),
+        toml::to_string(&recipe).unwrap(),
+    )
+    .unwrap();
+
+    for verb in ["pull", "up"] {
+        let output = fixture.run(verb).await;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported engine definition"));
+    }
+    assert!(!home.join("models").exists());
+    assert!(!home.join("runtimes").exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn pull_rechecks_engine_compatibility_on_cached_snapshots() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    assert!(fixture.run("pull").await.status.success());
+    let snapshot = fixture.cached_snapshot();
+    assert!(snapshot.join("complete.json").is_file());
+
+    // Keep the manifest size valid so the second pull takes the cache-hit path.
+    let config = snapshot.join("config.json");
+    let original = fs::read_to_string(&config).unwrap();
+    let changed = original.replace("Lfm3ForCausalLM", "Lfm4ForCausalLM");
+    assert_ne!(original, changed);
+    assert_eq!(original.len(), changed.len());
+    fs::write(config, changed).unwrap();
+    let output = fixture.run("pull").await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("LFM3 text architecture"));
+    assert!(!home.join("runtimes").exists());
+    let event: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.join("logs/lfm3.jsonl")).unwrap()).unwrap();
+    assert_eq!(event["engine"], "vllm-metal");
+    assert_eq!(event["code"], "download_failed");
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn checkpoint_metadata_cannot_load_custom_python_or_external_weight_paths() {
     let fixture = Fixture::new().await;
     let baseline = serde_json::json!({"model_type":"lfm3", "architectures":["Lfm3ForCausalLM"]});

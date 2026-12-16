@@ -20,11 +20,13 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
     Config, ModelAction, ModelName, Request, Response, artifacts,
+    engines::Stage,
     gateway::{Backend, Gateway},
     history::History,
     lifetime::{Lifetime, Ttl},
     logs::Event,
-    model::{self, EngineStage},
+    model,
+    process::ProcessExit,
     progress::Transfer,
     recipe::Recipe,
     security,
@@ -32,9 +34,9 @@ use crate::{
 
 #[derive(Clone)]
 pub(crate) enum Phase {
-    Preparing,
+    Preparing(&'static str),
     Downloading(Option<Transfer>),
-    Engine(EngineStage),
+    Engine(Stage),
     Ready { cached: bool },
     Finished(String),
 }
@@ -328,7 +330,7 @@ async fn work(
             let cancel = CancellationToken::new();
             let puller = (!run).then(|| Arc::new(cancel.clone().drop_guard()));
             let (sender, receiver) = watch::channel(if run {
-                Phase::Preparing
+                Phase::Preparing(recipe.engine.name())
             } else {
                 Phase::Downloading(None)
             });
@@ -358,7 +360,7 @@ async fn work(
                         format!("{} was stopped", recipe.name)
                     }
                     Err(error) => {
-                        worker_failure(&worker_config, &recipe.name, run, &sender.borrow(), error)
+                        worker_failure(&worker_config, &recipe, run, &sender.borrow(), error)
                     }
                 };
                 sender.send_replace(Phase::Finished(outcome));
@@ -396,12 +398,12 @@ async fn work(
                 });
             }
             Phase::Finished(error) => anyhow::bail!("{error}"),
-            Phase::Preparing => "Preparing vllm-metal...".to_owned(),
-            Phase::Engine(EngineStage::Starting) => "Starting vllm-metal...".to_owned(),
-            Phase::Engine(EngineStage::Loading) => format!("Loading {model}..."),
-            Phase::Engine(EngineStage::Cache) => "Preparing KV cache...".to_owned(),
-            Phase::Engine(EngineStage::Warmup) => format!("Warming up {model}..."),
-            Phase::Engine(EngineStage::Readiness) => "Checking readiness...".to_owned(),
+            Phase::Preparing(engine) => format!("Preparing {engine}..."),
+            Phase::Engine(Stage::Starting(engine)) => format!("Starting {engine}..."),
+            Phase::Engine(Stage::Loading) => format!("Loading {model}..."),
+            Phase::Engine(Stage::Cache) => "Preparing KV cache...".to_owned(),
+            Phase::Engine(Stage::Warmup) => format!("Warming up {model}..."),
+            Phase::Engine(Stage::Readiness) => "Checking readiness...".to_owned(),
             Phase::Downloading(None) => format!("Checking {model}..."),
             Phase::Downloading(Some(transfer)) => transfer.message(&model),
         };
@@ -444,22 +446,23 @@ async fn work(
 // waiting on the same job or the engine exits after all clients have returned.
 fn worker_failure(
     config: &Config,
-    name: &ModelName,
+    recipe: &Recipe,
     run: bool,
     phase: &Phase,
     error: anyhow::Error,
 ) -> String {
-    let exit = error.downcast_ref::<model::ProcessExit>();
+    let name = &recipe.name;
+    let exit = error.downcast_ref::<ProcessExit>();
     let code = match phase {
-        _ if matches!(exit, Some(model::ProcessExit::Engine(_))) => "engine_exited",
-        Phase::Preparing => "runtime_setup_failed",
+        _ if matches!(exit, Some(ProcessExit::Engine(_))) => "engine_exited",
+        Phase::Preparing(_) => "runtime_setup_failed",
         Phase::Downloading(_) => "download_failed",
         _ => "engine_failed",
     };
     let mut event = Event::error(if run { "up" } else { "pull" }, code)
-        .for_model(name)
+        .for_model(name, recipe.engine.name())
         .cause(&error);
-    if let Some(model::ProcessExit::Engine(status) | model::ProcessExit::Setup(status)) = exit {
+    if let Some(ProcessExit::Engine(status) | ProcessExit::Setup(status)) = exit {
         event.exit_code = status.code();
     }
     let path = event.record(&config.home).or_else(|| {
@@ -492,7 +495,7 @@ async fn pull(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => anyhow::bail!("Model download cancelled"),
-        result = timeout(Duration::from_secs(recipe.server.startup_timeout_secs), artifacts::acquire(recipe, &config.home, &log, phase)) => {
+        result = timeout(recipe.engine.startup_timeout(), artifacts::acquire(recipe, &config.home, &log, phase)) => {
             let snapshot = result.context("Model download timed out")??;
             history.pulled(recipe, &snapshot.path)?;
             phase.send_replace(Phase::Ready {cached:snapshot.cached});

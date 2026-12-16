@@ -10,6 +10,7 @@ use crate::{
     Config,
     lifetime::{TTL_HEADER, Ttl},
     logs::Event,
+    recipe::Recipe,
 };
 
 pub(crate) fn read_prompt(mut prompt: String) -> Result<String> {
@@ -54,19 +55,19 @@ struct Message {
 
 pub(crate) async fn generate(
     config: &Config,
-    model: &str,
+    recipe: &Recipe,
     prompt: &str,
     thinking: Option<bool>,
     ttl: Option<Ttl>,
 ) -> Result<()> {
     let mut body = serde_json::json!({
-        "model": model,
+        "model": recipe.name,
         "messages": [{"role": "user", "content": prompt}],
         "stream": false,
         "n": 1,
     });
     if let Some(enabled) = thinking {
-        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": enabled});
+        recipe.engine.set_thinking(&mut body, enabled);
     }
     let mut request = reqwest::Client::builder()
         .no_proxy()

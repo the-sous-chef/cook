@@ -43,9 +43,9 @@ impl<'a> Event<'a> {
         }
     }
 
-    pub fn for_model(mut self, name: &'a ModelName) -> Self {
+    pub fn for_model(mut self, name: &'a ModelName, engine: &'static str) -> Self {
         self.model = Some(name);
-        self.engine = Some("vllm-metal");
+        self.engine = Some(engine);
         self
     }
 

@@ -112,7 +112,7 @@ pub(crate) fn random_key() -> Result<String> {
 
 pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
-    // Do not inherit UV_*, PYTHON*, VLLM_*, HF_ENDPOINT, or loader injections.
+    // Exclude inherited package indexes, engine settings and loader overrides.
     command.env_clear();
     for name in [
         "HOME",

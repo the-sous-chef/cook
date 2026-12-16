@@ -1,22 +1,15 @@
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-    str::FromStr,
-};
+use std::{fmt, path::Path, str::FromStr};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::security;
+use crate::{
+    engines::{self, Engine},
+    security,
+};
 
-const ENGINE: &str = include_str!("../cookbooks/engines/vllm-metal.toml");
 const LFM3: &str = include_str!("../cookbooks/models/lfm3.toml");
-const ENGINE_FILE: &str = "vllm-metal.toml";
 const MODEL_DIR: &str = "cookbooks/models";
-const ENGINE_DIR: &str = "cookbooks/engines";
-pub(crate) const VLLM_MODULE: &str = "vllm.entrypoints.cli.main";
-pub(crate) const VLLM_PLUGINS: &str = "metal,metal_model_metadata";
 
 /// A local recipe stem, distinct from the upstream owner/repository ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +61,8 @@ impl TryFrom<String> for ModelName {
             || !name
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_.".contains(&c))
-            || matches!(name.as_str(), "controller" | "vllm-metal")
+            || name == "controller"
+            || engines::reserved_name(&name)
         {
             return Err(format!("Invalid local model name: {name}"));
         }
@@ -92,10 +86,8 @@ impl fmt::Display for ModelName {
 
 pub(crate) struct Recipe {
     pub name: ModelName,
-    project: String,
     pub model: Model,
-    pub runtime: Runtime,
-    pub server: Server,
+    pub engine: Box<dyn Engine>,
 }
 
 #[derive(Deserialize)]
@@ -103,7 +95,7 @@ pub(crate) struct Recipe {
 struct ModelRecipe {
     extends: String,
     model: Model,
-    runtime: Runtime,
+    runtime: toml::Table,
     #[serde(default)]
     server: toml::Table,
 }
@@ -170,95 +162,11 @@ pub(crate) enum Api {
     Messages,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) struct Server {
-    max_model_len: Option<u32>,
-    max_num_seqs: u32,
-    gpu_memory_utilization: Option<f64>,
-    dtype: Dtype,
-    reasoning_parser: Option<ReasoningParser>,
-    pub startup_timeout_secs: u64,
-}
-
-impl Default for Server {
-    fn default() -> Self {
-        Self {
-            max_model_len: None,
-            max_num_seqs: 1,
-            gpu_memory_utilization: None,
-            dtype: Dtype::Auto,
-            reasoning_parser: None,
-            startup_timeout_secs: 1800,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Dtype {
-    Auto,
-    Float16,
-    Bfloat16,
-}
-
-#[derive(Deserialize, Serialize)]
-enum ReasoningParser {
-    #[serde(rename = "qwen3")]
-    Qwen3,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) struct Runtime {
-    pub python: String,
-    minimum_macos: u32,
-    #[serde(default)]
-    exclude_triton: bool,
-    pub vllm: Wheel,
-    #[serde(rename = "vllm-metal")]
-    pub metal: Wheel,
-    pytorch: Option<Pytorch>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Wheel {
-    pub version: String,
-    wheel: String,
-    sha256: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pytorch {
-    index: PytorchIndex,
-    torch: String,
-    torchvision: String,
-    torchaudio: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum PytorchIndex {
-    Pypi,
-    NightlyCpu,
-}
-
-fn take_server_settings(parent: &mut toml::Value) -> Result<toml::Table> {
-    let settings = parent
-        .get_mut("tool")
-        .and_then(|tool| tool.get_mut("cook"))
-        .and_then(toml::Value::as_table_mut)
-        .and_then(|cook| cook.remove("server"));
-    match settings {
-        Some(toml::Value::Table(table)) => Ok(table),
-        None => Ok(toml::Table::new()),
-        Some(_) => bail!("Engine server defaults must be a table"),
-    }
-}
-
-fn local_override(home: &Path, directory: &str, filename: &str) -> Result<Option<String>> {
+pub(crate) fn local_override(
+    home: &Path,
+    directory: &str,
+    filename: &str,
+) -> Result<Option<String>> {
     // Older Cook homes stored both kinds of recipe in one flat directory.
     for dir in [directory, "cookbook"] {
         if let Some(contents) = security::read(&home.join(dir).join(filename))? {
@@ -269,24 +177,7 @@ fn local_override(home: &Path, directory: &str, filename: &str) -> Result<Option
 }
 
 impl Recipe {
-    pub fn context_length(&self) -> Option<u32> {
-        self.server.max_model_len
-    }
-
     pub fn load(home: &Path, name: &ModelName) -> Result<Self> {
-        let mut parent: toml::Value = toml::from_str(ENGINE)?;
-        let mut settings = take_server_settings(&mut parent)?;
-        if let Some(contents) = local_override(home, ENGINE_DIR, ENGINE_FILE)? {
-            let mut local: toml::Value =
-                toml::from_str(&contents).context("Invalid vllm-metal.toml")?;
-            let overrides = take_server_settings(&mut local)?;
-            ensure!(
-                local == parent,
-                "vllm-metal.toml may only override [tool.cook.server]; engine sources and security settings are protected"
-            );
-            settings.extend(overrides);
-        }
-
         let filename = format!("{name}.toml");
         let contents = match local_override(home, MODEL_DIR, &filename)? {
             Some(contents) => contents,
@@ -314,132 +205,14 @@ impl Recipe {
         };
         let child: ModelRecipe =
             toml::from_str(&contents).with_context(|| format!("Invalid {name}.toml"))?;
-        ensure!(
-            child.extends == ENGINE_FILE,
-            "Only the reviewed parent vllm-metal.toml is supported"
-        );
 
-        settings.extend(child.server);
-        let server: Server = settings
-            .try_into()
-            .context("Invalid vLLM server settings")?;
-        server.validate()?;
         child.model.validate()?;
-        child.runtime.validate()?;
-
-        child.runtime.install_settings(&mut parent)?;
-        // Only validated runtime pins enter uv; model and server settings do not.
-        parent["tool"].as_table_mut().unwrap().remove("cook");
+        let engine = engines::resolve(home, &child.extends, child.runtime, child.server)?;
         Ok(Self {
             name: name.clone(),
-            project: toml::to_string_pretty(&parent)?,
             model: child.model,
-            runtime: child.runtime,
-            server,
+            engine,
         })
-    }
-
-    pub fn check_platform(&self) -> Result<()> {
-        ensure!(
-            cfg!(all(target_os = "macos", target_arch = "aarch64")),
-            "vLLM-Metal requires Apple Silicon macOS"
-        );
-        let output = std::process::Command::new("/usr/bin/sw_vers")
-            .arg("-productVersion")
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "Cannot determine the macOS version"
-        );
-        let version = String::from_utf8(output.stdout)?;
-        let major = version
-            .trim()
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .parse::<u32>()?;
-        ensure!(
-            major >= self.runtime.minimum_macos,
-            "This recipe requires macOS {} or later",
-            self.runtime.minimum_macos
-        );
-        Ok(())
-    }
-
-    pub fn runtime_dir(&self, home: &Path) -> PathBuf {
-        let inputs = format!(
-            "vllm-metal-private-api-v2\n{}\n{}\n{}",
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            self.project
-        );
-        let digest = format!("{:x}", Sha256::digest(inputs.as_bytes()));
-        home.join("runtimes")
-            .join(format!("vllm-metal-{}", &digest[..16]))
-    }
-
-    pub fn project(&self) -> &str {
-        &self.project
-    }
-
-    pub fn uv_config(&self) -> Result<String> {
-        let project: toml::Value = toml::from_str(&self.project)?;
-        let mut config = toml::Table::new();
-        config.insert("index".into(), project["tool"]["uv"]["index"].clone());
-        config.insert("index-strategy".into(), "first-index".into());
-        Ok(toml::to_string_pretty(&config)?)
-    }
-
-    pub fn arguments(&self, socket: &Path, snapshot: &Path) -> Vec<String> {
-        let mut args = vec![
-            "-I".into(),
-            "-m".into(),
-            VLLM_MODULE.into(),
-            "serve".into(),
-            snapshot.to_string_lossy().into_owned(),
-            "--tokenizer".into(),
-            snapshot.to_string_lossy().into_owned(),
-            "--served-model-name".into(),
-            self.name.to_string(),
-            "--uds".into(),
-            socket.to_string_lossy().into_owned(),
-            "--no-trust-remote-code".into(),
-            "--load-format".into(),
-            "safetensors".into(),
-            "--language-model-only".into(),
-            "--disable-fastapi-docs".into(),
-            "--allowed-origins".into(),
-            "[]".into(),
-            "--dtype".into(),
-            match self.server.dtype {
-                Dtype::Auto => "auto",
-                Dtype::Float16 => "float16",
-                Dtype::Bfloat16 => "bfloat16",
-            }
-            .into(),
-            "--max-num-seqs".into(),
-            self.server.max_num_seqs.to_string(),
-        ];
-        for (flag, value) in [
-            (
-                "--max-model-len",
-                self.server.max_model_len.map(|value| value.to_string()),
-            ),
-            (
-                "--gpu-memory-utilization",
-                self.server
-                    .gpu_memory_utilization
-                    .map(|value| value.to_string()),
-            ),
-        ] {
-            if let Some(value) = value {
-                args.extend([flag.into(), value]);
-            }
-        }
-        if let Some(ReasoningParser::Qwen3) = self.server.reasoning_parser {
-            args.extend(["--reasoning-parser".into(), "qwen3".into()]);
-        }
-        args
     }
 }
 
@@ -571,180 +344,36 @@ fn valid_date(value: &str) -> bool {
     year > 0 && month < days.len() && day > 0 && day <= days[month]
 }
 
-impl Runtime {
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            ["3.12", "3.13"].contains(&self.python.as_str()),
-            "This handler supports Python 3.12 or 3.13"
-        );
-        ensure!(
-            (11..=99).contains(&self.minimum_macos),
-            "minimum-macos must be a macOS major version"
-        );
-        let python_tag = self.python.replace('.', "");
-        for (package, artifact, prefix) in [
-            (
-                "vllm",
-                &self.vllm,
-                format!("vllm-{}+cpu-", self.vllm.version),
-            ),
-            (
-                "vllm-metal",
-                &self.metal,
-                format!(
-                    "vllm_metal-{}-cp{python_tag}-cp{python_tag}-",
-                    self.metal.version
-                ),
-            ),
-        ] {
-            let parts: Vec<_> = artifact.version.split('.').collect();
-            ensure!(
-                parts.len() == 3
-                    && parts.iter().all(|part| !part.is_empty()
-                        && part.len() <= 8
-                        && part.bytes().all(|c| c.is_ascii_digit())),
-                "{package} version must be an exact major.minor.patch release"
-            );
-            ensure!(
-                artifact.sha256.len() == 64
-                    && artifact.sha256.bytes().all(|c| c.is_ascii_hexdigit()),
-                "{package} requires a SHA-256 wheel hash"
-            );
-            ensure!(
-                artifact.wheel.len() <= 200
-                    && artifact.wheel.starts_with(&prefix)
-                    && artifact.wheel.ends_with("_arm64.whl")
-                    && artifact.wheel.bytes().all(
-                        |c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'+')
-                    ),
-                "{package} must name its expected version's macOS arm64 wheel, not a URL or path"
-            );
-            let platform: Vec<_> = artifact
-                .wheel
-                .rsplit('-')
-                .next()
-                .unwrap()
-                .trim_end_matches(".whl")
-                .split('_')
-                .collect();
-            ensure!(
-                platform.len() == 4 && platform[0] == "macosx" && platform[3] == "arm64",
-                "{package} wheel must target macOS arm64"
-            );
-            let major: u32 = platform[1].parse().context("Invalid wheel macOS version")?;
-            let _: u32 = platform[2]
-                .parse()
-                .context("Invalid wheel macOS minor version")?;
-            ensure!(
-                self.minimum_macos >= major,
-                "minimum-macos is below the {package} wheel requirement"
-            );
-        }
-        if let Some(torch) = &self.pytorch {
-            for version in [&torch.torch, &torch.torchvision, &torch.torchaudio] {
-                ensure!(
-                    !version.is_empty()
-                        && version.len() <= 64
-                        && version.as_bytes()[0].is_ascii_digit()
-                        && version
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric()
-                                || matches!(c, b'.' | b'+' | b'_' | b'-')),
-                    "PyTorch overrides must be exact versions, not requirements or source URLs"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn install_settings(&self, parent: &mut toml::Value) -> Result<()> {
-        let sources = &parent["tool"]["cook"]["sources"];
-        let dependencies: Vec<toml::Value> = [("vllm", &self.vllm), ("vllm-metal", &self.metal)]
-            .into_iter()
-            .map(|(name, artifact)| {
-                format!(
-                    "{name} @ {}/v{}/{}#sha256={}",
-                    sources[name].as_str().unwrap(),
-                    artifact.version,
-                    artifact.wheel.replace('+', "%2B"),
-                    artifact.sha256
-                )
-                .into()
-            })
-            .collect();
-        parent["project"].as_table_mut().unwrap().insert(
-            "requires-python".into(),
-            format!("=={}.*", self.python).into(),
-        );
-        parent["project"]
-            .as_table_mut()
-            .unwrap()
-            .insert("dependencies".into(), dependencies.into());
-        let uv = parent["tool"]["uv"].as_table_mut().unwrap();
-        if self.exclude_triton {
-            uv.insert(
-                "exclude-dependencies".into(),
-                vec![toml::Value::from("triton")].into(),
-            );
-        }
-        if let Some(torch) = &self.pytorch {
-            let pins: Vec<toml::Value> = [
-                ("torch", &torch.torch),
-                ("torchvision", &torch.torchvision),
-                ("torchaudio", &torch.torchaudio),
-            ]
-            .into_iter()
-            .map(|(name, version)| format!("{name}=={version}").into())
-            .collect();
-            uv.insert("override-dependencies".into(), pins.into());
-            if let PytorchIndex::NightlyCpu = torch.index {
-                let index = toml::toml! { name = "pytorch-nightly" url = "https://download.pytorch.org/whl/nightly/cpu" explicit = true };
-                uv.get_mut("index")
-                    .unwrap()
-                    .as_array_mut()
-                    .unwrap()
-                    .insert(0, index.into());
-                let mut packages = toml::Table::new();
-                for name in ["torch", "torchvision", "torchaudio"] {
-                    packages.insert(
-                        name.into(),
-                        toml::toml! { index = "pytorch-nightly" }.into(),
-                    );
-                }
-                uv.insert("sources".into(), packages.into());
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Server {
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            self.max_model_len
-                .is_none_or(|value| (1..=262144).contains(&value)),
-            "max-model-len must be between 1 and 262144"
-        );
-        ensure!(
-            (1..=128).contains(&self.max_num_seqs),
-            "max-num-seqs must be between 1 and 128"
-        );
-        ensure!(
-            self.gpu_memory_utilization
-                .is_none_or(|value| value.is_finite() && value > 0.0 && value <= 0.9),
-            "gpu-memory-utilization must be greater than zero and at most 0.9"
-        );
-        ensure!(
-            (1..=1800).contains(&self.startup_timeout_secs),
-            "startup-timeout-secs must be between 1 and 1800"
-        );
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{engines::Launch, uv::Environment};
+
+    const ENGINE: &str = include_str!("../cookbooks/engines/vllm-metal.toml");
+    const ENGINE_FILE: &str = "vllm-metal.toml";
+    const ENGINE_DIR: &str = "cookbooks/engines";
+
+    fn arguments(recipe: &Recipe, home: &Path) -> Vec<String> {
+        let runtime = Environment {
+            directory: home.to_owned(),
+            python: home.join("python"),
+        };
+        let command = recipe
+            .engine
+            .command(Launch {
+                model: &recipe.name,
+                socket: &home.join("engine.sock"),
+                runtime: &runtime,
+                snapshot: home,
+                key: "test",
+            })
+            .unwrap();
+        command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap().to_owned())
+            .collect()
+    }
 
     #[test]
     fn model_and_engine_overrides_take_precedence_over_legacy_files_independently() {
@@ -760,20 +389,24 @@ mod tests {
         .unwrap();
         let name = "small".parse().unwrap();
         let load = || Recipe::load(root, &name);
-        assert_eq!(load().unwrap().server.startup_timeout_secs, 120);
+        assert_eq!(load().unwrap().engine.startup_timeout().as_secs(), 120);
 
         let models = root.join(MODEL_DIR);
         security::private_dir(&models).unwrap();
         let path = models.join("small.toml");
-        security::write(&path, &format!("{LFM3}\nmax-num-seqs = 4\n")).unwrap();
+        security::write(
+            &path,
+            &LFM3.replace("max-model-len = 8192", "max-model-len = 4096"),
+        )
+        .unwrap();
         let mixed = load().unwrap();
-        assert_eq!(mixed.server.max_num_seqs, 4);
-        assert_eq!(mixed.server.startup_timeout_secs, 120);
+        assert_eq!(mixed.engine.context_length(), Some(4096));
+        assert_eq!(mixed.engine.startup_timeout().as_secs(), 120);
 
         let engines = root.join(ENGINE_DIR);
         security::private_dir(&engines).unwrap();
         security::write(&engines.join(ENGINE_FILE), ENGINE).unwrap();
-        assert_eq!(load().unwrap().server.startup_timeout_secs, 1800);
+        assert_eq!(load().unwrap().engine.startup_timeout().as_secs(), 1800);
         security::write(&path, "invalid recipe").unwrap();
         assert!(load().is_err());
     }
@@ -789,45 +422,6 @@ mod tests {
         Recipe::load(root, &ModelName::lfm3()).unwrap();
         let err = Recipe::load(root, &"small".parse().unwrap()).err().unwrap();
         assert!(err.to_string().contains("cookbooks/models/small.toml"));
-    }
-
-    #[test]
-    fn server_defaults_and_overrides_have_the_same_runtime() {
-        let home = tempfile::tempdir().unwrap();
-        let cookbooks = home.path().join("cookbooks");
-        security::private_dir(&cookbooks.join("engines")).unwrap();
-        security::private_dir(&cookbooks.join("models")).unwrap();
-        let bundled = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
-        assert_eq!(bundled.server.startup_timeout_secs, 1800);
-        assert_eq!(bundled.server.max_num_seqs, 1);
-        assert!(matches!(bundled.server.dtype, Dtype::Auto));
-
-        security::write(
-            &cookbooks.join("engines/vllm-metal.toml"),
-            &format!("{ENGINE}\n[tool.cook.server]\nstartup-timeout-secs = 120\n"),
-        )
-        .unwrap();
-        let parent = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
-        assert_eq!(parent.server.startup_timeout_secs, 120);
-        assert_eq!(parent.server.max_num_seqs, 1);
-        assert!(matches!(parent.server.dtype, Dtype::Auto));
-        assert_eq!(parent.project(), bundled.project());
-
-        let mut child: toml::Value = toml::from_str(LFM3).unwrap();
-        let server = child["server"].as_table_mut().unwrap();
-        server.insert("startup-timeout-secs".into(), 60.into());
-        server.insert("max-num-seqs".into(), 4.into());
-        server.insert("dtype".into(), "float16".into());
-        security::write(
-            &cookbooks.join("models/lfm3.toml"),
-            &toml::to_string(&child).unwrap(),
-        )
-        .unwrap();
-        let recipe = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
-        assert_eq!(recipe.server.startup_timeout_secs, 60);
-        assert_eq!(recipe.server.max_num_seqs, 4);
-        assert!(matches!(recipe.server.dtype, Dtype::Float16));
-        assert_eq!(recipe.project(), bundled.project());
     }
 
     #[test]
@@ -852,14 +446,10 @@ mod tests {
             changed.model.metadata.knowledge_cutoff.as_deref(),
             Some("2024-02-29")
         );
-        assert_eq!(changed.project(), baseline.project());
+        assert_eq!(changed.engine.project(), baseline.engine.project());
         assert_eq!(
-            changed.runtime_dir(home.path()),
-            baseline.runtime_dir(home.path())
-        );
-        assert_eq!(
-            changed.arguments(Path::new("/tmp/engine.sock"), Path::new("/tmp/model")),
-            baseline.arguments(Path::new("/tmp/engine.sock"), Path::new("/tmp/model"))
+            arguments(&changed, home.path()),
+            arguments(&baseline, home.path())
         );
         cookbook["model"].as_table_mut().unwrap().remove("metadata");
         security::write(&path, &toml::to_string(&cookbook).unwrap()).unwrap();

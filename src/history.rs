@@ -373,6 +373,7 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path) -> Result<ModelRecord> {
         });
     let declared = &recipe.model.metadata;
     let context = recipe
+        .engine
         .context_length()
         .or_else(|| number(config.get("max_position_embeddings")));
     let effective_limit =
@@ -387,7 +388,7 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path) -> Result<ModelRecord> {
         size_bytes: Some(size),
         context_length: context,
         quantization,
-        engine: Some("vllm-metal".into()),
+        engine: Some(recipe.engine.name().into()),
         display_name: declared.display_name.clone(),
         family: declared.family.clone(),
         lab: declared.lab.clone(),

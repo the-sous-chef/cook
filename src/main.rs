@@ -1,5 +1,6 @@
 mod artifacts;
 mod controller;
+mod engines;
 mod gateway;
 mod history;
 mod inference;
@@ -8,9 +9,11 @@ mod logs;
 mod model;
 mod models;
 mod preflight;
+mod process;
 mod progress;
 mod recipe;
 mod security;
+mod uv;
 
 use std::{env, os::unix::fs::FileExt, path::PathBuf, process::Stdio, time::Duration};
 
@@ -24,7 +27,7 @@ use tokio::{
 };
 
 use lifetime::Ttl;
-use recipe::ModelName;
+use recipe::{ModelName, Recipe};
 
 #[derive(Parser)]
 #[command(color = clap::ColorChoice::Never, version, about = "Run models from cookbooks. Use them anywhere")]
@@ -246,10 +249,11 @@ async fn run() -> Result<()> {
                 .record(&config.home);
         }),
         Action::Pull { model } => {
+            Recipe::load(&config.home, &model)?;
             // Dropping this request closes only our connection and clears
             // terminal progress. The controller owns the shared download.
             tokio::select! {
-                result = prepare_model(&config, &model, ModelAction::Pull) => notice(&result?),
+                result = prepare_model(&config, model, ModelAction::Pull) => notice(&result?),
                 interrupted = tokio::signal::ctrl_c() => {
                     interrupted?;
                     std::process::exit(130);
@@ -264,9 +268,11 @@ async fn run() -> Result<()> {
             ttl,
         } => {
             let prompt = prompt.map(inference::read_prompt).transpose()?;
-            let ready = prepare_model(&config, &model, ModelAction::Load { ttl }).await?;
+            let recipe = Recipe::load(&config.home, &model)?;
+            recipe.engine.check_platform()?;
+            let ready = prepare_model(&config, model, ModelAction::Load { ttl }).await?;
             if let Some(prompt) = prompt {
-                inference::generate(&config, model.as_str(), &prompt, thinking, ttl).await
+                inference::generate(&config, &recipe, &prompt, thinking, ttl).await
             } else {
                 println!("{ready}");
                 Ok(())
@@ -324,18 +330,13 @@ async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
     Ok(())
 }
 
-async fn prepare_model(config: &Config, model: &ModelName, action: ModelAction) -> Result<String> {
-    let recipe = recipe::Recipe::load(&config.home, model)?;
-    let pull = matches!(action, ModelAction::Pull);
-    if !pull {
-        recipe.check_platform()?;
-    }
+async fn prepare_model(config: &Config, model: ModelName, action: ModelAction) -> Result<String> {
     let (stream, _) = connect_or_launch(config).await?;
     exchange(
         config,
         stream,
         Request::Model {
-            model: model.clone(),
+            model,
             action,
             progress: progress::Line::enabled(),
         },

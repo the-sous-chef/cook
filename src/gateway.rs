@@ -37,10 +37,16 @@ pub(crate) struct Backend {
     client: reqwest::Client,
     engine_key: String,
     model: ModelName,
+    engine: &'static str,
 }
 
 impl Backend {
-    pub fn new(socket: &Path, engine_key: String, model: ModelName) -> Result<Self> {
+    pub fn new(
+        socket: &Path,
+        engine_key: String,
+        model: ModelName,
+        engine: &'static str,
+    ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .unix_socket(socket)
             .no_proxy()
@@ -51,6 +57,7 @@ impl Backend {
             client,
             engine_key,
             model,
+            engine,
         })
     }
 
@@ -87,7 +94,8 @@ impl Gateway {
             .as_ref()
             .is_some_and(|current| current.engine_key == backend.engine_key)
         {
-            let mut event = Event::error("inference", code).for_model(&backend.model);
+            let mut event =
+                Event::error("inference", code).for_model(&backend.model, backend.engine);
             event.http_status = status.map(|s| s.as_u16());
             event.record(&self.home);
         }
