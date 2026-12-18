@@ -24,7 +24,7 @@ use crate::{
     gateway::{Gateway, Servers},
     history::History,
     lifetime::{Lifetime, Ttl},
-    logs::Event,
+    logs::{self, Event},
     model,
     process::ProcessExit,
     progress::Transfer,
@@ -98,7 +98,7 @@ pub(crate) fn try_lock(config: &Config) -> Result<Option<fs::File>> {
 pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
     config.create_home()?;
     let Some(lock) = try_lock(&config)? else {
-        eprintln!("Cook is already running");
+        logs::server(format_args!("Cook is already running"));
         return Ok(());
     };
     match fs::remove_file(config.socket()) {
@@ -137,7 +137,7 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
     let router = Gateway::new(config.home.clone(), state.clone()).router();
     let listener = UnixListener::bind(config.socket())?;
     fs::set_permissions(config.socket(), fs::Permissions::from_mode(0o600))?;
-    eprintln!("Listening on {}", config.endpoint());
+    logs::server(format_args!("Listening on {}", config.endpoint()));
     let mut api = tokio::spawn(async move {
         axum::serve(http, router)
             .with_graceful_shutdown(api_shutdown.cancelled_owned())
@@ -152,7 +152,7 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
             _ = terminate.recv() => break Ok(()),
             _ = interrupt.recv() => break Ok(()),
             _ = lifetime.expired() => {
-                eprintln!("Cook idle timeout reached; shutting down");
+                logs::server(format_args!("Cook idle timeout reached; shutting down"));
                 break Ok(());
             },
             // A stop request wakes both the API and this loop. Either may
@@ -175,7 +175,7 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
                                 return;
                             }
                             Event::error("controller", "control_request_failed").cause(&error).record(&config.home);
-                            eprintln!("Control request: {error:#}");
+                            logs::server(format_args!("Control request: {error:#}"));
                         }
                     });
                 },

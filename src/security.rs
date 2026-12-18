@@ -15,13 +15,29 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(path)?;
-    // Open the directory itself, refusing symlinks, and change permissions on
-    // that descriptor so a path replacement cannot redirect chmod.
-    let directory = OpenOptions::new()
+    let directory = open_dir(path)?.with_context(|| format!("{} disappeared", path.display()))?;
+    // Older Cook versions created owned cache directories with mode 0755.
+    // Tightening read/traverse access is safe; previously shared writes are not.
+    if directory.metadata()?.mode() & 0o7777 != 0o700 {
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn open_dir(path: &Path) -> Result<Option<File>> {
+    // Check the handle itself so a path replacement cannot redirect chmod.
+    let directory = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
-        .with_context(|| format!("{} must be a directory, not a symlink", path.display()))?;
+    {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("{} must be a directory, not a symlink", path.display()));
+        }
+    };
     let metadata = directory.metadata()?;
     ensure!(
         metadata.uid() == unsafe { libc::geteuid() },
@@ -33,12 +49,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
         "{} is writable by other users; refusing to reuse it",
         path.display()
     );
-    // Older Cook versions created owned cache directories with mode 0755.
-    // Tightening read/traverse access is safe; previously shared writes are not.
-    if metadata.mode() & 0o7777 != 0o700 {
-        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    Ok(Some(directory))
 }
 
 fn check_file(file: &File, path: &Path) -> Result<()> {
@@ -53,7 +64,7 @@ fn check_file(file: &File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn read(path: &Path) -> Result<Option<String>> {
+pub(crate) fn open_readonly(path: &Path) -> Result<Option<File>> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -66,6 +77,13 @@ pub(crate) fn read(path: &Path) -> Result<Option<String>> {
         }
     };
     check_file(&file, path)?;
+    Ok(Some(file))
+}
+
+pub(crate) fn read(path: &Path) -> Result<Option<String>> {
+    let Some(file) = open_readonly(path)? else {
+        return Ok(None);
+    };
     ensure!(
         file.metadata()?.len() <= 64 * 1024,
         "{} is too large",

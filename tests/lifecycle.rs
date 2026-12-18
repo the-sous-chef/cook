@@ -1665,6 +1665,42 @@ async fn unavailable_json_log_preserves_the_engine_failure_and_raw_log() {
 }
 
 #[tokio::test]
+async fn rotates_combined_output_while_the_engine_is_running() {
+    let fixture = Fixture::new().await;
+    assert!(fixture.run("up").await.status.success());
+    let home = fixture.home.path();
+    let engine = pid(&home.join("engine.pid"));
+    let path = home.join("lfm3.log");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(10_000_000)
+        .unwrap();
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{}/v1/completions", fixture.port))
+        .header("x-test-log", "1")
+        .json(&serde_json::json!({"model": "lfm3"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let expected = b"stdout\nstderr\n";
+    wait_for(|| fs::metadata(&path).is_ok_and(|m| m.len() == expected.len() as u64)).await;
+    assert_eq!(fs::read(&path).unwrap(), expected);
+    assert_eq!(
+        fs::metadata(home.join("lfm3.log.1")).unwrap().len(),
+        10_000_000
+    );
+    assert!(alive(engine));
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn controller_startup_errors_reach_the_terminal_and_controller_log() {
     let fixture = Fixture::new().await;
     let other = tempfile::tempdir_in("/tmp").unwrap();
@@ -1673,6 +1709,16 @@ async fn controller_startup_errors_reach_the_terminal_and_controller_log() {
         "previous startup failed\n",
     )
     .unwrap();
+    fs::create_dir(other.path().join("logs")).unwrap();
+    for path in ["controller.log", "logs/controller.jsonl"] {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(other.path().join(path))
+            .unwrap()
+            .set_len(9_999_999)
+            .unwrap();
+    }
     let output = fixture
         .server_command("start")
         .env("COOK_HOME", other.path())
@@ -1682,11 +1728,21 @@ async fn controller_startup_errors_reach_the_terminal_and_controller_log() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert_eq!(
-        String::from_utf8(output.stderr).unwrap(),
+        std::str::from_utf8(&output.stderr).unwrap(),
         format!(
             "port {} is in use. Set COOK_PORT to use a different port\n",
             fixture.port
         )
+    );
+    for path in ["controller.log.1", "logs/controller.jsonl.1"] {
+        assert_eq!(
+            fs::metadata(other.path().join(path)).unwrap().len(),
+            9_999_999
+        );
+    }
+    assert_eq!(
+        fs::read(other.path().join("controller.log")).unwrap(),
+        output.stderr
     );
     let entry: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(other.path().join("logs/controller.jsonl")).unwrap(),
@@ -1722,6 +1778,11 @@ async fn remove_stops_only_the_named_model_and_keeps_shared_files_until_last_use
 
     let metadata = snapshot.join(".huggingface/hub/metadata");
     assert!(metadata.is_file() && home.join("shared.log").is_file());
+    fs::create_dir_all(home.join("logs")).unwrap();
+    let archives = ["shared.log.1", "shared.log.3", "logs/shared.jsonl.2"];
+    for archive in archives {
+        fs::write(home.join(archive), "old").unwrap();
+    }
     let removed = fixture.remove("shared").await;
     assert!(
         removed.status.success(),
@@ -1735,6 +1796,9 @@ async fn remove_stops_only_the_named_model_and_keeps_shared_files_until_last_use
     );
     assert!(alive(engine));
     assert!(metadata.is_file() && home.join("lfm3.log").is_file());
+    for archive in archives {
+        assert!(!home.join(archive).exists());
+    }
     assert!(!home.join("shared.log").exists());
     assert!(snapshot.join("model.safetensors").exists());
     let base = format!("http://127.0.0.1:{}", fixture.port);

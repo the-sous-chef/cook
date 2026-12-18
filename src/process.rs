@@ -1,13 +1,16 @@
 //! Process groups shared by runtime setup and inference.
 use std::{
-    fmt, fs,
+    fmt,
+    path::Path,
     process::{ExitStatus, Stdio},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
 use tokio::{
+    io::AsyncReadExt,
     process::{Child, Command},
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 
@@ -31,14 +34,19 @@ impl std::error::Error for ProcessExit {}
 pub(crate) struct Process {
     pub child: Child,
     group: i32,
+    output: JoinHandle<()>,
 }
 
 impl Process {
-    pub fn spawn(mut command: Command, output: &fs::File) -> Result<Self> {
+    pub fn spawn(mut command: Command, log: &Path) -> Result<Self> {
+        crate::security::private_file(log, true)?;
+        // Merge stdout and stderr at the source so their order survives rotation.
+        let (writer, mut reader) = tokio::net::unix::pipe::pipe()?;
+        let writer = writer.into_blocking_fd()?;
         command
             .stdin(Stdio::null())
-            .stdout(output.try_clone()?)
-            .stderr(output.try_clone()?)
+            .stdout(writer.try_clone()?)
+            .stderr(writer)
             .process_group(0)
             .kill_on_drop(true);
         // The engine binds its own Unix socket. Restrict it from its first creation,
@@ -51,7 +59,22 @@ impl Process {
         }
         let child = command.spawn()?;
         let group = child.id().context("Process has no PID")? as i32;
-        Ok(Self { child, group })
+        let path = log.to_owned();
+        let output = tokio::spawn(async move {
+            let mut bytes = vec![0; 16 * 1024];
+            while let Ok(n) = reader.read(&mut bytes).await {
+                if n == 0 {
+                    break;
+                }
+                // Keep draining the pipe even if the disk fills up.
+                let _ = crate::logs::append(&path, &bytes[..n]);
+            }
+        });
+        Ok(Self {
+            child,
+            group,
+            output,
+        })
     }
 
     fn signal(&self, signal: i32) {
@@ -73,11 +96,20 @@ impl Process {
         self.signal(libc::SIGKILL);
         let _ = self.child.wait().await;
         self.group = 0;
+        // Capture the final diagnostic before checking for a startup failure.
+        if timeout(Duration::from_secs(2), &mut self.output)
+            .await
+            .is_err()
+        {
+            self.output.abort();
+            let _ = (&mut self.output).await;
+        }
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
+        self.output.abort();
         if self.group != 0 {
             self.signal(libc::SIGKILL);
         }

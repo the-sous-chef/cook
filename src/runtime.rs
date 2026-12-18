@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     native,
     process::{Process, ProcessExit},
-    security, uv,
+    uv,
 };
 
 // Large multi-shard models can take hours on a residential connection.
@@ -65,8 +65,7 @@ pub(crate) async fn install_command(
     cancel: &CancellationToken,
     deadline: Instant,
 ) -> Result<()> {
-    let output = security::private_file(log, true)?;
-    let mut process = Process::spawn(command, &output).context(context)?;
+    let mut process = Process::spawn(command, log).context(context)?;
     let result = tokio::select! {
         _ = cancel.cancelled() => Err(anyhow::anyhow!("Startup cancelled")),
         status = timeout_at(deadline, process.child.wait()) => match status {

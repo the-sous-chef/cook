@@ -272,7 +272,8 @@ Cook automatically stops the named model and cancels any load or download
 in progress for it. This interrupts active inference requests for that
 model and leaves the Cook server running.
 
-Cook deletes the model's catalog entry, `<model>.log` and `logs/<model>.jsonl`.
+Cook deletes the model's catalog entry, `<model>.log`, `logs/<model>.jsonl`
+and all backups of both logs.
 When no other Cook model or active job uses the revision, Cook deletes the snapshot,
 including the weights, tokenizer, download files and private Hugging Face
 directory. For Qwen4 the same rule applies to the draft. Recipes, runtimes

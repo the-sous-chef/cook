@@ -165,11 +165,24 @@ to keep the server in the terminal and see where it is listening.
 entry and logs, and deletes the weights and metadata once no other Cook model
 uses them. Recipes and runtimes stay installed.
 
-For troubleshooting, Cook records structured errors
-under `COOK_HOME/logs`. Detailed engine output stays in `COOK_HOME/<model>.log`.
-
 `cook search` is unavailable in this build.
 
 Browse [model recipes](cookbooks/models/) and [engine definitions](cookbooks/engines/).
 The [cookbook guide](docs/cookbook.md) explains how to configure a recipe.
 The [field reference](docs/cookbook-fields.md) explains each field and its default value.
+
+### Read logs
+
+```sh
+cook logs                # Cook server output
+cook logs lfm3           # Downloads, setup and engine output for LFM3
+cook logs -f             # Follow the server log
+cook logs qwen4 -f       # Follow Qwen4
+cook logs lfm3 --json    # Structured errors, one JSON object per line
+```
+
+Cook keeps up to 10 MB per file and three backups for each server, model
+and structured error log.
+`cook logs` prints the retained output oldest first, even after the server
+stops. Add `--follow` (`-f`) to keep reading across rotations until Ctrl+C.
+Use `--json` with either the server or a model to read structured errors.

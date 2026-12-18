@@ -17,7 +17,7 @@ mod runtime;
 mod security;
 mod uv;
 
-use std::{env, os::unix::fs::FileExt, path::PathBuf, process::Stdio, time::Duration};
+use std::{env, path::PathBuf, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -63,6 +63,17 @@ enum Action {
     /// List local models, live status and uptime
     Models {
         /// Output the raw Cook model catalog as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show Cook server logs or the logs for one model
+    Logs {
+        /// Local model name. Omit to read the server log
+        model: Option<ModelName>,
+        /// Keep printing new output until Ctrl+C
+        #[arg(short, long)]
+        follow: bool,
+        /// Show structured errors as JSON Lines
         #[arg(long)]
         json: bool,
     },
@@ -117,7 +128,7 @@ impl Config {
     }
 
     fn log(&self, model: &ModelName) -> PathBuf {
-        self.home.join(format!("{model}.log"))
+        logs::output_path(&self.home, Some(model))
     }
 
     fn engine_socket(&self, slot: usize) -> PathBuf {
@@ -207,7 +218,7 @@ async fn main() {
         {
             first.make_ascii_lowercase();
         }
-        eprintln!("{message}");
+        logs::server(format_args!("{message}"));
         std::process::exit(if kind == Some(std::io::ErrorKind::InvalidInput) {
             2
         } else {
@@ -219,22 +230,34 @@ async fn main() {
 async fn run() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::from_env()?;
-    config.create_home()?;
+    if !matches!(cli.command, Action::Logs { .. }) {
+        config.create_home()?;
+    }
     match cli.command {
+        Action::Logs {
+            model,
+            follow,
+            json,
+        } => logs::show(&config.home, model.as_ref(), follow, json).await,
         Action::Start {
             foreground: true,
             ttl,
-        } => controller::serve(config.clone(), ttl.unwrap_or_default())
-            .await
-            .inspect_err(|e| {
-                let code = match e.downcast_ref::<std::io::Error>() {
-                    Some(e) if e.kind() == std::io::ErrorKind::AddrInUse => "port_in_use",
-                    _ => "controller_failed",
-                };
-                logs::Event::error("start", code)
-                    .cause(e)
-                    .record(&config.home);
-            }),
+        } => {
+            if env::var_os("_COOK_BACKGROUND").is_some() {
+                logs::background(&config.home);
+            }
+            controller::serve(config.clone(), ttl.unwrap_or_default())
+                .await
+                .inspect_err(|e| {
+                    let code = match e.downcast_ref::<std::io::Error>() {
+                        Some(e) if e.kind() == std::io::ErrorKind::AddrInUse => "port_in_use",
+                        _ => "controller_failed",
+                    };
+                    logs::Event::error("start", code)
+                        .cause(e)
+                        .record(&config.home);
+                })
+        }
         Action::Start {
             foreground: false,
             ttl,
@@ -359,17 +382,18 @@ async fn connect_or_launch(config: &Config) -> Result<(UnixStream, bool)> {
     if let Some(stream) = connect_if_running(config).await? {
         return Ok((stream, true));
     }
-    let log = security::private_file(&config.home.join("controller.log"), true)?;
-    let offset = log.metadata()?.len();
+    let log_path = logs::output_path(&config.home, None);
+    let cursor = logs::Cursor::end(&log_path)?;
     let mut command = security::command(env::current_exe()?);
     command
         .args(["start", "--foreground"])
         .current_dir(&config.home)
         .env("COOK_HOME", &config.home)
         .env("COOK_PORT", config.port.to_string())
+        .env("_COOK_BACKGROUND", "1")
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log.try_clone()?);
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     // Keep Cook and its models running after the caller's terminal closes.
     unsafe {
         command.pre_exec(|| {
@@ -394,23 +418,19 @@ async fn connect_or_launch(config: &Config) -> Result<(UnixStream, bool)> {
         {
             // Report startup errors from this launch only. Older log entries
             // may describe an unrelated failure.
-            let mut bytes = [0; 4096];
-            if let Ok(len) = log.read_at(&mut bytes, offset)
-                && let Ok(text) = std::str::from_utf8(&bytes[..len])
+            if let Ok(bytes) = cursor.tail(&log_path, 4096)
+                && let Ok(text) = std::str::from_utf8(&bytes)
                 && let Some(reason) = text.lines().find(|line| !line.trim().is_empty())
             {
                 bail!("{reason}");
             }
             bail!(
                 "Cook server exited with {status}; see {}",
-                config.home.join("controller.log").display()
+                log_path.display()
             );
         }
         if Instant::now() >= deadline {
-            bail!(
-                "Controller did not start; see {}",
-                config.home.join("controller.log").display()
-            );
+            bail!("Controller did not start; see {}", log_path.display());
         }
         sleep(Duration::from_millis(50)).await;
     }

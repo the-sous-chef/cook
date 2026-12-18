@@ -1,11 +1,5 @@
 //! Supervise a model from runtime preparation through process-group shutdown.
-use std::{
-    fs,
-    io::Write,
-    os::unix::fs::{FileExt, PermissionsExt},
-    path::Path,
-    time::Duration,
-};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 use tokio::{
@@ -20,6 +14,7 @@ use crate::{
     engines::{Engine, Launch, Stage},
     gateway::{Backend, Servers},
     history::History,
+    logs,
     process::{Process, ProcessExit},
     recipe::Recipe,
     security,
@@ -88,7 +83,6 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
         return Ok(());
     }
     let size = history.pulled(recipe, &snapshot.path)?;
-    let mut output = security::private_file(&log, true)?;
     let (mut process, backend, _socket) = loop {
         if cancel.is_cancelled() {
             return Ok(());
@@ -103,12 +97,12 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
             socket: &socket.0,
             key: &security::random_key()?,
         };
-        let offset = output.metadata()?.len();
-        let error = match start(launch, &output, offset, phase, cancel, deadline).await {
+        let cursor = logs::Cursor::end(&log)?;
+        let error = match start(launch, &log, cursor, phase, cancel, deadline).await {
             Ok((process, client)) => break (process, client, socket),
             Err(error) => error,
         };
-        if !memory_failure(&error, &output, offset, engine) {
+        if !memory_failure(&error, &log, cursor, engine) {
             return Err(error);
         }
         let error = error.context("Not enough memory to start the model");
@@ -121,12 +115,18 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
         let Some(victim) = servers.evict_idle().await else {
             return Err(error);
         };
-        let _ = writeln!(
-            output,
-            "cook: Unloaded {victim} to free memory. Retrying {}",
-            recipe.name
+        let _ = logs::append(
+            &log,
+            format!(
+                "cook: Unloaded {victim} to free memory. Retrying {}\n",
+                recipe.name
+            )
+            .as_bytes(),
         );
-        eprintln!("Unloaded {victim} to free memory for {}", recipe.name);
+        logs::server(format_args!(
+            "Unloaded {victim} to free memory for {}",
+            recipe.name
+        ));
     };
 
     // Once ready, an engine exit is final. Only startup can trigger eviction.
@@ -149,8 +149,8 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
 // One attempt owns its process group until it either becomes ready or stops.
 async fn start(
     launch: Launch<'_>,
-    output: &fs::File,
-    offset: u64,
+    output: &Path,
+    cursor: logs::Cursor,
     phase: &watch::Sender<Phase>,
     cancel: &CancellationToken,
     deadline: Instant,
@@ -159,7 +159,8 @@ async fn start(
     let socket = launch.socket;
     let mut progress = Startup {
         stage: Stage::Starting(engine.name()),
-        offset,
+        cursor,
+        overlap: Vec::new(),
     };
     phase.send_replace(Phase::Engine(progress.stage));
     let client = Backend::new(
@@ -186,18 +187,18 @@ async fn start(
 
 struct Startup {
     stage: Stage,
-    offset: u64,
+    cursor: logs::Cursor,
+    overlap: Vec<u8>,
 }
 
 impl Startup {
-    fn poll(&mut self, log: &fs::File, engine: &dyn Engine) -> Option<Stage> {
+    fn poll(&mut self, log: &Path, engine: &dyn Engine) -> Option<Stage> {
         // Bound work per health check and overlap reads so a marker split
         // across writes still matches. Missing output never blocks startup.
-        let mut bytes = [0; 16 * 1024];
-        let n = log.read_at(&mut bytes, self.offset).ok()?;
-        self.offset += n.saturating_sub(64) as u64;
-        let text = String::from_utf8_lossy(&bytes[..n]);
-        let stage = engine.startup_stage(&text)?;
+        self.cursor.copy(log, &mut self.overlap, 16 * 1024).ok()?;
+        let stage = engine.startup_stage(&String::from_utf8_lossy(&self.overlap));
+        self.overlap.drain(..self.overlap.len().saturating_sub(64));
+        let stage = stage?;
         if stage <= self.stage {
             return None;
         }
@@ -210,7 +211,7 @@ impl Startup {
         process: &mut Process,
         client: &Backend,
         engine: &dyn Engine,
-        output: &fs::File,
+        output: &Path,
         phase: &watch::Sender<Phase>,
         socket: &Path,
     ) -> Result<()> {
@@ -237,7 +238,12 @@ impl Startup {
 
 // Only inspect this attempt's output, even on a quick exit before the first
 // readiness poll. A signal or generic exit code alone isn't evidence of OOM.
-fn memory_failure(error: &anyhow::Error, log: &fs::File, start: u64, engine: &dyn Engine) -> bool {
+fn memory_failure(
+    error: &anyhow::Error,
+    log: &Path,
+    start: logs::Cursor,
+    engine: &dyn Engine,
+) -> bool {
     if let Some(error) = error.downcast_ref::<std::io::Error>() {
         return error.kind() == std::io::ErrorKind::OutOfMemory;
     }
@@ -245,14 +251,9 @@ fn memory_failure(error: &anyhow::Error, log: &fs::File, start: u64, engine: &dy
     {
         return false;
     }
-    let Ok(end) = log.metadata().map(|m| m.len()) else {
+    let Ok(bytes) = start.tail(log, 64 * 1024) else {
         return false;
     };
-    let offset = start.max(end.saturating_sub(64 * 1024));
-    let mut bytes = vec![0; end.saturating_sub(offset) as usize];
-    if log.read_exact_at(&mut bytes, offset).is_err() {
-        return false;
-    }
     let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
     text.lines()
         .any(|line| line.trim_end().ends_with("memoryerror"))
@@ -343,13 +344,14 @@ mod tests {
             ("lfm3", "MPS backend out of memory"),
         ] {
             let recipe = Recipe::load(home.path(), &model.parse().unwrap()).unwrap();
-            let mut log = tempfile::tempfile().unwrap();
-            writeln!(log, "{diagnostic}").unwrap();
+            let log = home.path().join(format!("{model}.log"));
             let engine = recipe.engine.as_ref();
-            assert!(memory_failure(&exit, &log, 0, engine));
-            assert!(!memory_failure(&missing, &log, 0, engine));
-            let next = log.metadata().unwrap().len();
-            writeln!(log, "invalid model format").unwrap();
+            let start = logs::Cursor::end(&log).unwrap();
+            logs::append(&log, format!("{diagnostic}\n").as_bytes()).unwrap();
+            assert!(memory_failure(&exit, &log, start, engine));
+            assert!(!memory_failure(&missing, &log, start, engine));
+            let next = logs::Cursor::end(&log).unwrap();
+            logs::append(&log, b"invalid model format\n").unwrap();
             assert!(!memory_failure(&exit, &log, next, engine));
             assert!(memory_failure(&no_memory, &log, next, engine));
         }
@@ -360,19 +362,29 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let recipe = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
         let engine = recipe.engine.as_ref();
-        let mut log = tempfile::tempfile().unwrap();
+        let log = home.path().join("lfm3.log");
+        let prefix = b"MLX-LM model loa";
+        fs::File::create(&log)
+            .unwrap()
+            .set_len(10_000_000 - prefix.len() as u64)
+            .unwrap();
         let mut startup = Startup {
-            offset: 0,
+            cursor: logs::Cursor::end(&log).unwrap(),
+            overlap: Vec::new(),
             stage: Stage::Starting(engine.name()),
         };
-        log.write_all(&[b'x'; 256]).unwrap();
-        write!(log, "MLX-LM model loa").unwrap();
+        logs::append(&log, prefix).unwrap();
         assert_eq!(startup.poll(&log, engine), None);
-        writeln!(log, "ded in 0.08s").unwrap();
+        logs::append(&log, b"ded in 0.08s\n").unwrap();
+        assert!(home.path().join("lfm3.log.1").exists());
         assert_eq!(startup.poll(&log, engine), Some(Stage::Cache));
-        writeln!(log, "Resolved architecture: Lfm3ForCausalLM").unwrap();
+        logs::append(&log, b"Resolved architecture: Lfm3ForCausalLM\n").unwrap();
         assert_eq!(startup.poll(&log, engine), None);
-        writeln!(log, "Warming up model...\nStarting vLLM server on unix:").unwrap();
+        logs::append(
+            &log,
+            b"Warming up model...\nStarting vLLM server on unix:\n",
+        )
+        .unwrap();
         assert_eq!(startup.poll(&log, engine), Some(Stage::Readiness));
         assert_eq!(startup.poll(&log, engine), None);
     }

@@ -70,6 +70,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.headers.get("x-test-log"):
+            print("stdout", flush=True)
+            print("stderr", file=sys.stderr, flush=True)
         if self.headers.get("x-test-delay"):
             time.sleep(float(self.headers["x-test-delay"]))
         if self.headers.get("x-test-stream"):

@@ -22,7 +22,7 @@ use crate::{
     ModelName, controller,
     history::{self, ModelState},
     lifetime::{Activity, TTL_HEADER},
-    logs::Event,
+    logs::{self, Event},
 };
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -346,7 +346,7 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
         && let Err(error) = controller.history.used(backend.model.as_str())
     {
         gateway.log_failure(&backend, "catalog_update_failed", None);
-        eprintln!("Cannot record model use: {error:#}");
+        logs::server(format_args!("Cannot record model use: {error:#}"));
     }
     let mut headers = response.headers().clone();
     clean_headers(&mut headers);

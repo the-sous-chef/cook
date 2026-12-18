@@ -5,7 +5,6 @@ pub(crate) mod auth;
 use std::{
     collections::BTreeSet,
     fs,
-    io::Write,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -572,8 +571,7 @@ fn validate_complete(
 }
 
 fn record(log: &Path, message: &str) -> Result<()> {
-    writeln!(security::private_file(log, true)?, "cook: {message}")?;
-    Ok(())
+    crate::logs::append(log, format!("cook: {message}\n").as_bytes())
 }
 
 struct Partial(PathBuf);
