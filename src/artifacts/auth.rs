@@ -1,5 +1,8 @@
 //! Read the active Hugging Face login without touching the Hub's model cache.
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{env, ffi::OsString, fmt, path::PathBuf};
+
+use anyhow::{Context, Result};
+use reqwest::{Response, StatusCode};
 
 use crate::security;
 
@@ -35,6 +38,49 @@ fn resolve(get: impl Fn(&str) -> Option<OsString>) -> Option<String> {
 fn clean(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic())).then(|| value.to_owned())
+}
+
+// Keep the HTTP status for structured logs while giving the caller a safe,
+// actionable message. Never echo response text or signed download URLs.
+#[derive(Debug)]
+pub(super) struct Denied(String);
+
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub(super) fn check_access(response: &Response, repo: &str, signed_in: bool) -> Result<()> {
+    let code = response
+        .headers()
+        .get("x-error-code")
+        .and_then(|v| v.to_str().ok());
+    let url = format!("https://huggingface.co/{repo}");
+    let problem = match (response.status(), code) {
+        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, Some("GatedRepo")) => {
+            format!("This model is gated. Request access or accept the terms at {url}.")
+        }
+        (StatusCode::FORBIDDEN, _) => {
+            format!(
+                "Hugging Face denied access. Check permissions and any access requirements at {url}."
+            )
+        }
+        (StatusCode::UNAUTHORIZED, _) | (StatusCode::NOT_FOUND, Some("RepoNotFound")) => {
+            format!("Cannot access {url}. Check the repository name and account permissions.")
+        }
+        _ => return Ok(()),
+    };
+    let hint = if signed_in {
+        "Check that the token has read access. Update 'HF_TOKEN' or run 'hf auth login' again."
+    } else {
+        "Run 'hf auth login' or set 'HF_TOKEN' to a token with read access."
+    };
+    response
+        .error_for_status_ref()
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| Denied(format!("{problem} {hint}")))?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -218,6 +218,12 @@ then `$HF_HOME/token`. The default is `~/.cache/huggingface/token` or
 `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`. With no credentials Cook downloads
 anonymously. Cook leaves token storage and renewal to Hugging Face.
 
+If Hugging Face denies a download, Cook links to the repository and
+explains how to sign in or check access. For a [gated model](https://huggingface.co/docs/hub/en/models-gated#access-gated-models-as-a-user),
+open that page in a browser, sign in with the account that owns the token,
+and accept any terms or request access. Some publishers review requests
+before granting access. Retry the Cook command after approval.
+
 In a terminal, `pull` and `up` show the current file and its position, such
 as `[2/8] tokenizer.json`. Cook uses the pinned revision's file list
 to count missing files. On a retry, the count excludes completed files.

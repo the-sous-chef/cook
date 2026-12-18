@@ -314,12 +314,19 @@ struct Fetch<'a> {
 }
 
 impl Fetch<'_> {
-    fn request(&self, url: String) -> reqwest::RequestBuilder {
+    async fn request(&self, url: String) -> Result<reqwest::Response> {
         let mut request = self.client.get(url);
         if let Some(token) = self.token {
             request = request.bearer_auth(token);
         }
-        request
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        // Do not mistake a storage provider's expired redirect for a Hub login error.
+        if response.status().is_client_error()
+            && response.url().origin().ascii_serialization() == self.origin
+        {
+            auth::check_access(&response, &self.source.id, self.token.is_some())?;
+        }
+        Ok(response)
     }
 
     async fn inventory(&self) -> Result<BTreeSet<String>> {
@@ -337,11 +344,15 @@ impl Fetch<'_> {
                 "{}/api/models/{}/revision/{}?expand=siblings",
                 self.origin, self.source.id, self.source.revision
             ))
-            .send()
             .await?
-            .error_for_status()?;
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
             ensure!(
                 bytes.len() + chunk.len() <= 2 * 1024 * 1024,
                 "Model listing is too large"
@@ -381,9 +392,10 @@ impl Fetch<'_> {
         }
         // A listing gives us a count up front. If unavailable, probe each
         // optional file and start showing the count once we know the weights.
-        let Ok(Ok(listed)) = tokio::time::timeout(Duration::from_secs(5), self.inventory()).await
-        else {
-            return Ok(names);
+        let listed = match tokio::time::timeout(Duration::from_secs(5), self.inventory()).await {
+            Ok(Ok(listed)) => listed,
+            Ok(Err(error)) if error.is::<auth::Denied>() => return Err(error),
+            _ => return Ok(names),
         };
         names.retain(|name| cached(name) || listed.contains(*name));
         let missing = names.iter().filter(|name| !cached(name)).count();
@@ -436,7 +448,6 @@ impl Fetch<'_> {
             self.origin, self.source.id, self.source.revision
         ));
         let mut response = request
-            .send()
             .await
             .with_context(|| format!("Cannot download {name}"))?;
         if response.status() == reqwest::StatusCode::NOT_FOUND && !required {
@@ -445,6 +456,7 @@ impl Fetch<'_> {
         }
         response
             .error_for_status_ref()
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Cannot download required model artifact {name}"))?;
         transfer.total = response.content_length();
         let partial = Partial::new(self.snapshot)?;
@@ -452,7 +464,11 @@ impl Fetch<'_> {
         let start = Instant::now();
         let mut progress = start;
         let mut last_log = start;
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
             transfer.bytes += chunk.len() as u64;
             let limit = if name.ends_with(".safetensors") {
                 1024 * 1024 * 1024 * 1024u64
@@ -700,6 +716,131 @@ mod tests {
         )
         .unwrap();
         Recipe::load(home, &crate::ModelName::lfm3()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn hub_errors_explain_login_and_gated_access_without_echoing_secrets() {
+        for (status, code, token, listing, hint) in [
+            (
+                StatusCode::UNAUTHORIZED,
+                "",
+                None,
+                true,
+                "Run 'hf auth login'",
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                "",
+                Some("fixture-secret"),
+                false,
+                "Update 'HF_TOKEN'",
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "GatedRepo",
+                Some("fixture-secret"),
+                false,
+                "Request access",
+            ),
+            (StatusCode::FORBIDDEN, "", None, true, "Check permissions"),
+            (
+                StatusCode::NOT_FOUND,
+                "RepoNotFound",
+                None,
+                true,
+                "repository name",
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let recipe = recipe(home.path());
+            let requests = Arc::new(AtomicUsize::new(0));
+            let count = requests.clone();
+            let app = Router::new().fallback(move |request: Request| {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if !listing && request.uri().path().starts_with("/api/") {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    (
+                        status,
+                        [
+                            ("x-error-code", code),
+                            ("x-error-message", "private-header"),
+                        ],
+                        "private-body",
+                    )
+                        .into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let phase = watch::channel(Phase::Downloading(None)).0;
+            let log = home.path().join("test.log");
+            let error =
+                acquire_with_client(&recipe, home.path(), &log, &client, &origin, token, &phase)
+                    .await
+                    .err()
+                    .unwrap();
+            server.abort();
+            assert_eq!(requests.load(Ordering::SeqCst), if listing { 1 } else { 2 });
+            assert_eq!(
+                error.downcast_ref::<reqwest::Error>().unwrap().status(),
+                Some(status)
+            );
+            let message = format!("{error:#}");
+            assert!(message.contains(hint), "{message}");
+            assert!(message.contains("https://huggingface.co/cook-tests/download-model"));
+            for private in ["fixture-secret", "private-header", "private-body", &origin] {
+                assert!(!message.contains(private));
+                assert!(!fs::read_to_string(&log).unwrap().contains(private));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redirected_storage_error_hides_signed_url_and_skips_login_advice() {
+        let storage = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!(
+            "http://{}/blob?signature=private-signature",
+            storage.local_addr().unwrap()
+        );
+        let store = Router::new().fallback(|request: Request| async move {
+            assert!(!request.headers().contains_key("authorization"));
+            StatusCode::FORBIDDEN
+        });
+        let storage = tokio::spawn(async move { axum::serve(storage, store).await.unwrap() });
+        let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", hub.local_addr().unwrap());
+        let redirect = Router::new().fallback(move || {
+            let response = axum::response::Redirect::temporary(&location);
+            async move { response }
+        });
+        let hub = tokio::spawn(async move { axum::serve(hub, redirect).await.unwrap() });
+        let home = tempfile::tempdir().unwrap();
+        let recipe = recipe(home.path());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let phase = watch::channel(Phase::Downloading(None)).0;
+        let log = home.path().join("test.log");
+        let error = acquire_with_client(
+            &recipe,
+            home.path(),
+            &log,
+            &client,
+            &origin,
+            Some("fixture-secret"),
+            &phase,
+        )
+        .await
+        .err()
+        .unwrap();
+        storage.abort();
+        hub.abort();
+        let message = format!("{error:#}");
+        assert!(message.contains("403"), "{message}");
+        assert!(!message.contains("private-signature"));
+        assert!(!message.contains("hf auth login"));
     }
 
     #[tokio::test]
