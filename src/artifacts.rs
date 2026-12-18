@@ -1,8 +1,10 @@
 //! Cook owns model acquisition; engines receive a complete local snapshot.
 
+mod auth;
+
 use std::{
     collections::BTreeSet,
-    env, fs,
+    fs,
     io::Write,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -134,7 +136,16 @@ pub(crate) async fn acquire(
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
         .build()?;
-    acquire_with_client(recipe, home, log, &client, "https://huggingface.co", phase).await
+    acquire_with_client(
+        recipe,
+        home,
+        log,
+        &client,
+        "https://huggingface.co",
+        auth::token().as_deref(),
+        phase,
+    )
+    .await
 }
 
 async fn acquire_with_client(
@@ -143,6 +154,7 @@ async fn acquire_with_client(
     log: &Path,
     client: &reqwest::Client,
     origin: &str,
+    token: Option<&str>,
     phase: &watch::Sender<Phase>,
 ) -> Result<Snapshot> {
     let download = Download {
@@ -150,6 +162,7 @@ async fn acquire_with_client(
         log,
         client,
         origin,
+        token,
         phase,
         engine: recipe.engine.as_ref(),
     };
@@ -177,6 +190,7 @@ struct Download<'a> {
     log: &'a Path,
     client: &'a reqwest::Client,
     origin: &'a str,
+    token: Option<&'a str>,
     phase: &'a watch::Sender<Phase>,
     engine: &'a dyn Engine,
 }
@@ -188,6 +202,7 @@ impl Download<'_> {
             log,
             client,
             origin,
+            token,
             phase,
             engine,
         } = self;
@@ -249,6 +264,7 @@ impl Download<'_> {
             required,
             client,
             origin,
+            token,
             snapshot: &snapshot,
             phase,
             log,
@@ -289,6 +305,7 @@ struct Fetch<'a> {
     required: &'static [&'static str],
     client: &'a reqwest::Client,
     origin: &'a str,
+    token: Option<&'a str>,
     snapshot: &'a Path,
     phase: &'a watch::Sender<Phase>,
     log: &'a Path,
@@ -299,10 +316,8 @@ struct Fetch<'a> {
 impl Fetch<'_> {
     fn request(&self, url: String) -> reqwest::RequestBuilder {
         let mut request = self.client.get(url);
-        if let Some(token) =
-            env::var_os("HF_TOKEN").or_else(|| env::var_os("HUGGING_FACE_HUB_TOKEN"))
-        {
-            request = request.bearer_auth(token.to_string_lossy());
+        if let Some(token) = self.token {
+            request = request.bearer_auth(token);
         }
         request
     }
@@ -584,6 +599,7 @@ mod tests {
     struct Hub {
         requests: Arc<AtomicUsize>,
         no_listing: bool,
+        authenticated: bool,
         alternative_weights: bool,
         positions: Option<watch::Receiver<Phase>>,
         fail_weight: Arc<AtomicBool>,
@@ -593,6 +609,14 @@ mod tests {
 
     async fn serve(State(hub): State<Hub>, request: Request) -> Response {
         hub.requests.fetch_add(1, Ordering::SeqCst);
+        let expected = hub.authenticated.then_some("Bearer fixture-token");
+        assert_eq!(
+            request
+                .headers()
+                .get("authorization")
+                .map(|v| v.to_str().unwrap()),
+            expected
+        );
         if request.uri().path().starts_with("/api/models/") {
             assert_eq!(
                 request.uri().path_and_query().unwrap().as_str(),
@@ -694,6 +718,7 @@ mod tests {
         let (phase, updates) = watch::channel(Phase::Downloading(None));
         let hub = Hub {
             alternative_weights,
+            authenticated: true,
             positions: Some(updates),
             ..Hub::default()
         };
@@ -713,9 +738,17 @@ mod tests {
             .join("models/cook-tests/download-model")
             .join("d".repeat(40));
         assert!(
-            acquire_with_client(&recipe, home.path(), &log, &client, &origin, &phase)
-                .await
-                .is_err()
+            acquire_with_client(
+                &recipe,
+                home.path(),
+                &log,
+                &client,
+                &origin,
+                Some("fixture-token"),
+                &phase
+            )
+            .await
+            .is_err()
         );
         assert!(!snapshot.join("complete.json").exists());
         assert!(!snapshot.join("model-1.safetensors").exists());
@@ -726,10 +759,18 @@ mod tests {
         assert_eq!(hub.requests.load(Ordering::SeqCst), 5);
         hub.fail_weight.store(false, Ordering::SeqCst);
         assert_eq!(
-            acquire_with_client(&recipe, home.path(), &log, &client, &origin, &phase)
-                .await
-                .unwrap()
-                .path,
+            acquire_with_client(
+                &recipe,
+                home.path(),
+                &log,
+                &client,
+                &origin,
+                Some("fixture-token"),
+                &phase
+            )
+            .await
+            .unwrap()
+            .path,
             snapshot
         );
         let Phase::Downloading(Some(transfer)) = phase.borrow().clone() else {
@@ -745,9 +786,17 @@ mod tests {
         assert!(!snapshot.join("model.safetensors").exists());
         let requests = hub.requests.load(Ordering::SeqCst);
         server.abort();
-        acquire_with_client(&recipe, home.path(), &log, &client, &origin, &phase)
-            .await
-            .unwrap();
+        acquire_with_client(
+            &recipe,
+            home.path(),
+            &log,
+            &client,
+            &origin,
+            Some("fixture-token"),
+            &phase,
+        )
+        .await
+        .unwrap();
         assert_eq!(hub.requests.load(Ordering::SeqCst), requests);
         assert!(fs::read_dir(&snapshot).unwrap().all(|entry| {
             !entry
@@ -785,6 +834,7 @@ mod tests {
                 &home.path().join("test.log"),
                 &client,
                 &origin,
+                None,
                 &phase,
             ),
         )
@@ -856,6 +906,7 @@ mod tests {
             required: recipe.engine.required_metadata(Role::Main),
             client: &client,
             origin: &origin,
+            token: None,
             snapshot: home.path(),
             phase: &phase,
             log: &log,
@@ -892,6 +943,7 @@ mod tests {
             required: recipe.engine.required_metadata(Role::Main),
             client: &client,
             origin: &origin,
+            token: None,
             snapshot: home.path(),
             phase: &watch::channel(Phase::Downloading(None)).0,
             log: &log,
@@ -984,7 +1036,8 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let phase = watch::channel(Phase::Downloading(None)).0;
         let log = home.path().join("test.log");
-        let acquire = || acquire_with_client(&recipe, home.path(), &log, &client, &origin, &phase);
+        let acquire =
+            || acquire_with_client(&recipe, home.path(), &log, &client, &origin, None, &phase);
         assert!(acquire().await.is_err());
         assert!(main_path.join("complete.json").is_file());
         assert!(!draft_path.join("complete.json").exists());

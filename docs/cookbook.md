@@ -209,8 +209,15 @@ still used by another catalog entry or active worker.
 Cook downloads missing files directly into its own snapshot. It ignores
 the shared Hugging Face cache, even if another app has already downloaded
 the same revision. Two Cook recipes that use the same repository and
-revision share one snapshot. Cook uses download credentials such as
-`HF_TOKEN` only during acquisition and logs progress in `<model>.log`.
+revision share one snapshot. Cook logs progress in `<model>.log`.
+
+Cook uses `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` for model downloads. Otherwise
+it reads the active token saved by `hf auth login`. Cook checks `HF_TOKEN_PATH`,
+then `$HF_HOME/token`. The default is `~/.cache/huggingface/token` or
+`$XDG_CACHE_HOME/huggingface/token` when set. To ignore a saved login, set
+`HF_HUB_DISABLE_IMPLICIT_TOKEN=1`. With no credentials Cook downloads
+anonymously. Cook leaves token storage and renewal to Hugging Face.
+
 In a terminal, `pull` and `up` show the current file and its position, such
 as `[2/8] tokenizer.json`. Cook uses the pinned revision's file list
 to count missing files. On a retry, the count excludes completed files.

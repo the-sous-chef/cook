@@ -354,6 +354,18 @@ async fn connect_or_launch(config: &Config) -> Result<(UnixStream, bool)> {
     let log = security::private_file(&config.home.join("controller.log"), true)?;
     let offset = log.metadata()?.len();
     let mut command = security::command(env::current_exe()?);
+    // The downloader uses the caller's active Hub login. Keep the Hub cache
+    // and its configuration out of inference and runtime setup processes.
+    for name in [
+        "HF_HOME",
+        "HF_TOKEN_PATH",
+        "XDG_CACHE_HOME",
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN",
+    ] {
+        if let Some(value) = env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command
         .args(["start", "--foreground"])
         .current_dir(&config.home)
