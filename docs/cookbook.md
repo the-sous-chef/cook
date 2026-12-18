@@ -211,12 +211,18 @@ the shared Hugging Face cache, even if another app has already downloaded
 the same revision. Two Cook recipes that use the same repository and
 revision share one snapshot. Cook logs progress in `<model>.log`.
 
-Cook uses `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` for model downloads. Otherwise
-it reads the active token saved by `hf auth login`. Cook checks `HF_TOKEN_PATH`,
-then `$HF_HOME/token`. The default is `~/.cache/huggingface/token` or
-`$XDG_CACHE_HOME/huggingface/token` when set. To ignore a saved login, set
+Each `cook pull` or `cook up` checks the current shell for `HF_TOKEN`, then
+`HUGGING_FACE_HUB_TOKEN`. Otherwise Cook reads the active token saved by
+`hf auth login`. Set `HF_TOKEN_PATH` to choose the token file. Its default
+is `$HF_HOME/token`, usually `~/.cache/huggingface/token`. Cook also respects
+`XDG_CACHE_HOME` when `HF_HOME` is unset. To ignore a saved login, set
 `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`. With no credentials Cook downloads
-anonymously. Cook leaves token storage and renewal to Hugging Face.
+anonymously. Hugging Face manages token storage and renewal.
+
+After login, logout or a token change, run the command again. Cook picks up
+the change without a server restart. An in-progress download keeps the
+credentials it started with, even if another client joins. Signing out
+leaves downloaded files in the local cache.
 
 If Hugging Face denies a download, Cook links to the repository and
 explains how to sign in or check access. For a [gated model](https://huggingface.co/docs/hub/en/models-gated#access-gated-models-as-a-user),

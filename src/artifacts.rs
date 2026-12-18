@@ -1,6 +1,6 @@
 //! Cook owns model acquisition; engines receive a complete local snapshot.
 
-mod auth;
+pub(crate) mod auth;
 
 use std::{
     collections::BTreeSet,
@@ -127,6 +127,7 @@ pub(crate) async fn acquire(
     home: &Path,
     log: &Path,
     phase: &watch::Sender<Phase>,
+    hf_token: Option<String>,
 ) -> Result<Snapshot> {
     phase.send_replace(Phase::Downloading(None));
     let client = reqwest::Client::builder()
@@ -142,7 +143,7 @@ pub(crate) async fn acquire(
         log,
         &client,
         "https://huggingface.co",
-        auth::token().as_deref(),
+        hf_token.as_deref(),
         phase,
     )
     .await

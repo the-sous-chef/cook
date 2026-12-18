@@ -135,6 +135,9 @@ impl Config {
     }
 }
 
+// Allow room for a Hub token in the private, newline-delimited control frame.
+const MAX_CONTROL_BYTES: usize = 32 * 1024;
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Request {
@@ -147,6 +150,8 @@ pub(crate) enum Request {
         action: ModelAction,
         #[serde(default)]
         progress: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hf_token: Option<String>,
     },
     Remove {
         model: ModelName,
@@ -316,6 +321,7 @@ async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
             model,
             action: ModelAction::StopModel,
             progress: false,
+            hf_token: None,
         },
         None => Request::Shutdown,
     };
@@ -342,6 +348,8 @@ async fn prepare_model(config: &Config, model: ModelName, action: ModelAction) -
             model,
             action,
             progress: progress::Line::enabled(),
+            // The controller can outlive this shell, login, or account.
+            hf_token: artifacts::auth::token(),
         },
     )
     .await
@@ -354,18 +362,6 @@ async fn connect_or_launch(config: &Config) -> Result<(UnixStream, bool)> {
     let log = security::private_file(&config.home.join("controller.log"), true)?;
     let offset = log.metadata()?.len();
     let mut command = security::command(env::current_exe()?);
-    // The downloader uses the caller's active Hub login. Keep the Hub cache
-    // and its configuration out of inference and runtime setup processes.
-    for name in [
-        "HF_HOME",
-        "HF_TOKEN_PATH",
-        "XDG_CACHE_HOME",
-        "HF_HUB_DISABLE_IMPLICIT_TOKEN",
-    ] {
-        if let Some(value) = env::var_os(name) {
-            command.env(name, value);
-        }
-    }
     command
         .args(["start", "--foreground"])
         .current_dir(&config.home)
@@ -427,7 +423,12 @@ async fn send_request(mut stream: UnixStream, request: &impl Serialize) -> Resul
     );
     let mut bytes = serde_json::to_vec(request)?;
     bytes.push(b'\n');
+    anyhow::ensure!(
+        bytes.len() <= MAX_CONTROL_BYTES,
+        "Cook request too large. Check the length of your Hugging Face token."
+    );
     stream.write_all(&bytes).await?;
+    drop(bytes);
     let mut reader = BufReader::new(stream);
     let mut display = progress::Line::default();
     timeout(runtime::MAX_STARTUP + Duration::from_secs(100), async {

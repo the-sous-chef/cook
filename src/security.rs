@@ -115,15 +115,7 @@ pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
     // Exclude inherited package indexes, engine settings and loader overrides.
     command.env_clear();
     for name in [
-        "HOME",
-        "PATH",
-        "USER",
-        "LOGNAME",
-        "TMPDIR",
-        "LANG",
-        "LC_ALL",
-        "HF_TOKEN",
-        "HUGGING_FACE_HUB_TOKEN",
+        "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL",
     ] {
         if let Some(value) = env::var_os(name) {
             command.env(name, value);

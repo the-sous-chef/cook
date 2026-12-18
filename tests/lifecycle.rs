@@ -165,6 +165,9 @@ impl Fixture {
             .env_remove("COLUMNS")
             .env("COOK_HOME", self.home.path())
             .env("HF_HOME", self.home.path().join("external-hf"))
+            .env_remove("HF_TOKEN")
+            .env_remove("HF_TOKEN_PATH")
+            .env_remove("HUGGING_FACE_HUB_TOKEN")
             .env("HF_HUB_CACHE", self.home.path().join("external-hf/hub"))
             .env("COOK_PORT", self.port.to_string())
             .kill_on_drop(true);
@@ -2125,6 +2128,100 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
     for file in ["control.sock", "api-key", "models", "runtimes"] {
         assert!(!home.path().join(file).exists(), "listing created {file}");
     }
+}
+
+#[tokio::test]
+async fn each_download_uses_the_calling_shells_current_hugging_face_login() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let home = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let token = home.path().join("active-token");
+    let listener = tokio::net::UnixListener::bind(home.path().join("control.sock")).unwrap();
+    // One controller stays up while multiple shells log in, switch, and log out.
+    for (verb, saved, explicit, expected) in [
+        ("pull", Some("first"), None, Some("first")),
+        ("up", Some("second"), None, Some("second")),
+        ("pull", Some("second"), Some("shell"), Some("shell")),
+        ("up", Some("second"), Some("rotated"), Some("rotated")),
+        ("pull", None, None, None),
+        ("down", Some("third"), Some("shell"), None),
+        ("start", Some("third"), Some("shell"), None),
+    ] {
+        if let Some(value) = saved {
+            fs::write(&token, format!("{value}\n")).unwrap();
+        } else {
+            fs::remove_file(&token).unwrap();
+        }
+        let mut client = Command::new(env!("CARGO_BIN_EXE_cook"));
+        client
+            .arg(verb)
+            .env("COOK_HOME", home.path())
+            .env("HF_TOKEN_PATH", &token)
+            .env_remove("HF_TOKEN")
+            .env_remove("HUGGING_FACE_HUB_TOKEN")
+            .env_remove("HF_HUB_DISABLE_IMPLICIT_TOKEN");
+        if verb != "start" {
+            client.arg("lfm3");
+        }
+        if let Some(value) = explicit {
+            client.env("HF_TOKEN", value);
+        }
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["model"]["hf_token"].as_str(), expected);
+            if expected.is_none() {
+                assert!(!line.contains("hf_token"));
+            }
+            stream
+                .write_all(b"{\"ok\":true,\"message\":\"ready\"}\n")
+                .await
+                .unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(client.output(), serve)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap().status.success());
+    }
+}
+
+#[tokio::test]
+async fn controller_accepts_long_tokens_without_persisting_them_or_passing_them_to_engines() {
+    let fixture = Fixture::new().await;
+    let token = "test-login-".repeat(200);
+    for verb in ["pull", "up"] {
+        let output = fixture
+            .command(verb)
+            .env("HF_TOKEN", &token)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        for data in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(data).contains("test-login-"));
+        }
+    }
+    for file in [
+        "controller.log",
+        "lfm3.log",
+        "models.json",
+        "engine-args.json",
+        "observed-env.json",
+    ] {
+        let data = fs::read_to_string(fixture.home.path().join(file)).unwrap();
+        assert!(!data.contains("test-login-"), "{file}");
+    }
+    fixture.finish().await;
 }
 
 #[tokio::test]

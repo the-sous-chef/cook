@@ -44,6 +44,10 @@ For this retry decision, Cook compares the combined size of the model and
 draft snapshots with installed RAM. The estimate can differ from actual
 memory use.
 
+For [private or gated Hugging Face models](docs/cookbook.md#model-acquisition),
+run `hf auth login` or set `HF_TOKEN` in the shell running `cook pull` or
+`cook up`. The next download uses the current login without restarting Cook.
+
 `cook pull qwen4` downloads the 4-bit Qwen4-35B-A3B model and its draft
 without installing Splash. On the first `up`, Cook installs the verified
 Splash release in its own cache. The package includes Python.

@@ -19,7 +19,7 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
-    Config, ModelAction, ModelName, Request, Response, artifacts,
+    Config, ModelAction, ModelName, Request, Response,
     engines::Stage,
     gateway::{Gateway, Servers},
     history::History,
@@ -196,12 +196,18 @@ async fn handle(
     let mut line = String::new();
     timeout(
         Duration::from_secs(5),
-        (&mut read).take(1024).read_line(&mut line),
+        (&mut read)
+            .take(crate::MAX_CONTROL_BYTES as u64)
+            .read_line(&mut line),
     )
     .await??;
     if line.is_empty() {
         return Ok(());
     }
+    anyhow::ensure!(
+        line.ends_with('\n'),
+        "Incomplete or oversized control request"
+    );
     let request = serde_json::from_str::<Request>(&line).or_else(|error| {
         // Pre-selection clients sent just the LFM3 action.
         serde_json::from_str::<ModelAction>(&line)
@@ -209,9 +215,11 @@ async fn handle(
                 model: ModelName::lfm3(),
                 action,
                 progress: false,
+                hf_token: None,
             })
             .map_err(|_| error)
     });
+    drop(line);
     let ttl = match &request {
         Ok(
             Request::Start { ttl }
@@ -250,6 +258,7 @@ async fn handle(
             model,
             action,
             progress,
+            hf_token,
         }) => {
             let run = !matches!(action, ModelAction::Pull);
             // Each socket carries one request. Watch for EOF independently of
@@ -257,7 +266,7 @@ async fn handle(
             tokio::select! {
                 biased;
                 _ = read.fill_buf(), if !run => return Ok(()),
-                result = work(config, &state, model, run, progress.then_some(&mut write)) => result,
+                result = work(config, &state, model, run, hf_token, progress.then_some(&mut write)) => result,
             }
         }
         Ok(Request::Remove { model }) => remove(&state, &model).await,
@@ -289,6 +298,7 @@ async fn work(
     state: &State,
     model: ModelName,
     run: bool,
+    hf_token: Option<String>,
     mut display: Option<&mut tokio::net::unix::OwnedWriteHalf>,
 ) -> Result<String> {
     let (mut phase, started, reused, _puller) = {
@@ -348,19 +358,18 @@ async fn work(
             let history = state.history.clone();
             let started = Instant::now();
             let task = tokio::spawn(async move {
+                let job = model::Job {
+                    config: &worker_config,
+                    recipe: &recipe,
+                    cancel: &worker_cancel,
+                    phase: &sender,
+                    history: &history,
+                    hf_token,
+                };
                 let result = if let Some(slot) = slot {
-                    model::run(
-                        &worker_config,
-                        &recipe,
-                        &worker_cancel,
-                        &sender,
-                        &servers,
-                        slot,
-                        &history,
-                    )
-                    .await
+                    model::run(job, &servers, slot).await
                 } else {
-                    pull(&worker_config, &recipe, &worker_cancel, &history, &sender).await
+                    model::pull(job).await
                 };
                 let outcome = match result {
                     Ok(()) if !run => return,
@@ -491,26 +500,6 @@ fn worker_failure(
         message.push_str(&format!("\nSee {}", path.display()));
     }
     message
-}
-
-async fn pull(
-    config: &Config,
-    recipe: &Recipe,
-    cancel: &CancellationToken,
-    history: &History,
-    phase: &watch::Sender<Phase>,
-) -> Result<()> {
-    let log = config.log(&recipe.name);
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => anyhow::bail!("Model download cancelled"),
-        result = timeout(recipe.engine.startup_timeout(), artifacts::acquire(recipe, &config.home, &log, phase)) => {
-            let snapshot = result.context("Model download timed out")??;
-            history.pulled(recipe, &snapshot.path)?;
-            phase.send_replace(Phase::Ready {cached:snapshot.cached});
-            Ok(())
-        },
-    }
 }
 
 async fn remove(state: &State, model: &ModelName) -> Result<String> {

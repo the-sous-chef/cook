@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result};
 use tokio::{
     sync::watch,
-    time::{Instant, interval, sleep_until, timeout_at},
+    time::{Instant, interval, sleep_until, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -25,15 +25,46 @@ use crate::{
     security,
 };
 
-pub(crate) async fn run(
-    config: &Config,
-    recipe: &Recipe,
-    cancel: &CancellationToken,
-    phase: &watch::Sender<Phase>,
-    servers: &Servers,
-    slot: usize,
-    history: &History,
-) -> Result<()> {
+pub(crate) struct Job<'a> {
+    pub config: &'a Config,
+    pub recipe: &'a Recipe,
+    pub cancel: &'a CancellationToken,
+    pub phase: &'a watch::Sender<Phase>,
+    pub history: &'a History,
+    pub hf_token: Option<String>,
+}
+
+pub(crate) async fn pull(job: Job<'_>) -> Result<()> {
+    let Job {
+        config,
+        recipe,
+        cancel,
+        phase,
+        history,
+        hf_token,
+    } = job;
+    let log = config.log(&recipe.name);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!("Model download cancelled"),
+        result = timeout(recipe.engine.startup_timeout(), artifacts::acquire(recipe, &config.home, &log, phase, hf_token)) => {
+            let snapshot = result.context("Model download timed out")??;
+            history.pulled(recipe, &snapshot.path)?;
+            phase.send_replace(Phase::Ready {cached:snapshot.cached});
+            Ok(())
+        },
+    }
+}
+
+pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<()> {
+    let Job {
+        config,
+        recipe,
+        cancel,
+        phase,
+        history,
+        hf_token,
+    } = job;
     let engine = recipe.engine.as_ref();
     engine.check_platform()?;
     let deadline = Instant::now() + engine.startup_timeout();
@@ -51,7 +82,7 @@ pub(crate) async fn run(
     engine.check_runtime(&runtime.directory)?;
     let snapshot = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        result = timeout_at(deadline, artifacts::acquire(recipe, &config.home, &log, phase)) => result.context("Model acquisition timed out")??,
+        result = timeout_at(deadline, artifacts::acquire(recipe, &config.home, &log, phase, hf_token)) => result.context("Model acquisition timed out")??,
     };
     if cancel.is_cancelled() {
         return Ok(());

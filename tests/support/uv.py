@@ -12,7 +12,7 @@ assert sys.argv[1] == "sync", sys.argv
 runtime = pathlib.Path(sys.argv[sys.argv.index("--project") + 1])
 assert (runtime / "pyproject.toml").exists()
 assert pathlib.Path(os.environ["UV_PROJECT_ENVIRONMENT"]) == runtime / ".venv"
-for name in ["PYTHONPATH", "UV_INDEX", "VLLM_PLUGINS", "HF_ENDPOINT", "HF_HOME", "HF_HUB_CACHE"]:
+for name in ["PYTHONPATH", "UV_INDEX", "VLLM_PLUGINS", "HF_ENDPOINT", "HF_HOME", "HF_HUB_CACHE", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_TOKEN_PATH"]:
     assert name not in os.environ, name
 assert pathlib.Path(sys.argv[sys.argv.index("--config-file") + 1]).exists()
 (home / "runtime-path").write_text(str(runtime))
