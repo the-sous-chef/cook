@@ -315,16 +315,26 @@ If a previous version of Cook is running, use `cook stop` and restart it with
 the new binary. Cook leaves any old `COOK_HOME/api-key` file untouched and
 ignores it.
 
-`cook models` shows a table in most-recently-used order, with name, human-readable
-size, quantization, serving context, engine, status (`loaded` or `stopped`), and
-last use. Unknown values appear as `-`; a model with no recorded use shows
-`never`. A stopped model is not running; its downloaded files remain on disk.
+`cook models` lists local models in order of most recent use. The table
+shows name, size, quantization, context length, engine, status and last use.
+When a model is ready, Cook also shows uptime since readiness and prints
+the shared API address once below the table.
+
+| Status | Meaning |
+| --- | --- |
+| `starting` | Cook is preparing or starting the model. A first download appears in the catalog once the files are ready. |
+| `idle` | The model is ready and has no requests in progress. Cook can unload it to free memory. |
+| `busy` | At least one request or response stream is in progress. |
+| `stopped` | The files are cached and the model is unloaded. |
+
+Unknown values appear as `-`. A model with no recorded use shows `never`.
 An empty catalog suggests `cook pull lfm3`. In JSON mode it returns `[]`.
 
-The table adapts to stdout's terminal width. Narrow views hide engine, last use,
-context, and quantization first, keeping name, size, and status where space allows.
-Long values are truncated with `…`; very small widths show just the name. A
-positive `COLUMNS` environment variable overrides detected width. Piped output
+The table adapts to the terminal width. Narrow views hide context and
+quantization first, keeping name, size and status where space allows.
+The API address appears only if it fits. Cook shortens long values with
+`…` and shows just the name at very small widths. A positive `COLUMNS`
+environment variable overrides the detected width. Piped output
 keeps all columns unless `COLUMNS` is set. `--json` always returns the full data.
 
 ```sh
@@ -335,8 +345,9 @@ cook models --json
 When Cook is running, the command reads its `/models` endpoint.
 `--json` writes the raw response body to stdout with no formatting or status
 messages. With Cook stopped, either mode reads the saved catalog without starting
-Cook or downloading anything; JSON has the same full record schema, with
-`loaded: false`. Listing errors go to stderr and return a nonzero exit code.
+Cook or downloading anything. The JSON schema stays the same, with
+`status` set to `stopped`, `loaded` set to `false`, and `ready_at` set to `null`.
+Listing errors go to stderr and return a nonzero exit code.
 
 The native `GET /models` endpoint returns an array of model records in that same order:
 
@@ -349,7 +360,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `context_length` | Serving context limit in tokens: the recipe override when present, otherwise the checkpoint limit. |
 | `size_bytes` | Total logical size of downloaded model assets, including tokenizer/config files. |
 | `quantization` | Quantization bits, group size, and method from the checkpoint; null when unavailable. |
-| `engine` | Engine identifier, currently `vllm-metal`. |
+| `engine` | Engine identifier, such as `vllm-metal` or `splash`. |
 | `display_name`, `family`, `lab` | Model identity declared in the cookbook. |
 | `license` | Declared model license. |
 | `release_date`, `knowledge_cutoff` | Upstream model dates, separate from local cache timestamps. |
@@ -359,7 +370,9 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `supported_apis` | Declared inference protocols exposed through Cook. |
 | `source` | Hugging Face repository ID. |
 | `revision` | Pinned model commit. |
-| `loaded` | Whether the model is currently loaded in this Cook server. |
+| `status` | Live state, one of `starting`, `idle`, `busy`, or `stopped`. |
+| `loaded` | True for `idle` and `busy`. |
+| `ready_at` | Unix seconds when the current engine became ready, or null while starting or stopped. |
 
 Unknown metadata is null. Updated timestamps do not change just because a model
 is used or listed. Pulling an existing model does not reorder it. Catalog records

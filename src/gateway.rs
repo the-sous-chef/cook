@@ -19,9 +19,9 @@ use tokio::{sync::oneshot, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ModelName,
-    history::History,
-    lifetime::{Activity, Lifetime, TTL_HEADER},
+    ModelName, controller,
+    history::{self, ModelState},
+    lifetime::{Activity, TTL_HEADER},
     logs::Event,
 };
 
@@ -30,9 +30,7 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct Gateway {
     home: PathBuf,
-    servers: Arc<Servers>,
-    history: History,
-    lifetime: Lifetime,
+    controller: Arc<controller::State>,
 }
 
 /// Only ready engines are routable. The front is the least recently used.
@@ -43,15 +41,23 @@ pub(crate) struct Servers {
 }
 
 struct Server {
+    ready_at: u64,
     backend: Arc<Backend>,
     cancel: CancellationToken,
     stopped: oneshot::Receiver<()>,
+}
+
+impl Server {
+    fn busy(&self) -> bool {
+        Arc::strong_count(&self.backend) > 1
+    }
 }
 
 impl Servers {
     pub fn publish(&self, backend: Backend, cancel: &CancellationToken) -> oneshot::Sender<()> {
         let (done, stopped) = oneshot::channel();
         self.ready.lock().unwrap().push_back(Server {
+            ready_at: history::now(),
             backend: Arc::new(backend),
             cancel: cancel.clone(),
             stopped,
@@ -73,7 +79,7 @@ impl Servers {
             let mut ready = self.ready.lock().unwrap();
             let index = ready
                 .iter()
-                .position(|s| !s.cancel.is_cancelled() && Arc::strong_count(&s.backend) == 1)?;
+                .position(|s| !s.cancel.is_cancelled() && !s.busy())?;
             let server = ready.remove(index)?;
             server.cancel.cancel();
             server
@@ -158,18 +164,13 @@ impl Backend {
 }
 
 impl Gateway {
-    pub fn new(home: PathBuf, servers: Arc<Servers>, history: History, lifetime: Lifetime) -> Self {
-        Self {
-            home,
-            servers,
-            history,
-            lifetime,
-        }
+    pub fn new(home: PathBuf, controller: Arc<controller::State>) -> Self {
+        Self { home, controller }
     }
 
     fn log_failure(&self, backend: &Backend, code: &'static str, status: Option<StatusCode>) {
         // A request that outlives its model must not recreate a removed log.
-        let active = self.servers.ready.lock().unwrap();
+        let active = self.controller.servers.ready.lock().unwrap();
         if active
             .iter()
             .any(|s| s.backend.engine_key == backend.engine_key)
@@ -207,6 +208,7 @@ fn allowed(method: &Method, path: &str) -> bool {
 }
 
 async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
+    let controller = &gateway.controller;
     let anthropic = request.uri().path().starts_with("/v1/messages");
     if request.headers().contains_key(header::ORIGIN) {
         return error(
@@ -222,15 +224,32 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
         return axum::Json(serde_json::json!({"status":"ok"})).into_response();
     }
     if request.uri().path() == "/models" {
-        let ready = gateway.servers.ready.lock().unwrap();
-        let loaded = ready.iter().map(|s| s.backend.model.as_str());
-        return axum::Json(gateway.history.details(loaded)).into_response();
+        let starting = controller.starting().await;
+        let ready = controller.servers.ready.lock().unwrap();
+        // A model can become ready between snapshots. Prefer its ready state.
+        let live = ready
+            .iter()
+            .map(|server| {
+                (
+                    server.backend.model.as_str(),
+                    ModelState::Ready {
+                        since: server.ready_at,
+                        busy: server.busy(),
+                    },
+                )
+            })
+            .chain(
+                starting
+                    .iter()
+                    .map(|name| (name.as_str(), ModelState::Starting)),
+            );
+        return axum::Json(controller.history.details(live)).into_response();
     }
     if request.uri().path() == "/v1/models" {
-        return axum::Json(gateway.history.openai_models()).into_response();
+        return axum::Json(controller.history.openai_models()).into_response();
     }
     if let Some(name) = request.uri().path().strip_prefix("/v1/models/") {
-        return match gateway.history.openai_model(name) {
+        return match controller.history.openai_model(name) {
             Some(model) => axum::Json(model).into_response(),
             None => error(StatusCode::NOT_FOUND, "Unknown model", false),
         };
@@ -249,7 +268,7 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
         },
         None => None,
     };
-    let Some(activity) = gateway.lifetime.begin(ttl) else {
+    let Some(activity) = controller.lifetime.begin(ttl) else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Cook is shutting down",
@@ -286,7 +305,7 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
         model: String,
     }
     let routing = serde_json::from_slice::<Routing>(&bytes).ok();
-    let backend = match gateway
+    let backend = match controller
         .servers
         .acquire(routing.as_ref().map(|r| r.model.as_str()))
     {
@@ -324,7 +343,7 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
         gateway.log_failure(&backend, "inference_failed", Some(status));
     }
     if status.is_success()
-        && let Err(error) = gateway.history.used(backend.model.as_str())
+        && let Err(error) = controller.history.used(backend.model.as_str())
     {
         gateway.log_failure(&backend, "catalog_update_failed", None);
         eprintln!("Cannot record model use: {error:#}");

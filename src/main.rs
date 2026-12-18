@@ -60,7 +60,7 @@ enum Action {
     /// Stop a model and remove its log and unshared model files
     #[command(visible_alias = "rm")]
     Remove { model: ModelName },
-    /// List local models
+    /// List local models, live status and uptime
     Models {
         /// Output the raw Cook model catalog as JSON
         #[arg(long)]

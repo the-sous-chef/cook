@@ -55,15 +55,35 @@ struct Instance {
     pullers: Weak<DropGuard>,
 }
 
+#[derive(Default)]
 struct Jobs {
     instances: Vec<Instance>,
-    servers: Arc<Servers>,
 }
 
-struct State {
+pub(crate) struct State {
     jobs: Mutex<Jobs>,
-    history: History,
-    lifetime: Lifetime,
+    pub servers: Arc<Servers>,
+    pub history: History,
+    pub lifetime: Lifetime,
+}
+
+impl State {
+    pub async fn starting(&self) -> Vec<ModelName> {
+        self.jobs
+            .lock()
+            .await
+            .active()
+            .filter(|job| {
+                job.slot.is_some()
+                    && !job.cancel.is_cancelled()
+                    && !matches!(
+                        *job.phase.borrow(),
+                        Phase::Ready { .. } | Phase::Finished(_)
+                    )
+            })
+            .map(|job| job.model.clone())
+            .collect()
+    }
 }
 
 pub(crate) fn try_lock(config: &Config) -> Result<Option<fs::File>> {
@@ -105,19 +125,16 @@ pub(crate) async fn serve(config: Config, ttl: Ttl) -> Result<()> {
         })?;
     let history = History::load(&config.home)?;
     history.refresh(&config.home)?;
-    let servers = Arc::new(Servers::default());
     let lifetime = Lifetime::new(ttl);
     let state = Arc::new(State {
-        jobs: Mutex::new(Jobs {
-            instances: Vec::new(),
-            servers: servers.clone(),
-        }),
-        history: history.clone(),
+        jobs: Mutex::new(Jobs::default()),
+        servers: Arc::new(Servers::default()),
+        history,
         lifetime: lifetime.clone(),
     });
     let shutdown = CancellationToken::new();
     let api_shutdown = shutdown.clone();
-    let router = Gateway::new(config.home.clone(), servers, history, lifetime.clone()).router();
+    let router = Gateway::new(config.home.clone(), state.clone()).router();
     let listener = UnixListener::bind(config.socket())?;
     fs::set_permissions(config.socket(), fs::Permissions::from_mode(0o600))?;
     eprintln!("Listening on {}", config.endpoint());
@@ -335,7 +352,7 @@ async fn work(
             );
             let ready = matches!(*job.phase.borrow(), Phase::Ready { .. });
             if run && ready {
-                anyhow::ensure!(jobs.servers.touch(&model), "{model} was stopped");
+                anyhow::ensure!(state.servers.touch(&model), "{model} was stopped");
             }
             (job.phase.clone(), job.started, ready, puller)
         } else {
@@ -353,7 +370,7 @@ async fn work(
             });
             let worker_cancel = cancel.clone();
             let worker_config = config.clone();
-            let servers = jobs.servers.clone();
+            let servers = state.servers.clone();
             let slot = run.then(|| jobs.next_slot());
             let history = state.history.clone();
             let started = Instant::now();

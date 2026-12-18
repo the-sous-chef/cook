@@ -233,7 +233,7 @@ impl Fixture {
         .unwrap()
     }
 
-    async fn loaded(&self) -> Vec<String> {
+    async fn catalog(&self) -> Vec<serde_json::Value> {
         let output = self
             .server_command("models")
             .arg("--json")
@@ -241,8 +241,13 @@ impl Fixture {
             .await
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        let entries: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
-        let mut names = entries
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    async fn loaded(&self) -> Vec<String> {
+        let mut names = self
+            .catalog()
+            .await
             .iter()
             .filter(|m| m["loaded"] == true)
             .map(|m| m["name"].as_str().unwrap().to_owned())
@@ -1162,6 +1167,8 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert!(catalog[0]["created"].as_u64().unwrap() > 0);
     assert!(catalog[0]["updated"].as_u64().unwrap() >= catalog[0]["created"].as_u64().unwrap());
     assert_eq!(catalog[0]["loaded"], false);
+    assert_eq!(catalog[0]["status"], "stopped");
+    assert!(catalog[0]["ready_at"].is_null());
     assert!(catalog[0]["last_used"].is_null());
     assert!(catalog[0].get("root").is_none());
     let standard_model = serde_json::json!({"id":"lfm3","object":"model","created":catalog[0]["created"],"owned_by":"LiquidAI","shutdown_date":null});
@@ -1209,18 +1216,16 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
         .await
         .unwrap();
     assert_eq!(loaded[0]["loaded"], true);
+    assert_eq!(loaded[0]["status"], "idle");
+    assert!(loaded[0]["ready_at"].is_number());
     assert!(loaded[0]["last_used"].is_number());
     assert_eq!(loaded[0]["updated"], catalog[0]["updated"]);
     let listing = fixture.server_command("models").output().await.unwrap();
     assert!(listing.status.success());
-    assert!(
-        String::from_utf8(listing.stdout)
-            .unwrap()
-            .lines()
-            .nth(1)
-            .unwrap()
-            .contains("loaded")
-    );
+    let table = String::from_utf8(listing.stdout).unwrap();
+    assert!(table.lines().next().unwrap().contains("UPTIME"));
+    assert!(table.lines().nth(1).unwrap().contains("idle"));
+    assert!(table.contains(&format!("{base}/v1")));
     let raw = client
         .get(format!("{base}/models"))
         .send()
@@ -1298,6 +1303,8 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert!(json.status.success());
     let mut expected = loaded;
     expected[0]["loaded"] = false.into();
+    expected[0]["status"] = "stopped".into();
+    expected[0]["ready_at"] = serde_json::Value::Null;
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&json.stdout).unwrap(),
         expected
@@ -1473,6 +1480,10 @@ async fn startup_reports_elapsed_time_and_only_current_engine_milestones() {
     stream.write_all(b"{\"model\":{\"model\":\"lfm3\",\"action\":{\"load\":{\"ttl\":null}},\"progress\":true}}\n").await.unwrap();
     let mut lines = BufReader::new(stream).lines();
     wait_for(|| home.join("engine.pid").exists()).await;
+    let starting = fixture.catalog().await;
+    assert_eq!(starting[0]["status"], "starting");
+    assert_eq!(starting[0]["loaded"], false);
+    assert!(starting[0]["ready_at"].is_null());
     let mut log = fs::OpenOptions::new()
         .append(true)
         .open(home.join("lfm3.log"))
@@ -3312,12 +3323,41 @@ async fn startup_oom_cannot_interrupt_a_stream() {
     assert!(stream.chunk().await.unwrap().is_some());
     fixture.alias("idle");
     assert!(fixture.up("idle").await.status.success());
+    let live = fixture.catalog().await;
+    assert_eq!(live[0]["name"], "idle");
+    assert_eq!(live[0]["status"], "idle");
+    assert_eq!(live[1]["name"], "lfm3");
+    assert_eq!(live[1]["status"], "busy");
+    assert!(live[1]["ready_at"].is_number());
+    let listing = fixture.server_command("models").output().await.unwrap();
+    assert!(listing.status.success());
+    let table = String::from_utf8(listing.stdout).unwrap();
+    assert_eq!(
+        table
+            .matches(&format!("http://127.0.0.1:{}/v1", fixture.port))
+            .count(),
+        1
+    );
+    assert!(
+        table
+            .lines()
+            .any(|row| row.starts_with("lfm3 ") && row.contains("busy"))
+    );
     fs::write(home.join("target.failures"), "out of memory\nout of memory").unwrap();
     // The older model is busy. Evict the newer one, then stop retrying.
     assert!(!fixture.up("target").await.status.success());
     assert_eq!(fixture.loaded().await, ["lfm3"]);
     fs::write(home.join("release-stream"), "").unwrap();
     assert!(stream.text().await.unwrap().contains("message_stop"));
+    let released = fixture.catalog().await;
+    let lfm3 = released.iter().find(|m| m["name"] == "lfm3").unwrap();
+    assert_eq!(lfm3["status"], "idle");
+    assert_eq!(lfm3["ready_at"], live[1]["ready_at"]);
+    assert!(
+        released
+            .iter()
+            .any(|m| m["name"] == "idle" && m["status"] == "stopped")
+    );
     fs::write(home.join("target.failures"), "out of memory").unwrap();
     assert!(fixture.up("target").await.status.success());
     assert_eq!(fixture.loaded().await, ["target"]);

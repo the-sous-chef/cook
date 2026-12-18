@@ -58,11 +58,20 @@ pub(crate) struct Quantization {
     pub method: Option<String>,
 }
 
+// These fields are live observations, never written to the saved catalog.
+#[derive(Clone, Copy)]
+pub(crate) enum ModelState {
+    Starting,
+    Ready { since: u64, busy: bool },
+}
+
 #[derive(Serialize)]
 pub(crate) struct ModelDetails {
     #[serde(flatten)]
     model: ModelRecord,
     loaded: bool,
+    status: &'static str,
+    ready_at: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -148,16 +157,34 @@ impl History {
             .collect()
     }
 
-    pub fn details<'a>(&self, loaded: impl IntoIterator<Item = &'a str>) -> Vec<ModelDetails> {
-        let loaded: Vec<_> = loaded.into_iter().collect();
+    pub fn details<'a>(
+        &self,
+        live: impl IntoIterator<Item = (&'a str, ModelState)>,
+    ) -> Vec<ModelDetails> {
+        let live: Vec<_> = live.into_iter().collect();
         self.records
             .lock()
             .unwrap()
             .iter()
             .cloned()
-            .map(|model| ModelDetails {
-                loaded: loaded.contains(&model.name.as_str()),
-                model,
+            .map(|model| {
+                let state = live
+                    .iter()
+                    .find(|(name, _)| *name == model.name)
+                    .map(|(_, state)| *state);
+                let (status, ready_at) = match state {
+                    None => ("stopped", None),
+                    Some(ModelState::Starting) => ("starting", None),
+                    Some(ModelState::Ready { since, busy }) => {
+                        (if busy { "busy" } else { "idle" }, Some(since))
+                    }
+                };
+                ModelDetails {
+                    model,
+                    loaded: ready_at.is_some(),
+                    status,
+                    ready_at,
+                }
             })
             .collect()
     }
@@ -472,7 +499,7 @@ fn number(value: Option<&serde_json::Value>) -> Option<u32> {
         .and_then(|number| u32::try_from(number).ok())
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     seconds(SystemTime::now())
 }
 fn seconds(time: SystemTime) -> u64 {
@@ -611,7 +638,14 @@ mod tests {
         assert_eq!(history.names(), ["first", "second"]);
         let reloaded = History::load(home.path()).unwrap();
         assert_eq!(reloaded.names(), ["first", "second"]);
-        let details = serde_json::to_value(reloaded.details(Some("first"))).unwrap();
+        let details = serde_json::to_value(reloaded.details([(
+            "first",
+            ModelState::Ready {
+                since: 42,
+                busy: false,
+            },
+        )]))
+        .unwrap();
         assert_eq!(details[0]["updated"], updated);
         assert!(details[0]["last_used"].is_number());
         assert_eq!(details[0]["size_bytes"], 123);
@@ -795,7 +829,13 @@ mod tests {
         let target = seed(&recipe.model.source, 100);
         let draft = seed(recipe.draft.as_ref().unwrap(), 5);
         history.pulled(&recipe, &target).unwrap();
-        let record = &history.details(Some("qwen4"))[0];
+        let record = &history.details([(
+            "qwen4",
+            ModelState::Ready {
+                since: 42,
+                busy: true,
+            },
+        )])[0];
         assert_eq!(record.model.size_bytes, Some(105));
         assert_eq!(record.model.engine.as_deref(), Some("splash"));
         assert_eq!(record.model.draft, recipe.draft);

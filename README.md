@@ -136,12 +136,17 @@ and is not forwarded to the inference engine. See the
 
 ```sh
 cook pull lfm3      # Download model files without loading inference
-cook models         # Show model status and metadata
+cook models         # List local models, live status and uptime
 cook models --json  # Return the full catalog as JSON
 cook down lfm3      # Unload the model and keep the API running
 cook rm lfm3        # Stop the model and delete its local files
 cook stop           # Stop Cook and all model work
 ```
+
+`cook models` shows each local model as `starting`, `idle`, `busy`, or
+`stopped`. Idle and busy models are ready to serve requests. Only idle
+models can be evicted. Uptime starts when a model becomes ready, and the
+shared API address appears below the table.
 
 Run `cook pull lfm3` in another terminal to follow the same download.
 Ctrl+C disconnects your terminal. When the last pull client leaves, Cook

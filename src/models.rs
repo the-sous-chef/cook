@@ -1,7 +1,7 @@
 use std::{
     env,
     io::{self, Write},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     Config, ModelName, Request, connect_if_running, controller, exchange,
-    history::{History, Quantization},
+    history::{self, History, Quantization},
 };
 
 #[derive(Deserialize)]
@@ -20,7 +20,8 @@ struct TableModel {
     quantization: Option<Quantization>,
     context_length: Option<u32>,
     engine: Option<String>,
-    loaded: bool,
+    status: String,
+    ready_at: Option<u64>,
     last_used: Option<u64>,
 }
 
@@ -68,7 +69,15 @@ pub(crate) async fn list(config: &Config, json: bool) -> Result<()> {
     } else {
         let models: Vec<TableModel> =
             serde_json::from_slice(&bytes).context("Invalid Cook model catalog")?;
-        table(&models, terminal_width()).into_bytes()
+        let width = terminal_width();
+        let mut output = table(&models, width);
+        if models.iter().any(|m| m.ready_at.is_some()) {
+            let api = format!("API  {}/v1", config.endpoint());
+            if width.is_none_or(|limit| api.width() <= limit) {
+                output.push_str(&format!("\n{api}\n"));
+            }
+        }
+        output.into_bytes()
     };
     io::stdout().lock().write_all(&output)?;
     Ok(())
@@ -90,10 +99,7 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
     if models.is_empty() {
         return "No local models. Run 'cook pull lfm3' to download one\n".into();
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let now = history::now();
     let mut rows = vec![
         [
             "NAME",
@@ -102,6 +108,7 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
             "CONTEXT",
             "ENGINE",
             "STATUS",
+            "UPTIME",
             "LAST USED",
         ]
         .map(String::from),
@@ -125,7 +132,11 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "-".into()),
             model.engine.clone().unwrap_or_else(|| "-".into()),
-            if model.loaded { "loaded" } else { "stopped" }.into(),
+            model.status.clone(),
+            model
+                .ready_at
+                .map(|time| elapsed(now.saturating_sub(time)))
+                .unwrap_or_else(|| "-".into()),
             model
                 .last_used
                 .map(|time| last_used(now.saturating_sub(time)))
@@ -138,11 +149,14 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
                 .collect::<String>()
         })
     }));
-    let mut widths: [usize; 7] =
+    let mut widths: [usize; 8] =
         std::array::from_fn(|i| rows.iter().map(|row| row[i].width()).max().unwrap_or(0));
-    let mut columns: Vec<usize> = (0..7).collect();
+    let mut columns: Vec<usize> = (0..widths.len()).collect();
+    if models.iter().all(|m| m.ready_at.is_none()) {
+        columns.remove(6);
+    }
     if let Some(limit) = terminal_width.filter(|&width| width > 0)
-        && widths.iter().sum::<usize>() + (columns.len() - 1) * 2 > limit
+        && columns.iter().map(|&i| widths[i]).sum::<usize>() + (columns.len() - 1) * 2 > limit
     {
         // Names can grow into spare space. Other text columns stay compact so
         // an unusually long engine or quantization name cannot crowd them out.
@@ -151,7 +165,7 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
             *width = (*width).min(20);
         }
         // Keep name, size and status longest. At tiny widths only name remains.
-        for optional in [4, 6, 3, 2, 1, 5] {
+        for optional in [3, 2, 7, 4, 6, 1, 5] {
             let total = columns.iter().map(|&i| widths[i]).sum::<usize>() + (columns.len() - 1) * 2;
             if total <= limit {
                 break;
@@ -215,12 +229,20 @@ pub(crate) fn size(bytes: u64) -> String {
     }
 }
 
-fn last_used(seconds: u64) -> String {
+fn elapsed(seconds: u64) -> String {
     match seconds {
-        0..60 => "just now".into(),
-        60..3600 => format!("{}m ago", seconds / 60),
-        3600..86400 => format!("{}h ago", seconds / 3600),
-        _ => format!("{}d ago", seconds / 86400),
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86400),
+    }
+}
+
+fn last_used(seconds: u64) -> String {
+    if seconds < 60 {
+        "just now".into()
+    } else {
+        format!("{} ago", elapsed(seconds))
     }
 }
 
@@ -240,7 +262,8 @@ mod tests {
             }),
             context_length: Some(8192),
             engine: Some("engine-東京-native-accelerator".into()),
-            loaded: true,
+            status: "busy".into(),
+            ready_at: Some(history::now()),
             last_used: None,
         }];
         for width in 1..=200 {
@@ -253,7 +276,7 @@ mod tests {
             if width >= 20 {
                 assert!(output.lines().next().unwrap().contains("NAME"));
                 assert!(output.lines().next().unwrap().contains("STATUS"));
-                assert!(output.lines().nth(1).unwrap().contains("loaded"));
+                assert!(output.lines().nth(1).unwrap().contains("busy"));
             }
         }
         let full = table(&models, None);
