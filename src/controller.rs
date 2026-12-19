@@ -527,12 +527,9 @@ async fn remove(state: &State, model: &ModelName) -> Result<String> {
         .find(|job| &job.model == model)
         .map(|job| job.sources.clone());
     jobs.stop(Some(model)).await;
-    state.history.remove(
-        model,
-        pending,
-        jobs.active()
-            .flat_map(|job| job.sources.iter().map(Source::identity)),
-    )
+    state
+        .history
+        .remove(model, pending, jobs.active().flat_map(|job| &job.sources))
 }
 
 impl Jobs {

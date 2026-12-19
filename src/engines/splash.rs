@@ -36,14 +36,7 @@ impl Splash {
         runtime: toml::Table,
         server: toml::Table,
     ) -> Result<Self> {
-        let bundled: toml::Value = toml::from_str(ENGINE)?;
-        if let Some(local) = parent {
-            ensure!(
-                toml::from_str::<toml::Value>(&local)? == bundled,
-                "Splash engine sources and security settings are protected"
-            );
-        }
-        let release: Release = bundled["tool"]["cook"]["release"].clone().try_into()?;
+        let release = Release::reviewed("Splash", ENGINE, parent)?;
         let runtime: Runtime = runtime
             .try_into()
             .context("Invalid Splash runtime settings")?;
@@ -139,7 +132,8 @@ impl Engine for Splash {
         }
     }
 
-    fn check_model(&self, role: Role, config: &Value) -> Result<()> {
+    fn check_model(&self, role: Role, snapshot: &Path) -> Result<()> {
+        let config = crate::preflight::safetensors(snapshot)?;
         match role {
             Role::Main => {
                 let text = &config["text_config"];

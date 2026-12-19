@@ -25,6 +25,17 @@ pub(crate) struct Release {
 }
 
 impl Release {
+    pub fn reviewed(engine: &str, definition: &str, parent: Option<String>) -> Result<Self> {
+        let bundled: toml::Value = toml::from_str(definition)?;
+        if let Some(local) = parent {
+            ensure!(
+                toml::from_str::<toml::Value>(&local)? == bundled,
+                "{engine} engine sources and security settings are protected"
+            );
+        }
+        Ok(bundled["tool"]["cook"]["release"].clone().try_into()?)
+    }
+
     pub async fn prepare(
         &self,
         home: &Path,

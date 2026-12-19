@@ -58,7 +58,8 @@ impl Engine for VllmMetal {
         &["config.json", "tokenizer.json"]
     }
 
-    fn check_model(&self, _role: Role, config: &Value) -> Result<()> {
+    fn check_model(&self, _role: Role, snapshot: &Path) -> Result<()> {
+        let config = crate::preflight::safetensors(snapshot)?;
         ensure!(
             config["model_type"] == "lfm3" && config["architectures"] == json!(["Lfm3ForCausalLM"]),
             "This recipe requires the built-in LFM3 text architecture"

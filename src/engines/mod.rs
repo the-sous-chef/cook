@@ -1,4 +1,5 @@
 //! Only reviewed, built-in engines may turn recipe data into a command.
+mod llama_cpp;
 mod splash;
 mod vllm_metal;
 
@@ -14,7 +15,7 @@ use crate::{
 };
 
 pub(crate) fn reserved_name(name: &str) -> bool {
-    matches!(name, vllm_metal::NAME | splash::NAME)
+    matches!(name, vllm_metal::NAME | splash::NAME | llama_cpp::NAME)
 }
 
 pub(crate) fn resolve(
@@ -22,9 +23,21 @@ pub(crate) fn resolve(
     extends: &str,
     runtime: toml::Table,
     server: toml::Table,
+    model: &Source,
     draft: Option<&Source>,
 ) -> Result<Box<dyn Engine>> {
+    ensure!(
+        model.file.is_none() || extends == llama_cpp::FILE,
+        "Only llama.cpp accepts model.file"
+    );
     match extends {
+        llama_cpp::FILE => {
+            ensure!(draft.is_none(), "llama.cpp does not accept a draft model");
+            let parent = recipe::local_override(home, "cookbooks/engines", llama_cpp::FILE)?;
+            Ok(Box::new(llama_cpp::LlamaCpp::resolve(
+                parent, runtime, server, model,
+            )?))
+        }
         splash::FILE => {
             ensure!(draft.is_some(), "Splash requires a pinned [draft] model");
             let parent = recipe::local_override(home, "cookbooks/engines", splash::FILE)?;
@@ -38,9 +51,10 @@ pub(crate) fn resolve(
             )?))
         }
         _ => bail!(
-            "Unsupported engine definition. Expected {} or {}",
+            "Unsupported engine definition. Expected {}, {} or {}",
             vllm_metal::FILE,
-            splash::FILE
+            splash::FILE,
+            llama_cpp::FILE
         ),
     }
 }
@@ -73,7 +87,7 @@ pub(crate) trait Engine: Send + Sync {
     fn project(&self) -> runtime::Project<'_>;
     fn check_runtime(&self, directory: &Path) -> Result<()>;
     fn required_metadata(&self, role: Role) -> &'static [&'static str];
-    fn check_model(&self, role: Role, config: &Value) -> Result<()>;
+    fn check_model(&self, role: Role, snapshot: &Path) -> Result<()>;
     fn readiness_path(&self) -> &'static str {
         "/health"
     }

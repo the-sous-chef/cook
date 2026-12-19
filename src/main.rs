@@ -2,6 +2,7 @@ mod artifacts;
 mod controller;
 mod engines;
 mod gateway;
+mod gguf;
 mod history;
 mod inference;
 mod lifetime;

@@ -9,6 +9,8 @@ Each model pairs a recipe with an engine definition.
 | --- | --- |
 | [`cookbooks/models/lfm3.toml`](../cookbooks/models/lfm3.toml) | The model recipe selects the model and the software versions. It also sets limits for the server. |
 | [`cookbooks/engines/vllm-metal.toml`](../cookbooks/engines/vllm-metal.toml) | The parent file defines the engine, the platform, and the package sources. It can also set server defaults. |
+| [`cookbooks/models/qwen3.toml`](../cookbooks/models/qwen3.toml) | The recipe selects a single GGUF file, llama.cpp build, and context. |
+| [`cookbooks/engines/llama.cpp.toml`](../cookbooks/engines/llama.cpp.toml) | The parent pins the Apple Silicon release of llama.cpp and its checksum. |
 | [`cookbooks/models/qwen4.toml`](../cookbooks/models/qwen4.toml) | The recipe selects the target, draft, Splash version, and context. |
 | [`cookbooks/engines/splash.toml`](../cookbooks/engines/splash.toml) | The parent fixes the platform and the reviewed release archive. |
 
@@ -21,6 +23,7 @@ and a value. Cook rejects unknown fields.
 | --- | --- |
 | Select the parent file | [`extends` before the first section](#parent-file) |
 | Select the model files | [`[model]`](#model-files) |
+| Serve a GGUF with llama.cpp | [llama.cpp settings](#llamacpp-settings) |
 | Change the context, memory use, or startup timeout | [`[server]`](#server-settings) |
 | Select Python and the engine packages | [`[runtime]`](#runtime) |
 | Describe the model in the catalog | [`[model.metadata]`](#model-metadata) |
@@ -28,7 +31,7 @@ and a value. Cook rejects unknown fields.
 ## Parent file
 
 The required field `extends` names a file in `cookbooks/engines/`. Cook
-accepts `"vllm-metal.toml"` and `"splash.toml"`. Use the filename alone.
+accepts `"vllm-metal.toml"`, `"llama.cpp.toml"`, and `"splash.toml"`. Use the filename alone.
 
 ```toml
 extends = "vllm-metal.toml"
@@ -56,7 +59,8 @@ sets `max-num-seqs = 4`, Cook uses `4`. If the model recipe sets
 
 ## Model files
 
-The `[model]` section requires both fields.
+Every `[model]` section requires both fields below. llama.cpp also requires
+[`file`](#llamacpp-settings).
 
 | Field | Meaning | Required format |
 | --- | --- | --- |
@@ -65,7 +69,41 @@ The `[model]` section requires both fields.
 
 The recipe filename sets the [local name](cookbook.md#local-overrides).
 For example, `cook up small` reads `small.toml` and serves the checkpoint
-as `small`. Cook checks the architecture against the selected engine.
+as `small`.
+
+## llama.cpp settings
+
+Use a single GGUF v3 text model with an embedded tokenizer and chat template.
+To try the bundled recipe, run `cook up qwen3 "Say hello" --thinking false`.
+To use another model, save a recipe such as this one in
+`COOK_HOME/cookbooks/models/small.toml` and change `id`, `revision`, and
+`file` together. Run `cook up small` to load it.
+
+```toml
+extends = "llama.cpp.toml"
+
+[runtime]
+llama-cpp = "b13468"
+
+[model]
+id = "Qwen/Qwen3-0.6B-GGUF"
+revision = "23749fefcc72300e3a2ad315e1317431b06b590a"
+file = "Qwen3-0.6B-Q8_0.gguf"
+
+[server]
+max-context = 8192
+```
+
+| Required field | Accepted value |
+| --- | --- |
+| `runtime.llama-cpp` | The build in the bundled parent, currently [`b13468`](https://github.com/ggml-org/llama.cpp/releases/tag/b13468) |
+| `model.id`, `model.revision` | Repository and commit as described under [model files](#model-files) |
+| `model.file` | Exact filename in the repository root ending in `.gguf`. Start with a letter or digit and use up to 200 ASCII letters, digits, periods, hyphens and underscores. Consecutive periods are forbidden. |
+| `server.max-context` | 1 to 1048576 tokens shared by the input and answer. Choose a size that fits the model and available memory. |
+
+Cook allows four hours for a pull or startup. It runs one server slot per
+model. Split checkpoints, draft models and multimodal projectors are
+unsupported. Local engine definitions must match the bundled parent.
 
 ## Splash settings
 

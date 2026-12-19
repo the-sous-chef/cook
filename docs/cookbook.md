@@ -18,12 +18,19 @@ with `extends = "vllm-metal.toml"`. Cook looks up that filename in `engines/`.
 ```text
 cookbooks/
 ├── engines/
+│   ├── llama.cpp.toml
 │   ├── splash.toml
 │   └── vllm-metal.toml
 └── models/
     ├── lfm3.toml
+    ├── qwen3.toml
     └── qwen4.toml
 ```
+
+The [Qwen3 recipe](../cookbooks/models/qwen3.toml) extends
+[`llama.cpp.toml`](../cookbooks/engines/llama.cpp.toml). Its `model.file`
+selects the Q8_0 version of [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF).
+See [llama.cpp settings](cookbook-fields.md#llamacpp-settings) for a minimal recipe.
 
 The [Qwen4 recipe](../cookbooks/models/qwen4.toml) extends
 [`splash.toml`](../cookbooks/engines/splash.toml). The parent pins the
@@ -80,7 +87,7 @@ Cook uses the same layout under `COOK_HOME`, which defaults to
 
 Cook looks up each file independently. If a file is missing from its new
 directory, Cook checks the old `COOK_HOME/cookbook/` directory, then uses
-the bundled file if available. Cook bundles both `lfm3` and `qwen4`.
+the bundled file if available. Cook bundles `lfm3`, `qwen3`, and `qwen4`.
 
 To create your first local override, run these commands from the repository root.
 
@@ -101,7 +108,7 @@ name, even when two recipes share the same weights and runtime.
 
 Names start with a lowercase ASCII letter or digit and can contain up to 128
 lowercase letters, digits, periods, hyphens, and underscores. Cook reserves
-`controller` for its log and `vllm-metal` and `splash` for the engine definitions.
+`controller` for its log and `vllm-metal`, `llama.cpp`, and `splash` for the engine definitions.
 
 For vLLM-Metal, all server fields are optional. Cook uses the value in the model recipe
 first. If the recipe omits the field, Cook checks `[tool.cook.server]`
@@ -163,6 +170,12 @@ not select a different runtime or alter the uv project.
 
 ## Runtime preparation
 
+For llama.cpp, Cook verifies the SHA-256 checksum of the Apple Silicon
+archive, installs it under `COOK_HOME/runtimes`, and checks the
+`llama-server` build before launch. It runs the server offline with the
+local GGUF, the recipe name as the model alias, and the web UI disabled.
+This engine requires macOS 13.3 or later on Apple Silicon.
+
 For Splash, Cook verifies the release archive before extracting it into a
 private staging directory. It publishes the package under `COOK_HOME/runtimes`
 and checks the release version and required files before launch. Splash uses
@@ -193,7 +206,13 @@ percentage, so Cook shows percentages only for downloads with known sizes.
 
 ## Model acquisition
 
-Before launching inference, Cook prepares a local snapshot at
+For llama.cpp, Cook downloads just the file named by `model.file` into
+`COOK_HOME/models/<owner>/<repository>/<commit>-<file>`. The GGUF includes
+the tokenizer and model metadata. Cook checks the header and metadata on
+download and reuse. The engine checks the architecture and loads the
+tensors during `cook up`.
+
+For vLLM-Metal and Splash, Cook prepares a local snapshot at
 `COOK_HOME/models/<owner>/<repository>/<commit>`. It downloads the model config,
 tokenizer assets, and safetensors weights from the recipe's exact Hugging Face
 revision. A sharded checkpoint's index determines the required weight files;
@@ -208,8 +227,9 @@ still used by another catalog entry or active worker.
 
 Cook downloads missing files directly into its own snapshot. It ignores
 the shared Hugging Face cache, even if another app has already downloaded
-the same revision. Two Cook recipes that use the same repository and
-revision share one snapshot. Cook logs progress in `<model>.log`.
+the same revision. Two Cook recipes that use the same repository,
+revision, and file selection share one snapshot. Different GGUF files have
+separate snapshots. Cook logs progress in `<model>.log`.
 
 Each `cook pull` or `cook up` checks the current shell for `HF_TOKEN`, then
 `HUGGING_FACE_HUB_TOKEN`. Otherwise Cook reads the active token saved by
@@ -274,7 +294,7 @@ model and leaves the Cook server running.
 
 Cook deletes the model's catalog entry, `<model>.log`, `logs/<model>.jsonl`
 and all backups of both logs.
-When no other Cook model or active job uses the revision, Cook deletes the snapshot,
+When no other Cook model or active job uses the snapshot, Cook deletes it,
 including the weights, tokenizer, download files and private Hugging Face
 directory. For Qwen4 the same rule applies to the draft. Recipes, runtimes
 and other apps' caches stay in place.
@@ -290,7 +310,7 @@ over Cook's private control socket. The HTTP API has no delete route.
 
 Cook listens on `127.0.0.1:3500` by default. Any local process, including one
 running as another user, can list models and send inference requests without
-an API key. Both engines listen on a private Unix socket.
+an API key. Each engine listens on its own private Unix socket.
 
 With multiple loaded models, include the recipe name in the top-level
 `model` field of each inference request. Cook rejects unknown names and
@@ -361,7 +381,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `context_length` | Serving context limit in tokens: the recipe override when present, otherwise the checkpoint limit. |
 | `size_bytes` | Total logical size of downloaded model assets, including tokenizer/config files. |
 | `quantization` | Quantization bits, group size, and method from the checkpoint; null when unavailable. |
-| `engine` | Engine identifier, such as `vllm-metal` or `splash`. |
+| `engine` | Engine identifier, such as `vllm-metal`, `llama.cpp`, or `splash`. |
 | `display_name`, `family`, `lab` | Model identity declared in the cookbook. |
 | `license` | Declared model license. |
 | `release_date`, `knowledge_cutoff` | Upstream model dates, separate from local cache timestamps. |
@@ -371,6 +391,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `supported_apis` | Declared inference protocols exposed through Cook. |
 | `source` | Hugging Face repository ID. |
 | `revision` | Pinned model commit. |
+| `file` | Selected GGUF filename. Omitted for safetensors snapshots. |
 | `status` | Live state, one of `starting`, `idle`, `busy`, or `stopped`. |
 | `loaded` | True for `idle` and `busy`. |
 | `ready_at` | Unix seconds when the current engine became ready, or null while starting or stopped. |
@@ -403,7 +424,7 @@ Cook exposes only the following routes.
 - `POST /v1/messages` and `POST /v1/messages/count_tokens`.
 
 Anthropic clients use `http://127.0.0.1:3500` as their base URL and the
-loaded recipe name, such as `lfm3` or `qwen4`. Cook forwards requests to the loaded engine's API handlers,
+loaded recipe name, such as `qwen3`. Cook forwards requests to the loaded engine's API handlers,
 including streaming responses, without translating bodies. Compatibility is
 limited to the selected engine's support; Cook does not emulate unsupported
 features. Responses retrieval/cancellation and other engine routes are not
@@ -425,10 +446,12 @@ For Qwen4, `--thinking false` sends `"reasoning_effort": "none"` and
 `--thinking true` sends `"reasoning_effort": "high"`. Omitting the flag
 leaves the choice to Splash.
 
-Use `cook up lfm3 "Say hello" --thinking false` to disable thinking for one
-request or `--thinking true` to enable it. The flag requires a prompt.
+For LFM3 and Qwen3, use `--thinking false` to disable thinking for one
+request or `--thinking true` to enable it. For example, run
+`cook up qwen3 "Say hello" --thinking false`. The flag requires a prompt.
 When omitted, Cook leaves the choice
-to the chat template. The bundled LFM3 revision enables thinking by default.
+to the chat template. The bundled LFM3 and Qwen3 revisions enable thinking by default.
+Other GGUF models need a template that understands `enable_thinking` for this option to work.
 Remove `thinking` from older local recipes before loading them.
 
 API clients can set `chat_template_kwargs.enable_thinking` in the request body

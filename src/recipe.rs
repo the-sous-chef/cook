@@ -9,7 +9,11 @@ use crate::{
 };
 
 const LFM3: &str = include_str!("../cookbooks/models/lfm3.toml");
-const QWEN4: &str = include_str!("../cookbooks/models/qwen4.toml");
+const BUNDLED: &[(&str, &str)] = &[
+    (ModelName::LFM3, LFM3),
+    ("qwen3", include_str!("../cookbooks/models/qwen3.toml")),
+    ("qwen4", include_str!("../cookbooks/models/qwen4.toml")),
+];
 const MODEL_DIR: &str = "cookbooks/models";
 
 /// A local recipe stem, distinct from the upstream owner/repository ID.
@@ -19,7 +23,6 @@ pub(crate) struct ModelName(String);
 
 impl ModelName {
     pub const LFM3: &str = "lfm3";
-    pub const QWEN4: &str = "qwen4";
 
     pub fn lfm3() -> Self {
         Self(Self::LFM3.into())
@@ -118,15 +121,33 @@ pub(crate) struct Model {
 pub(crate) struct Source {
     pub id: String,
     pub revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 impl Source {
-    pub fn identity(&self) -> (&str, &str) {
-        (&self.id, &self.revision)
+    // Different quantizations in a single commit need independent locks,
+    // completion manifests and removal lifetimes.
+    pub fn snapshot_dir(&self) -> String {
+        match &self.file {
+            Some(file) => format!("{}-{file}", self.revision),
+            None => self.revision.clone(),
+        }
     }
 
     pub fn path(&self, home: &Path) -> std::path::PathBuf {
-        home.join("models").join(&self.id).join(&self.revision)
+        home.join("models").join(&self.id).join(self.snapshot_dir())
+    }
+
+    // Removal must also preserve references on case-insensitive volumes.
+    pub fn shares_snapshot(&self, other: &Self) -> bool {
+        self.id.eq_ignore_ascii_case(&other.id)
+            && self.revision.eq_ignore_ascii_case(&other.revision)
+            && match (&self.file, &other.file) {
+                (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -206,13 +227,16 @@ pub(crate) fn local_override(
 impl Recipe {
     pub fn load(home: &Path, name: &ModelName) -> Result<Self> {
         let filename = format!("{name}.toml");
+        let bundled = BUNDLED.iter().find(|(stem, _)| *stem == name.as_str());
         let contents = match local_override(home, MODEL_DIR, &filename)? {
             Some(contents) => contents,
-            None if name.as_str() == ModelName::LFM3 => LFM3.into(),
-            None if name.as_str() == ModelName::QWEN4 => QWEN4.into(),
+            None if let Some((_, contents)) = bundled => (*contents).into(),
             None => {
                 let dir = home.join(MODEL_DIR);
-                let mut names = vec![ModelName::lfm3(), ModelName(ModelName::QWEN4.into())];
+                let mut names: Vec<_> = BUNDLED
+                    .iter()
+                    .map(|(name, _)| ModelName((*name).into()))
+                    .collect();
                 if let Ok(files) = std::fs::read_dir(&dir) {
                     for file in files.flatten() {
                         if let Some(stem) = file
@@ -238,6 +262,7 @@ impl Recipe {
         child.model.metadata.validate()?;
         if let Some(draft) = &child.draft {
             draft.validate()?;
+            ensure!(draft.file.is_none(), "Draft models do not accept a file");
             ensure!(
                 draft != &child.model.source,
                 "Main and draft models must differ"
@@ -248,6 +273,7 @@ impl Recipe {
             &child.extends,
             child.runtime,
             child.server,
+            &child.model.source,
             child.draft.as_ref(),
         )?;
         Ok(Self {
@@ -261,7 +287,7 @@ impl Recipe {
 
 impl Source {
     pub(crate) fn validate(&self) -> Result<()> {
-        let (id, revision) = self.identity();
+        let Self { id, revision, file } = self;
         let parts: Vec<_> = id.split('/').collect();
         ensure!(
             parts.len() == 2
@@ -280,6 +306,15 @@ impl Source {
             revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit()),
             "Model revision must be an immutable 40-character commit SHA"
         );
+        if let Some(file) = file {
+            ensure!(
+                crate::artifacts::safe_name(file)
+                    && file.as_bytes()[0].is_ascii_alphanumeric()
+                    && file.ends_with(".gguf")
+                    && !file.contains(".."),
+                "Model file must be a single .gguf filename in the repository root"
+            );
+        }
         Ok(())
     }
 }

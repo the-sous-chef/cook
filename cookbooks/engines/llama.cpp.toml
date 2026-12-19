@@ -1,0 +1,12 @@
+# Reviewed llama-server build and native libraries for Apple Silicon.
+[tool.cook]
+engine = "llama.cpp"
+
+[tool.cook.target]
+os = "macos"
+arch = "aarch64"
+
+[tool.cook.release]
+version = "b13468"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13468/llama-b13468-bin-macos-arm64.tar.gz"
+sha256 = "933d0ac3a2725b55c5a672f616f2169a35ef071d559323f1de818e7eaeb99b3e"

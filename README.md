@@ -10,6 +10,7 @@ Cook runs local text models on Apple Silicon. Build it with Rust and Cargo using
 | Model | Engine | Requirements | Model download |
 | --- | --- | --- | --- |
 | [`lfm3`](cookbooks/models/lfm3.toml) | vLLM-Metal | macOS 15 or later and `uv` on your `PATH` | About 1 GB |
+| [`qwen3`](cookbooks/models/qwen3.toml) | [llama.cpp b13468](https://github.com/ggml-org/llama.cpp/releases/tag/b13468) | macOS 13.3 or later | 639 MB |
 | [`qwen4`](cookbooks/models/qwen4.toml) | [Splash 1.8.2](https://github.com/incoai/splash/releases/tag/1.8.2) | Apple M3 or newer and macOS 26.4 or later | About 33 GB including the DFlash2 draft |
 
 ## Load a model or generate text
@@ -29,6 +30,7 @@ gateway. Set the request's `model` field to the recipe name.
 
 ```sh
 cook up lfm3
+cook up qwen3 "Say hello" --thinking false
 cook up qwen4 "Say hello" --thinking false
 cook models --json
 cook down lfm3
@@ -47,6 +49,10 @@ memory use.
 For [private or gated Hugging Face models](docs/cookbook.md#model-acquisition),
 run `hf auth login` or set `HF_TOKEN` in the shell running `cook pull` or
 `cook up`. The next download uses the current login without restarting Cook.
+
+`cook pull qwen3` downloads a single Qwen3-0.6B GGUF. On first use,
+Cook installs the verified llama.cpp release in its own cache. To use
+another GGUF, see [llama.cpp settings](docs/cookbook-fields.md#llamacpp-settings).
 
 `cook pull qwen4` downloads the 4-bit Qwen4-35B-A3B model and its draft
 without installing Splash. On the first `up`, Cook installs the verified
@@ -102,7 +108,7 @@ curl http://127.0.0.1:3500/v1/models
 ```
 
 OpenAI clients use `http://127.0.0.1:3500/v1`. Anthropic clients use
-`http://127.0.0.1:3500`. Use the loaded model name, `lfm3` or `qwen4`. If your SDK requires an
+`http://127.0.0.1:3500`. Use the loaded recipe name, such as `qwen3`. If your SDK requires an
 API key, use a placeholder such as `local`. See
 [API examples and routes](docs/cookbook.md#local-api).
 

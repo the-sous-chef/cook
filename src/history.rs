@@ -24,6 +24,8 @@ pub(crate) struct ModelRecord {
     pub source: Option<String>,
     pub revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<Source>,
     pub size_bytes: Option<u64>,
     pub context_length: Option<u32>,
@@ -39,6 +41,16 @@ pub(crate) struct ModelRecord {
     pub capabilities: Capabilities,
     pub limits: TokenLimits,
     pub supported_apis: Option<Vec<Api>>,
+}
+
+impl ModelRecord {
+    fn main_source(&self) -> Option<Source> {
+        Some(Source {
+            id: self.source.clone()?,
+            revision: self.revision.clone()?,
+            file: self.file.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -129,15 +141,14 @@ impl History {
         // Bad/missing recipes and snapshots never prevent server startup.
         let records = self.records.lock().unwrap().clone();
         for record in records {
-            let Ok(name) = record.name.try_into() else {
+            let Ok(name) = record.name.parse() else {
                 continue;
             };
             let Ok(recipe) = Recipe::load(home, &name) else {
                 continue;
             };
             let same_revision = record.source.is_none()
-                || (record.source.as_deref() == Some(&recipe.model.source.id)
-                    && record.revision.as_deref() == Some(&recipe.model.source.revision)
+                || (record.main_source().as_ref() == Some(&recipe.model.source)
                     && record.draft == recipe.draft);
             let snapshot = recipe.model.source.path(home);
             if same_revision && let Ok(metadata) = snapshot_metadata(&recipe, &snapshot, home) {
@@ -220,7 +231,7 @@ impl History {
         &self,
         name: &ModelName,
         pending: Option<Vec<Source>>,
-        active: impl IntoIterator<Item = (&'a str, &'a str)>,
+        active: impl IntoIterator<Item = &'a Source>,
     ) -> Result<String> {
         self.remove_entry(name, pending, active)
             .inspect_err(|error| {
@@ -236,16 +247,14 @@ impl History {
         &self,
         name: &ModelName,
         pending: Option<Vec<Source>>,
-        active: impl IntoIterator<Item = (&'a str, &'a str)>,
+        active: impl IntoIterator<Item = &'a Source>,
     ) -> Result<String> {
         let mut current = self.records.lock().unwrap();
         let mut records = current.clone();
         let mut snapshots = pending.unwrap_or_default();
         if let Some(index) = records.iter().position(|m| m.name == name.as_str()) {
             let removed = records.remove(index);
-            if let Some((id, revision)) = removed.source.zip(removed.revision) {
-                snapshots.push(Source { id, revision });
-            }
+            snapshots.extend(removed.main_source());
             snapshots.extend(removed.draft);
         } else if snapshots.is_empty() {
             let hint = name
@@ -256,24 +265,15 @@ impl History {
         let home = self.path.parent().unwrap();
         let others: Vec<_> = records
             .iter()
-            .flat_map(|m| {
-                m.source
-                    .as_deref()
-                    .zip(m.revision.as_deref())
-                    .into_iter()
-                    .chain(m.draft.iter().map(Source::identity))
-            })
+            .flat_map(|m| m.main_source().into_iter().chain(m.draft.clone()))
+            .chain(active.into_iter().cloned())
             .collect();
-        let active: Vec<_> = active.into_iter().collect();
         let mut staged = Vec::new();
         let mut message = String::new();
         // Keep the main and draft snapshots in one catalog transaction.
         let result = (|| -> Result<()> {
             for source in snapshots {
-                if others.iter().chain(&active).any(|(id, rev)| {
-                    id.eq_ignore_ascii_case(&source.id)
-                        && rev.eq_ignore_ascii_case(&source.revision)
-                }) {
+                if others.iter().any(|other| source.shares_snapshot(other)) {
                     message = format!("Removed {name}. Kept model files shared with other models");
                 } else if let Some(paths) = artifacts::stage_removal(home.to_owned(), &source)? {
                     staged.push(paths);
@@ -387,14 +387,19 @@ fn manifest_size(source: &Source, path: &Path) -> Result<u64> {
         manifest["model"] == source.id && manifest["revision"] == source.revision,
         "Model snapshot identity mismatch"
     );
-    manifest["files"]
+    let files = manifest["files"]
         .as_array()
-        .context("Invalid model manifest")?
-        .iter()
-        .try_fold(0u64, |sum, file| {
-            sum.checked_add(file["size"].as_u64().context("Invalid artifact size")?)
-                .context("Model size overflow")
-        })
+        .context("Invalid model manifest")?;
+    if let Some(name) = &source.file {
+        ensure!(
+            files.len() == 1 && files[0]["name"] == *name,
+            "GGUF file does not match the recipe"
+        );
+    }
+    files.iter().try_fold(0u64, |sum, file| {
+        sum.checked_add(file["size"].as_u64().context("Invalid artifact size")?)
+            .context("Model size overflow")
+    })
 }
 
 fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<ModelRecord> {
@@ -408,30 +413,38 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
             )?)
             .context("Model size overflow")?;
     }
-    let config: serde_json::Value =
-        serde_json::from_str(&preflight::read_text(&snapshot.join("config.json"))?)?;
     let metadata = fs::metadata(&path)?;
     let modified = metadata.modified()?;
     let created = seconds(metadata.created().unwrap_or(modified));
     let updated = seconds(modified).max(created);
-    let quantization = config
-        .get("quantization")
-        .or_else(|| config.get("quantization_config"))
-        .filter(|value| value.is_object())
-        .map(|value| Quantization {
-            bits: number(value.get("bits")),
-            group_size: number(value.get("group_size")),
-            method: value
-                .get("mode")
-                .or_else(|| value.get("quant_method"))
-                .and_then(serde_json::Value::as_str)
-                .map(String::from),
-        });
+    let (context, quantization) = if let Some(file) = &recipe.model.source.file {
+        (
+            recipe.engine.context_length(),
+            crate::gguf::inspect(&snapshot.join(file))?,
+        )
+    } else {
+        let config: serde_json::Value =
+            serde_json::from_str(&preflight::read_text(&snapshot.join("config.json"))?)?;
+        let quantization = config
+            .get("quantization")
+            .or_else(|| config.get("quantization_config"))
+            .filter(|value| value.is_object())
+            .map(|value| Quantization {
+                bits: number(value.get("bits")),
+                group_size: number(value.get("group_size")),
+                method: value
+                    .get("mode")
+                    .or_else(|| value.get("quant_method"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from),
+            });
+        let context = recipe
+            .engine
+            .context_length()
+            .or_else(|| number(config.get("max_position_embeddings")));
+        (context, quantization)
+    };
     let declared = &recipe.model.metadata;
-    let context = recipe
-        .engine
-        .context_length()
-        .or_else(|| number(config.get("max_position_embeddings")));
     let effective_limit =
         |limit: Option<u32>| limit.map(|value| context.map_or(value, |context| value.min(context)));
     Ok(ModelRecord {
@@ -441,6 +454,7 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
         last_used: None,
         source: Some(recipe.model.source.id.clone()),
         revision: Some(recipe.model.source.revision.clone()),
+        file: recipe.model.source.file.clone(),
         draft: recipe.draft.clone(),
         size_bytes: Some(size),
         context_length: context,
@@ -467,6 +481,7 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
 fn metadata_changed(a: &ModelRecord, b: &ModelRecord) -> bool {
     a.source != b.source
         || a.revision != b.revision
+        || a.file != b.file
         || a.draft != b.draft
         || a.size_bytes != b.size_bytes
         || a.context_length != b.context_length
@@ -559,14 +574,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&weights).unwrap(), "weights");
         fs::remove_dir(&history.path).unwrap();
         history
-            .remove(
-                &recipe.name,
-                None,
-                [(
-                    recipe.model.source.id.as_str(),
-                    recipe.model.source.revision.as_str(),
-                )],
-            )
+            .remove(&recipe.name, None, [&recipe.model.source])
             .unwrap();
         assert!(weights.exists());
         assert!(History::load(root).unwrap().names().is_empty());

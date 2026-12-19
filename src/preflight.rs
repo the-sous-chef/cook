@@ -1,11 +1,9 @@
-//! Check shared model metadata and ask the selected engine to verify the architecture.
+//! Validate checkpoint metadata before the engine checks the architecture.
 
 use std::{fs, io::Read, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-
-use crate::{engines::Engine, recipe::Role};
 
 const MAX_METADATA: usize = 1024 * 1024;
 
@@ -22,7 +20,8 @@ pub(crate) fn read_text(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-pub(crate) fn model(snapshot: &Path, engine: &dyn Engine, role: Role) -> Result<()> {
+pub(crate) fn safetensors(snapshot: &Path) -> Result<Value> {
+    let mut config = None;
     for filename in [
         "config.json",
         "tokenizer_config.json",
@@ -36,9 +35,6 @@ pub(crate) fn model(snapshot: &Path, engine: &dyn Engine, role: Role) -> Result<
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
             {
-                if filename == "config.json" {
-                    return Err(error).context("Model config is missing");
-                }
                 continue;
             }
             Err(error) => return Err(error),
@@ -46,10 +42,10 @@ pub(crate) fn model(snapshot: &Path, engine: &dyn Engine, role: Role) -> Result<
         let metadata: Value = serde_json::from_str(&text).context("Invalid model metadata JSON")?;
         validate_metadata(filename, &metadata)?;
         if filename == "config.json" {
-            engine.check_model(role, &metadata)?;
+            config = Some(metadata);
         }
     }
-    Ok(())
+    config.context("Model config is missing")
 }
 
 fn validate_metadata(filename: &str, metadata: &Value) -> Result<()> {
