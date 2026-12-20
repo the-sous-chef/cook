@@ -1139,7 +1139,8 @@ mod tests {
         let variant =
             include_str!("../cookbooks/models/qwen3.toml").replace(filename, "other.gguf");
         security::write(&models.join("other.toml"), &variant).unwrap();
-        let other = Recipe::load(root, &"other".parse().unwrap()).unwrap();
+        let mut other = Recipe::load(root, &"other".parse().unwrap()).unwrap();
+        other.model.metadata.parameter_size = None;
         let requests = Arc::new(AtomicUsize::new(0));
         let count = requests.clone();
         let base = format!("/{}/resolve/{}", source.id, source.revision);
@@ -1197,6 +1198,9 @@ mod tests {
         assert_eq!(models[0]["engine"], "llama.cpp");
         assert_eq!(models[0]["file"], filename);
         assert_eq!(models[0]["quantization"]["method"], "Q8_0");
+        // The recipe can override the embedded GGUF size label.
+        assert_eq!(models[0]["parameter_size"], "0.6B");
+        assert_eq!(models[1]["parameter_size"], "600M");
         assert_eq!(models[0]["context_length"], 8192);
         assert_eq!(models[1]["file"], "other.gguf");
         history.remove(&other.name, None, []).unwrap();

@@ -42,7 +42,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Load a model and optionally generate one response
-    #[command(aliases = ["load", "serve"])]
+    #[command(aliases = ["load", "serve", "run"])]
     Up {
         model: ModelName,
         /// Prompt text or - to read stdin. Omit to load without generating

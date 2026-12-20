@@ -28,6 +28,7 @@ pub(crate) struct ModelRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<Source>,
     pub size_bytes: Option<u64>,
+    pub parameter_size: Option<String>,
     pub context_length: Option<u32>,
     pub quantization: Option<Quantization>,
     pub engine: Option<String>,
@@ -417,11 +418,12 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
     let modified = metadata.modified()?;
     let created = seconds(metadata.created().unwrap_or(modified));
     let updated = seconds(modified).max(created);
+    let declared = &recipe.model.metadata;
+    let mut parameter_size = declared.parameter_size.clone();
     let (context, quantization) = if let Some(file) = &recipe.model.source.file {
-        (
-            recipe.engine.context_length(),
-            crate::gguf::inspect(&snapshot.join(file))?,
-        )
+        let gguf = crate::gguf::inspect(&snapshot.join(file))?;
+        parameter_size = parameter_size.or(gguf.parameter_size);
+        (recipe.engine.context_length(), gguf.quantization)
     } else {
         let config: serde_json::Value =
             serde_json::from_str(&preflight::read_text(&snapshot.join("config.json"))?)?;
@@ -444,7 +446,6 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
             .or_else(|| number(config.get("max_position_embeddings")));
         (context, quantization)
     };
-    let declared = &recipe.model.metadata;
     let effective_limit =
         |limit: Option<u32>| limit.map(|value| context.map_or(value, |context| value.min(context)));
     Ok(ModelRecord {
@@ -457,6 +458,7 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
         file: recipe.model.source.file.clone(),
         draft: recipe.draft.clone(),
         size_bytes: Some(size),
+        parameter_size,
         context_length: context,
         quantization,
         engine: Some(recipe.engine.name().into()),
@@ -484,6 +486,7 @@ fn metadata_changed(a: &ModelRecord, b: &ModelRecord) -> bool {
         || a.file != b.file
         || a.draft != b.draft
         || a.size_bytes != b.size_bytes
+        || a.parameter_size != b.parameter_size
         || a.context_length != b.context_length
         || a.quantization != b.quantization
         || a.engine != b.engine
@@ -732,6 +735,7 @@ mod tests {
         assert_eq!(original[1]["created"], 3);
         assert_eq!(original[1]["last_used"], 11);
         assert_eq!(original[1]["display_name"], "LFM3-1.7B");
+        assert_eq!(original[1]["parameter_size"], "1.7B");
         assert_eq!(original[1]["limits"]["model_context"], 262144);
         assert_eq!(original[0]["display_name"], serde_json::Value::Null);
         assert_eq!(
@@ -796,6 +800,7 @@ mod tests {
         let details = serde_json::to_value(reloaded.details(None)).unwrap();
         for field in [
             "display_name",
+            "parameter_size",
             "family",
             "lab",
             "license",

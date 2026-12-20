@@ -161,6 +161,7 @@ pub(crate) enum Role {
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct ModelMetadata {
     pub display_name: Option<String>,
+    pub parameter_size: Option<String>,
     pub family: Option<String>,
     pub lab: Option<String>,
     pub license: Option<String>,
@@ -321,9 +322,15 @@ impl Source {
 
 impl ModelMetadata {
     fn validate(&self) -> Result<()> {
-        for value in [&self.display_name, &self.family, &self.lab, &self.license]
-            .into_iter()
-            .flatten()
+        for value in [
+            &self.display_name,
+            &self.parameter_size,
+            &self.family,
+            &self.lab,
+            &self.license,
+        ]
+        .into_iter()
+        .flatten()
         {
             ensure!(
                 valid_text(value),
@@ -380,7 +387,7 @@ impl ModelMetadata {
     }
 }
 
-fn valid_text(value: &str) -> bool {
+pub(crate) fn valid_text(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 
@@ -544,6 +551,8 @@ mod tests {
         for (field, value) in [
             ("command", "python untrusted.py".into()),
             ("display-name", "bad\nname".into()),
+            ("parameter-size", " ".into()),
+            ("parameter-size", "1B\n2B".into()),
             ("license", "".into()),
             ("release-date", "2026-02-29".into()),
             ("knowledge-cutoff", "2026-13-01".into()),

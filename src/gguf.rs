@@ -11,7 +11,13 @@ use crate::{history::Quantization, security};
 
 const MAX_METADATA: u64 = 128 * 1024 * 1024;
 
-pub(crate) fn inspect(path: &Path) -> Result<Option<Quantization>> {
+#[derive(Default)]
+pub(crate) struct Metadata {
+    pub quantization: Option<Quantization>,
+    pub parameter_size: Option<String>,
+}
+
+pub(crate) fn inspect(path: &Path) -> Result<Metadata> {
     let file = security::open_readonly(path)?.context("Missing GGUF model")?;
     let size = file.metadata()?.len();
     // Bound work even when a string or array length in the file is corrupt.
@@ -32,7 +38,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Option<Quantization>> {
     );
 
     let mut architecture = false;
-    let mut quantization = None;
+    let mut metadata = Metadata::default();
     for _ in 0..fields {
         let key = short_string(&mut reader)?;
         let kind = read_u32(&mut reader)?;
@@ -52,7 +58,12 @@ pub(crate) fn inspect(path: &Path) -> Result<Option<Quantization>> {
             }
             b"general.file_type" => {
                 ensure!(kind == 4, "Invalid GGUF file type");
-                quantization = file_type(read_u32(&mut reader)?);
+                metadata.quantization = file_type(read_u32(&mut reader)?);
+            }
+            b"general.size_label" if kind == 8 => {
+                metadata.parameter_size = String::from_utf8(short_string(&mut reader)?)
+                    .ok()
+                    .filter(|label| crate::recipe::valid_text(label));
             }
             b"split.count" => {
                 let mut count = [0; 2];
@@ -72,7 +83,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Option<Quantization>> {
         tensors <= size.saturating_sub(consumed) / 24,
         "Truncated GGUF tensor table"
     );
-    Ok(quantization)
+    Ok(metadata)
 }
 
 fn read_u32(reader: &mut impl Read) -> Result<u32> {
@@ -169,10 +180,13 @@ pub(crate) fn fixture() -> Vec<u8> {
     }
     let mut bytes = b"GGUF\x03\0\0\0".to_vec();
     bytes.extend(1u64.to_le_bytes());
-    bytes.extend(4u64.to_le_bytes());
+    bytes.extend(5u64.to_le_bytes());
     string(&mut bytes, "general.architecture");
     bytes.extend(8u32.to_le_bytes());
     string(&mut bytes, "qwen3");
+    string(&mut bytes, "general.size_label");
+    bytes.extend(8u32.to_le_bytes());
+    string(&mut bytes, "600M");
     string(&mut bytes, "tokenizer.ggml.tokens");
     bytes.extend(9u32.to_le_bytes());
     bytes.extend(8u32.to_le_bytes());
@@ -203,8 +217,12 @@ mod tests {
             fs::write(&file, bytes).unwrap();
             inspect(&file)
         };
-        let quantization = check(&bytes).unwrap().unwrap();
-        assert_eq!(quantization.method.as_deref(), Some("Q8_0"));
+        let metadata = check(&bytes).unwrap();
+        assert_eq!(metadata.parameter_size.as_deref(), Some("600M"));
+        assert_eq!(
+            metadata.quantization.unwrap().method.as_deref(),
+            Some("Q8_0")
+        );
         for length in [0, 8, 24, 56, 128] {
             assert!(check(&bytes[..length]).is_err());
         }

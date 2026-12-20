@@ -16,6 +16,7 @@ use crate::{
 #[derive(Deserialize)]
 struct TableModel {
     name: String,
+    parameter_size: Option<String>,
     size_bytes: Option<u64>,
     quantization: Option<Quantization>,
     context_length: Option<u32>,
@@ -103,6 +104,7 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
     let mut rows = vec![
         [
             "NAME",
+            "PARAMS",
             "SIZE",
             "QUANT",
             "CONTEXT",
@@ -116,6 +118,7 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
     rows.extend(models.iter().map(|model| {
         [
             model.name.clone(),
+            model.parameter_size.clone().unwrap_or_else(|| "-".into()),
             model.size_bytes.map(size).unwrap_or_else(|| "-".into()),
             model
                 .quantization
@@ -149,11 +152,11 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
                 .collect::<String>()
         })
     }));
-    let mut widths: [usize; 8] =
+    let mut widths: [usize; 9] =
         std::array::from_fn(|i| rows.iter().map(|row| row[i].width()).max().unwrap_or(0));
     let mut columns: Vec<usize> = (0..widths.len()).collect();
     if models.iter().all(|m| m.ready_at.is_none()) {
-        columns.remove(6);
+        columns.remove(7);
     }
     if let Some(limit) = terminal_width.filter(|&width| width > 0)
         && columns.iter().map(|&i| widths[i]).sum::<usize>() + (columns.len() - 1) * 2 > limit
@@ -164,8 +167,8 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
         for width in &mut widths[1..] {
             *width = (*width).min(20);
         }
-        // Keep name, size and status longest. At tiny widths only name remains.
-        for optional in [3, 2, 7, 4, 6, 1, 5] {
+        // Keep name, parameters, size and status longest. At tiny widths only name remains.
+        for optional in [4, 3, 8, 5, 7, 1, 2, 6] {
             let total = columns.iter().map(|&i| widths[i]).sum::<usize>() + (columns.len() - 1) * 2;
             if total <= limit {
                 break;
@@ -254,6 +257,7 @@ mod tests {
     fn resized_tables_fit_display_columns_and_preserve_essential_info() {
         let models = [TableModel {
             name: "org/a-very-long-model-name-with-a-specific-quantization-and-runtime".into(),
+            parameter_size: Some("1.7B".into()),
             size_bytes: Some(991059565),
             quantization: Some(Quantization {
                 bits: None,
@@ -280,6 +284,7 @@ mod tests {
             }
         }
         let full = table(&models, None);
+        assert!(full.contains("PARAMS") && full.contains("1.7B"));
         let wide = full.lines().map(UnicodeWidthStr::width).max().unwrap();
         assert_eq!(table(&models, Some(wide)), full);
         assert!(table(&models, Some(40)).contains('…'));

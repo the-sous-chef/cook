@@ -33,6 +33,7 @@ revision = "91f34088d6946482cbcae11b85d4657093618c34"
 # Capabilities and APIs describe this recipe's serving configuration.
 [model.metadata]
 display-name = "LFM3-1.7B"
+parameter-size = "1.7B"
 family = "lfm"
 lab = "Liquid AI"
 license = "LFM Open License v1.0"

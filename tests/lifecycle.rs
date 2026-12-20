@@ -404,7 +404,7 @@ async fn serve_ttl_does_not_expire_during_model_startup() {
 #[tokio::test]
 async fn start_ttl_applies_without_a_model_and_invalid_cli_ttls_fail_before_loading() {
     let mut fixture = Fixture::new().await;
-    for verb in ["up", "serve", "load"] {
+    for verb in ["up", "serve", "load", "run"] {
         let mut command = fixture.command(verb);
         if verb == "up" {
             command.arg("hello");
@@ -948,12 +948,24 @@ async fn up_rejects_blank_prompts_and_missing_stdin_before_loading() {
         .unwrap();
     assert_eq!(thinking.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&thinking.stderr).contains("<PROMPT>"));
-    let removed = fixture.command("run").arg("hi").output().await.unwrap();
-    assert_eq!(removed.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&removed.stderr).contains("unrecognized subcommand 'run'"));
     assert!(!fixture.home.path().join("launches").exists());
     assert!(!fixture.home.path().join("runtimes").exists());
     assert!(!fixture.home.path().join("models").exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn run_is_a_hidden_alias_for_up() {
+    let fixture = Fixture::new().await;
+    let help = fixture.server_command("--help").output().await.unwrap();
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).unwrap();
+    let words: Vec<_> = text.split(|c: char| !c.is_alphanumeric()).collect();
+    assert!(words.contains(&"up"));
+    assert!(!words.contains(&"run"));
+    let output = fixture.command("run").arg("hi").output().await.unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"reply: hi\n");
     fixture.finish().await;
 }
 
@@ -1111,6 +1123,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(table.lines().count(), 2);
     for value in [
         "NAME",
+        "PARAMS",
         "SIZE",
         "QUANT",
         "CONTEXT",
@@ -1118,6 +1131,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
         "STATUS",
         "LAST USED",
         "lfm3",
+        "1.7B",
         "4-bit",
         "8192",
         "vllm-metal",
@@ -1138,6 +1152,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(catalog[0]["engine"], "vllm-metal");
     assert_eq!(catalog[0]["context_length"], 8192);
     assert_eq!(catalog[0]["display_name"], "LFM3-1.7B");
+    assert_eq!(catalog[0]["parameter_size"], "1.7B");
     assert_eq!(catalog[0]["family"], "lfm");
     assert_eq!(catalog[0]["lab"], "Liquid AI");
     assert_eq!(catalog[0]["license"], "LFM Open License v1.0");
@@ -2154,7 +2169,7 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
         b"No local models. Run 'cook pull lfm3' to download one\n"
     );
     let catalog = serde_json::json!([
-        {"name":"recent","size_bytes":991059565,"context_length":8192,"quantization":{"bits":4},"engine":"vllm-metal"},
+        {"name":"recent","parameter_size":"1.7B","size_bytes":991059565,"context_length":8192,"quantization":{"bits":4},"engine":"vllm-metal"},
         {"name":"older"}
     ]).to_string();
     fs::write(home.path().join("models.json"), &catalog).unwrap();
@@ -2167,6 +2182,7 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
         rows[1].split_whitespace().collect::<Vec<_>>(),
         [
             "recent",
+            "1.7B",
             "991.1",
             "MB",
             "4-bit",
@@ -2178,7 +2194,7 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
     );
     assert_eq!(
         rows[2].split_whitespace().collect::<Vec<_>>(),
-        ["older", "-", "-", "-", "-", "stopped", "never"]
+        ["older", "-", "-", "-", "-", "-", "stopped", "never"]
     );
     let narrow = command().env("COLUMNS", "24").output().await.unwrap();
     assert!(narrow.status.success());
@@ -2193,6 +2209,8 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
     assert!(output.stderr.is_empty());
     let models: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(models[0]["name"], "recent");
+    assert_eq!(models[0]["parameter_size"], "1.7B");
+    assert!(models[1]["parameter_size"].is_null());
     assert_eq!(models[1]["name"], "older");
     assert_eq!(models[0]["loaded"], false);
     assert_eq!(models[1]["size_bytes"], serde_json::Value::Null);
@@ -3267,6 +3285,7 @@ async fn qwen_pull_tracks_both_snapshots_without_installing_splash() {
     let models: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
     let qwen = models.iter().find(|m| m["name"] == "qwen4").unwrap();
     assert_eq!(qwen["engine"], "splash");
+    assert_eq!(qwen["parameter_size"], "35B");
     assert_eq!(qwen["loaded"], false);
     assert_eq!(qwen["context_length"], 32768);
     assert_eq!(qwen["draft"]["id"], recipe["draft"]["id"].as_str().unwrap());

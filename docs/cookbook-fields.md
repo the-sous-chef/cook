@@ -231,6 +231,7 @@ The `[model.metadata]` section describes the model and its APIs.
 | Field | Meaning | Example |
 | --- | --- | --- |
 | `display-name` | The model name in the catalog. | `"LFM3-1.7B"` |
+| `parameter-size` | Published parameter size of the main model. If omitted, Cook uses the GGUF `general.size_label` when available. | `"1.7B"` |
 | `family` | The group of related models. | `"lfm"` |
 | `lab` | The organization that created the model. | `"Liquid AI"` |
 | `license` | The name or ID of the model license. | `"LFM Open License v1.0"` |

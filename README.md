@@ -149,7 +149,9 @@ cook rm lfm3        # Stop the model and delete its local files
 cook stop           # Stop Cook and all model work
 ```
 
-`cook models` shows each local model as `starting`, `idle`, `busy`, or
+`cook models` shows the main model's parameter size under `PARAMS` (for
+example, `1.7B`) and the total size of its downloaded files under `SIZE`.
+Each local model appears as `starting`, `idle`, `busy`, or
 `stopped`. Idle and busy models are ready to serve requests. Only idle
 models can be evicted. Uptime starts when a model becomes ready, and the
 shared API address appears below the table.
