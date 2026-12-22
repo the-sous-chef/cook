@@ -1121,11 +1121,13 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert!(listing.status.success());
     let table = String::from_utf8(listing.stdout).unwrap();
     assert_eq!(table.lines().count(), 2);
+    assert!(!table.contains('\x1b'));
     for value in [
         "NAME",
         "PARAMS",
         "SIZE",
         "QUANT",
+        "WEIGHTS",
         "CONTEXT",
         "ENGINE",
         "STATUS",
@@ -1133,6 +1135,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
         "lfm3",
         "1.7B",
         "4-bit",
+        "huggingface",
         "8192",
         "vllm-metal",
         "stopped",
@@ -2186,6 +2189,7 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
             "991.1",
             "MB",
             "4-bit",
+            "-",
             "8192",
             "vllm-metal",
             "stopped",
@@ -2194,7 +2198,7 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
     );
     assert_eq!(
         rows[2].split_whitespace().collect::<Vec<_>>(),
-        ["older", "-", "-", "-", "-", "-", "stopped", "never"]
+        ["older", "-", "-", "-", "-", "-", "-", "stopped", "never"]
     );
     let narrow = command().env("COLUMNS", "24").output().await.unwrap();
     assert!(narrow.status.success());

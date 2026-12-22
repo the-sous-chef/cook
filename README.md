@@ -151,6 +151,8 @@ cook stop           # Stop Cook and all model work
 
 `cook models` shows the main model's parameter size under `PARAMS` (for
 example, `1.7B`) and the total size of its downloaded files under `SIZE`.
+The `WEIGHTS` column shows the provider. In terminals that support
+hyperlinks, click `huggingface` to open the downloaded revision.
 Each local model appears as `starting`, `idle`, `busy`, or
 `stopped`. Idle and busy models are ready to serve requests. Only idle
 models can be evicted. Uptime starts when a model becomes ready, and the

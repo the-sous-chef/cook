@@ -1,6 +1,6 @@
 use std::{
     env,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     time::Duration,
 };
 
@@ -11,11 +11,15 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     Config, ModelName, Request, connect_if_running, controller, exchange,
     history::{self, History, Quantization},
+    recipe::Source,
 };
 
 #[derive(Deserialize)]
 struct TableModel {
     name: String,
+    source: Option<String>,
+    revision: Option<String>,
+    file: Option<String>,
     parameter_size: Option<String>,
     size_bytes: Option<u64>,
     quantization: Option<Quantization>,
@@ -24,6 +28,24 @@ struct TableModel {
     status: String,
     ready_at: Option<u64>,
     last_used: Option<u64>,
+}
+
+impl TableModel {
+    fn weights(&self) -> Option<(&'static str, String)> {
+        // Validate catalog data before putting it inside a terminal escape sequence.
+        let source = Source {
+            id: self.source.clone()?,
+            revision: self.revision.clone()?,
+            file: self.file.clone(),
+        };
+        source.validate().ok()?;
+        let repo = format!("https://huggingface.co/{}", source.id);
+        let url = match source.file {
+            Some(file) => format!("{repo}/blob/{}/{file}", source.revision),
+            None => format!("{repo}/tree/{}", source.revision),
+        };
+        Some(("huggingface", url))
+    }
 }
 
 pub(crate) async fn remove(config: &Config, model: ModelName) -> Result<()> {
@@ -71,7 +93,9 @@ pub(crate) async fn list(config: &Config, json: bool) -> Result<()> {
         let models: Vec<TableModel> =
             serde_json::from_slice(&bytes).context("Invalid Cook model catalog")?;
         let width = terminal_width();
-        let mut output = table(&models, width);
+        let links =
+            io::stdout().is_terminal() && env::var_os("TERM").is_none_or(|term| term != "dumb");
+        let mut output = table(&models, width, links);
         if models.iter().any(|m| m.ready_at.is_some()) {
             let api = format!("API  {}/v1", config.endpoint());
             if width.is_none_or(|limit| api.width() <= limit) {
@@ -96,27 +120,29 @@ fn terminal_width() -> Option<usize> {
         })
 }
 
-fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
+fn table(models: &[TableModel], terminal_width: Option<usize>, links: bool) -> String {
     if models.is_empty() {
         return "No local models. Run 'cook pull lfm3' to download one\n".into();
     }
     let now = history::now();
-    let mut rows = vec![
-        [
-            "NAME",
-            "PARAMS",
-            "SIZE",
-            "QUANT",
-            "CONTEXT",
-            "ENGINE",
-            "STATUS",
-            "UPTIME",
-            "LAST USED",
-        ]
-        .map(String::from),
-    ];
+    const WEIGHTS: usize = 4;
+    let header = [
+        "NAME",
+        "PARAMS",
+        "SIZE",
+        "QUANT",
+        "WEIGHTS",
+        "CONTEXT",
+        "ENGINE",
+        "STATUS",
+        "UPTIME",
+        "LAST USED",
+    ]
+    .map(String::from);
+    let mut rows = vec![(header, None)];
     rows.extend(models.iter().map(|model| {
-        [
+        let (provider, url) = model.weights().unzip();
+        let row = [
             model.name.clone(),
             model.parameter_size.clone().unwrap_or_else(|| "-".into()),
             model.size_bytes.map(size).unwrap_or_else(|| "-".into()),
@@ -130,6 +156,7 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
                         .or_else(|| quantization.method.clone())
                 })
                 .unwrap_or_else(|| "-".into()),
+            provider.unwrap_or("-").into(),
             model
                 .context_length
                 .map(|value| value.to_string())
@@ -150,25 +177,31 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
                 .chars()
                 .filter(|c| !c.is_control())
                 .collect::<String>()
-        })
+        });
+        (row, url)
     }));
-    let mut widths: [usize; 9] =
-        std::array::from_fn(|i| rows.iter().map(|row| row[i].width()).max().unwrap_or(0));
+    let mut widths: [usize; 10] = std::array::from_fn(|i| {
+        rows.iter()
+            .map(|(row, _)| row[i].width())
+            .max()
+            .unwrap_or(0)
+    });
     let mut columns: Vec<usize> = (0..widths.len()).collect();
     if models.iter().all(|m| m.ready_at.is_none()) {
-        columns.remove(7);
+        columns.remove(8);
     }
     if let Some(limit) = terminal_width.filter(|&width| width > 0)
         && columns.iter().map(|&i| widths[i]).sum::<usize>() + (columns.len() - 1) * 2 > limit
     {
         // Names can grow into spare space. Other text columns stay compact so
         // an unusually long engine or quantization name cannot crowd them out.
-        widths[0] = widths[0].min(12);
+        let natural_name = widths[0];
+        widths[0] = natural_name.min(12);
         for width in &mut widths[1..] {
             *width = (*width).min(20);
         }
         // Keep name, parameters, size and status longest. At tiny widths only name remains.
-        for optional in [4, 3, 8, 5, 7, 1, 2, 6] {
+        for optional in [WEIGHTS, 5, 3, 9, 6, 8, 1, 2, 7] {
             let total = columns.iter().map(|&i| widths[i]).sum::<usize>() + (columns.len() - 1) * 2;
             if total <= limit {
                 break;
@@ -181,14 +214,21 @@ fn table(models: &[TableModel], terminal_width: Option<usize>) -> String {
             .map(|&i| widths[i])
             .sum::<usize>()
             + (columns.len() - 1) * 2;
-        let natural_name = rows.iter().map(|row| row[0].width()).max().unwrap_or(0);
         widths[0] = natural_name.min(limit.saturating_sub(other_columns));
     }
     let mut output = String::new();
-    for row in rows {
+    for (row, url) in rows {
         for (position, &i) in columns.iter().enumerate() {
             let cell = truncate(&row[i], widths[i]);
-            output.push_str(&cell);
+            // Wrap only the provider in OSC 8 after measuring and truncating it.
+            if links
+                && i == WEIGHTS
+                && let Some(url) = &url
+            {
+                output.push_str(&format!("\x1b]8;;{url}\x1b\\{cell}\x1b]8;;\x1b\\"));
+            } else {
+                output.push_str(&cell);
+            }
             if position < columns.len() - 1 {
                 output.extend(std::iter::repeat_n(' ', widths[i] - cell.width() + 2));
             }
@@ -254,9 +294,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn weights_column_links_only_the_provider_to_the_pinned_weights() {
+        let revision = "a".repeat(40);
+        let mut model: TableModel = serde_json::from_value(serde_json::json!({
+            "name": "small", "status": "stopped", "source": "org/model",
+            "revision": revision, "file": "model-Q8_0.gguf"
+        }))
+        .unwrap();
+        let render = |model: &TableModel, links| table(std::slice::from_ref(model), None, links);
+        let plain = render(&model, false);
+        assert!(!plain.contains('\x1b'));
+        assert_eq!(
+            plain.find("WEIGHTS").unwrap(),
+            plain.lines().nth(1).unwrap().find("huggingface").unwrap()
+        );
+        let linked = |path: &str| {
+            let url = format!("https://huggingface.co/org/model/{path}");
+            plain.replace(
+                "huggingface",
+                &format!("\x1b]8;;{url}\x1b\\huggingface\x1b]8;;\x1b\\"),
+            )
+        };
+        assert_eq!(
+            render(&model, true),
+            linked(&format!("blob/{revision}/model-Q8_0.gguf"))
+        );
+        model.file = None;
+        assert_eq!(render(&model, true), linked(&format!("tree/{revision}")));
+        let full_width = plain.lines().map(UnicodeWidthStr::width).max().unwrap();
+        let narrow = table(std::slice::from_ref(&model), Some(full_width - 1), true);
+        assert!(!narrow.contains("WEIGHTS") && !narrow.contains('\x1b'));
+        assert!(
+            narrow.contains("CONTEXT") && narrow.contains("QUANT") && narrow.contains("LAST USED")
+        );
+        assert_eq!(
+            table(std::slice::from_ref(&model), Some(2), true),
+            "N…\ns…\n"
+        );
+
+        model.revision = None;
+        let unknown = render(&model, true);
+        assert!(!unknown.contains("huggingface") && !unknown.contains('\x1b'));
+        model.revision = Some(revision);
+        model.file = Some("../other.gguf".into());
+        assert_eq!(render(&model, true), unknown);
+        model.file = None;
+        model.source = Some("org/model\x1b\\".into());
+        assert_eq!(render(&model, true), unknown);
+    }
+
+    #[test]
     fn resized_tables_fit_display_columns_and_preserve_essential_info() {
         let models = [TableModel {
             name: "org/a-very-long-model-name-with-a-specific-quantization-and-runtime".into(),
+            source: None,
+            revision: None,
+            file: None,
             parameter_size: Some("1.7B".into()),
             size_bytes: Some(991059565),
             quantization: Some(Quantization {
@@ -271,7 +364,7 @@ mod tests {
             last_used: None,
         }];
         for width in 1..=200 {
-            let output = table(&models, Some(width));
+            let output = table(&models, Some(width), false);
             assert_eq!(output.lines().count(), 2);
             for line in output.lines() {
                 assert!(line.width() <= width, "{width}: {line}");
@@ -283,10 +376,10 @@ mod tests {
                 assert!(output.lines().nth(1).unwrap().contains("busy"));
             }
         }
-        let full = table(&models, None);
+        let full = table(&models, None, false);
         assert!(full.contains("PARAMS") && full.contains("1.7B"));
         let wide = full.lines().map(UnicodeWidthStr::width).max().unwrap();
-        assert_eq!(table(&models, Some(wide)), full);
-        assert!(table(&models, Some(40)).contains('…'));
+        assert_eq!(table(&models, Some(wide), false), full);
+        assert!(table(&models, Some(40), false).contains('…'));
     }
 }

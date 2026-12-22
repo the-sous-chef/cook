@@ -338,11 +338,18 @@ the new binary. Cook leaves any old `COOK_HOME/api-key` file untouched and
 ignores it.
 
 `cook models` lists local models in order of most recent use. The table
-shows name, parameter size, disk size, quantization, context length, engine,
-status and last use. For Qwen4, `PARAMS` shows the main model's total
-parameter count (`35B`). `SIZE` includes the downloaded draft as well.
+shows name, parameter size, disk size, quantization, weights provider,
+context length, engine, status and last use. For Qwen4, `PARAMS` shows the
+main model's total parameter count (`35B`). `SIZE` includes the downloaded
+draft as well.
 When a model is ready, Cook also shows uptime since readiness and prints
 the shared API address once below the table.
+
+In terminals that support hyperlinks, click `huggingface` in the `WEIGHTS`
+column to open the main model's downloaded revision on Hugging Face.
+For GGUF models, the link opens the selected file. Piped output shows
+the provider as plain text. Use `cook models --json` to read `source`,
+`revision`, and the optional `file` and `draft` fields in scripts.
 
 | Status | Meaning |
 | --- | --- |
@@ -354,8 +361,8 @@ the shared API address once below the table.
 Unknown values appear as `-`. A model with no recorded use shows `never`.
 An empty catalog suggests `cook pull lfm3`. In JSON mode it returns `[]`.
 
-The table adapts to the terminal width. Narrow views hide context and
-quantization first, keeping name, size and status where space allows.
+As the terminal narrows, Cook hides `WEIGHTS` first, then `CONTEXT`
+and `QUANT`. It keeps name, parameter count, size and status where space allows.
 The API address appears only if it fits. Cook shortens long values with
 `…` and shows just the name at very small widths. A positive `COLUMNS`
 environment variable overrides the detected width. Piped output
