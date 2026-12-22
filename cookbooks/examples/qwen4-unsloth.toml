@@ -1,0 +1,25 @@
+# Example for split GGUF loading. Inference with this build is unverified.
+# https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M
+extends = "llama.cpp.toml"
+
+[runtime]
+llama-cpp = "b13468"
+
+[model]
+id = "unsloth/Qwen4-35B-A3B-GGUF"
+revision = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+file = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+
+[model.metadata]
+display-name = "Qwen4-35B-A3B"
+parameter-size = "35B"
+family = "qwen"
+lab = "Alibaba"
+license = "Apache-2.0"
+
+[model.metadata.modalities]
+input = ["text"]
+output = ["text"]
+
+[server]
+max-context = 8192

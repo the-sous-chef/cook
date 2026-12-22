@@ -10,6 +10,49 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::{history::Quantization, security};
 
 const MAX_METADATA: u64 = 128 * 1024 * 1024;
+// A pretty-printed completion manifest must fit in Cook's 64 KiB read limit.
+const MAX_SHARDS: usize = 128;
+
+/// Repository-relative paths in llama.cpp load order. Store only the basenames
+/// in the private snapshot so repository directories never become local paths.
+pub(crate) fn files(first: &str) -> Result<Vec<String>> {
+    ensure!(
+        first.len() <= 200
+            && first.ends_with(".gguf")
+            && !first.contains("..")
+            && first.split('/').all(|part| {
+                crate::artifacts::safe_name(part) && part.as_bytes()[0].is_ascii_alphanumeric()
+            }),
+        "Expected a safe repository-relative .gguf path"
+    );
+    let single = || vec![first.to_owned()];
+    let Some((prefix, total)) = first.strip_suffix(".gguf").unwrap().rsplit_once("-of-") else {
+        return Ok(single());
+    };
+    let Some((stem, part)) = prefix.rsplit_once('-') else {
+        return Ok(single());
+    };
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !numeric(part) || !numeric(total) {
+        return Ok(single());
+    }
+    ensure!(
+        part == "00001" && total.len() == 5,
+        "Select the first GGUF shard, named <model>-00001-of-NNNNN.gguf"
+    );
+    let count = total.parse::<usize>()?;
+    ensure!(
+        (2..=MAX_SHARDS).contains(&count),
+        "Expected 2 to {MAX_SHARDS} GGUF shards"
+    );
+    Ok((1..=count)
+        .map(|i| format!("{stem}-{i:05}-of-{total}.gguf"))
+        .collect())
+}
+
+pub(crate) fn basename(file: &str) -> &str {
+    file.rsplit('/').next().unwrap()
+}
 
 #[derive(Default)]
 pub(crate) struct Metadata {
@@ -17,7 +60,48 @@ pub(crate) struct Metadata {
     pub parameter_size: Option<String>,
 }
 
-pub(crate) fn inspect(path: &Path) -> Result<Metadata> {
+pub(crate) fn inspect(snapshot: &Path, paths: &[String]) -> Result<Metadata> {
+    let mut inspection = Inspection::default();
+    for (index, path) in paths.iter().enumerate() {
+        inspection.check(&snapshot.join(basename(path)), index, paths.len())?;
+    }
+    Ok(inspection.metadata)
+}
+
+/// Check each shard as it arrives, before starting the next download.
+#[derive(Default)]
+pub(crate) struct Inspection {
+    metadata: Metadata,
+    tensors: u64,
+    total: Option<u64>,
+}
+
+impl Inspection {
+    pub fn check(&mut self, path: &Path, index: usize, parts: usize) -> Result<()> {
+        let (metadata, tensors, total) = read_part(path, index, parts)
+            .with_context(|| format!("Invalid GGUF checkpoint: {}", path.display()))?;
+        if index == 0 {
+            self.metadata = metadata;
+            self.total = total;
+        }
+        ensure!(total == self.total, "Inconsistent GGUF tensor totals");
+        self.tensors = self
+            .tensors
+            .checked_add(tensors)
+            .context("GGUF tensor count overflow")?;
+        if index + 1 == parts
+            && let Some(total) = total
+        {
+            ensure!(
+                total == self.tensors,
+                "GGUF tensor count does not match the shard set"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn read_part(path: &Path, index: usize, parts: usize) -> Result<(Metadata, u64, Option<u64>)> {
     let file = security::open_readonly(path)?.context("Missing GGUF model")?;
     let size = file.metadata()?.len();
     // Bound work even when a string or array length in the file is corrupt.
@@ -39,6 +123,9 @@ pub(crate) fn inspect(path: &Path) -> Result<Metadata> {
 
     let mut architecture = false;
     let mut metadata = Metadata::default();
+    let mut number = None;
+    let mut count = None;
+    let mut total = None;
     for _ in 0..fields {
         let key = short_string(&mut reader)?;
         let kind = read_u32(&mut reader)?;
@@ -65,25 +152,52 @@ pub(crate) fn inspect(path: &Path) -> Result<Metadata> {
                     .ok()
                     .filter(|label| crate::recipe::valid_text(label));
             }
-            b"split.count" => {
-                let mut count = [0; 2];
-                reader.read_exact(&mut count)?;
+            b"split.no" | b"split.count" => {
+                ensure!(kind == 2, "Invalid GGUF split field type");
+                let field = if key == b"split.no" {
+                    &mut number
+                } else {
+                    &mut count
+                };
+                let mut bytes = [0; 2];
+                reader.read_exact(&mut bytes)?;
                 ensure!(
-                    kind == 2 && u16::from_le_bytes(count) <= 1,
-                    "Split GGUF models are unsupported"
+                    field.replace(u16::from_le_bytes(bytes) as usize).is_none(),
+                    "Duplicate GGUF split field"
                 );
+            }
+            b"split.tensors.count" => {
+                ensure!(
+                    kind == 5 && total.is_none(),
+                    "Invalid GGUF split tensor count"
+                );
+                let value = read_u32(&mut reader)? as i32;
+                ensure!(value > 0, "Invalid GGUF split tensor count");
+                total = Some(value as u64);
             }
             _ => skip_value(&mut reader, kind)?,
         }
     }
-    ensure!(architecture, "Missing GGUF architecture");
+    // Only the first shard carries the architecture and tokenizer.
+    ensure!(index != 0 || architecture, "Missing GGUF architecture");
+    if parts == 1 {
+        ensure!(
+            count.unwrap_or(1) <= 1 && number.unwrap_or(0) == 0,
+            "Expected a single GGUF model"
+        );
+    } else {
+        ensure!(
+            number == Some(index) && count == Some(parts) && total.is_some(),
+            "GGUF shard metadata does not match the filename"
+        );
+    }
     // Each tensor descriptor needs at least a name length, rank, type and offset.
     let consumed = MAX_METADATA - reader.limit();
     ensure!(
         tensors <= size.saturating_sub(consumed) / 24,
         "Truncated GGUF tensor table"
     );
-    Ok(metadata)
+    Ok((metadata, tensors, total))
 }
 
 fn read_u32(reader: &mut impl Read) -> Result<u32> {
@@ -174,32 +288,51 @@ fn file_type(value: u32) -> Option<Quantization> {
 
 #[cfg(test)]
 pub(crate) fn fixture() -> Vec<u8> {
+    shard_fixture(0, 1, 1)
+}
+
+#[cfg(test)]
+pub(crate) fn shard_fixture(index: u16, count: u16, total: u32) -> Vec<u8> {
     fn string(bytes: &mut Vec<u8>, value: &str) {
         bytes.extend((value.len() as u64).to_le_bytes());
         bytes.extend(value.as_bytes());
     }
     let mut bytes = b"GGUF\x03\0\0\0".to_vec();
     bytes.extend(1u64.to_le_bytes());
-    bytes.extend(5u64.to_le_bytes());
-    string(&mut bytes, "general.architecture");
-    bytes.extend(8u32.to_le_bytes());
-    string(&mut bytes, "qwen3");
-    string(&mut bytes, "general.size_label");
-    bytes.extend(8u32.to_le_bytes());
-    string(&mut bytes, "600M");
-    string(&mut bytes, "tokenizer.ggml.tokens");
-    bytes.extend(9u32.to_le_bytes());
-    bytes.extend(8u32.to_le_bytes());
-    bytes.extend(2u64.to_le_bytes());
-    string(&mut bytes, "a");
-    string(&mut bytes, "b");
-    string(&mut bytes, "general.file_type");
-    bytes.extend(4u32.to_le_bytes());
-    bytes.extend(7u32.to_le_bytes());
+    let mut fields = if index == 0 { 5u64 } else { 1 };
+    if count > 1 {
+        fields += 2;
+    }
+    bytes.extend(fields.to_le_bytes());
+    if index == 0 {
+        string(&mut bytes, "general.architecture");
+        bytes.extend(8u32.to_le_bytes());
+        string(&mut bytes, "qwen3");
+        string(&mut bytes, "general.size_label");
+        bytes.extend(8u32.to_le_bytes());
+        string(&mut bytes, "600M");
+        string(&mut bytes, "tokenizer.ggml.tokens");
+        bytes.extend(9u32.to_le_bytes());
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend(2u64.to_le_bytes());
+        string(&mut bytes, "a");
+        string(&mut bytes, "b");
+        string(&mut bytes, "general.file_type");
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(7u32.to_le_bytes());
+    }
     string(&mut bytes, "split.count");
     bytes.extend(2u32.to_le_bytes());
-    bytes.extend(1u16.to_le_bytes());
-    bytes.resize(256, 0);
+    bytes.extend(count.to_le_bytes());
+    if count > 1 {
+        string(&mut bytes, "split.no");
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(index.to_le_bytes());
+        string(&mut bytes, "split.tensors.count");
+        bytes.extend(5u32.to_le_bytes());
+        bytes.extend(total.to_le_bytes());
+    }
+    bytes.resize(if count == 1 { 256 } else { 320 }, 0);
     bytes
 }
 
@@ -209,13 +342,13 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     #[test]
-    fn rejects_truncation_split_models_oversized_lengths_and_symlinks() {
+    fn rejects_truncation_undeclared_splits_oversized_lengths_and_symlinks() {
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join("model.gguf");
         let bytes = fixture();
         let check = |bytes: &[u8]| {
             fs::write(&file, bytes).unwrap();
-            inspect(&file)
+            inspect(home.path(), &["model.gguf".into()])
         };
         let metadata = check(&bytes).unwrap();
         assert_eq!(metadata.parameter_size.as_deref(), Some("600M"));
@@ -237,6 +370,37 @@ mod tests {
         check(&bytes).unwrap();
         let link = home.path().join("link.gguf");
         symlink(file, &link).unwrap();
-        assert!(inspect(&link).is_err());
+        assert!(inspect(home.path(), &["link.gguf".into()]).is_err());
+    }
+
+    #[test]
+    fn split_headers_must_agree_with_the_filenames_and_tensor_total() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let paths = files("model-00001-of-00002.gguf").unwrap();
+        let first = dir.join(&paths[0]);
+        let second = dir.join(&paths[1]);
+        fs::write(&first, shard_fixture(0, 2, 2)).unwrap();
+        assert!(inspect(dir, &paths).is_err());
+        symlink(&first, &second).unwrap();
+        assert!(inspect(dir, &paths).is_err());
+        fs::remove_file(&second).unwrap();
+        for invalid in [
+            fixture(),
+            shard_fixture(0, 2, 2),
+            shard_fixture(1, 3, 2),
+            shard_fixture(1, 2, 3),
+        ] {
+            fs::write(&second, invalid).unwrap();
+            assert!(inspect(dir, &paths).is_err());
+        }
+        fs::write(&second, shard_fixture(1, 2, 2)).unwrap();
+        assert_eq!(
+            inspect(dir, &paths).unwrap().parameter_size.as_deref(),
+            Some("600M")
+        );
+        fs::write(&first, shard_fixture(0, 2, 3)).unwrap();
+        fs::write(&second, shard_fixture(1, 2, 3)).unwrap();
+        assert!(inspect(dir, &paths).is_err());
     }
 }

@@ -73,7 +73,7 @@ as `small`.
 
 ## llama.cpp settings
 
-Use a single GGUF v3 text model with an embedded tokenizer and chat template.
+Use a GGUF v3 text model with an embedded tokenizer and chat template.
 To try the bundled recipe, run `cook up qwen3 "Say hello" --thinking false`.
 To use another model, save a recipe such as this one in
 `COOK_HOME/cookbooks/models/small.toml` and change `id`, `revision`, and
@@ -98,12 +98,28 @@ max-context = 8192
 | --- | --- |
 | `runtime.llama-cpp` | The build in the bundled parent, currently [`b13468`](https://github.com/ggml-org/llama.cpp/releases/tag/b13468) |
 | `model.id`, `model.revision` | Repository and commit as described under [model files](#model-files) |
-| `model.file` | Exact filename in the repository root ending in `.gguf`. Start with a letter or digit and use up to 200 ASCII letters, digits, periods, hyphens and underscores. Consecutive periods are forbidden. |
+| `model.file` | Repository-relative path to the GGUF or its first shard. Use up to 200 ASCII characters including `/` separators and the `.gguf` suffix. Each component starts with a letter or digit and may contain letters, digits, periods, hyphens and underscores. Consecutive periods are forbidden. |
 | `server.max-context` | 1 to 1048576 tokens shared by the input and answer. Choose a size that fits the model and available memory. |
 
+For a split GGUF, select the first shard, ending in `-00001-of-NNNNN.gguf`.
+Cook fetches the numbered files from the same directory and revision.
+It supports 2 to 128 shards. llama.cpp opens them together without a merge.
+
+The [Unsloth Qwen4 example](../cookbooks/examples/qwen4-unsloth.toml)
+selects both [UD-Q4_K_M shards](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M)
+with one field in `[model]`.
+
+```toml
+file = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+```
+
+To try it, save the example in `COOK_HOME/cookbooks/models/qwen4-unsloth.toml`.
+`cook pull qwen4-unsloth` downloads about 35.18 GB. Inference with this
+recipe is unverified. The bundled `qwen4` recipe still uses Splash.
+
 Cook allows four hours for a pull or startup. It runs one server slot per
-model. Split checkpoints, draft models and multimodal projectors are
-unsupported. Local engine definitions must match the bundled parent.
+model. The llama.cpp engine does not support draft models or multimodal
+projectors. Local engine definitions must match the bundled parent.
 
 ## Splash settings
 

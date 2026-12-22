@@ -1,4 +1,4 @@
-//! Run one local GGUF with the reviewed Apple Silicon llama-server release.
+//! Run a local GGUF checkpoint with the reviewed Apple Silicon llama-server release.
 use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -33,7 +33,7 @@ struct Server {
 pub(super) struct LlamaCpp {
     release: Release,
     server: Server,
-    file: String,
+    files: Vec<String>,
 }
 
 impl LlamaCpp {
@@ -59,28 +59,14 @@ impl LlamaCpp {
             (1..=1048576).contains(&server.max_context),
             "max-context must be between 1 and 1048576"
         );
-        let file = model
-            .file
-            .as_ref()
-            .context("llama.cpp requires model.file")?;
-        ensure!(!is_shard(file), "llama.cpp requires a single GGUF file");
         Ok(Self {
             release,
             server,
-            file: file.clone(),
+            files: model
+                .gguf_files()?
+                .context("llama.cpp requires model.file")?,
         })
     }
-}
-
-fn is_shard(file: &str) -> bool {
-    let Some((prefix, total)) = file.trim_end_matches(".gguf").rsplit_once("-of-") else {
-        return false;
-    };
-    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    numeric(total)
-        && prefix
-            .rsplit_once('-')
-            .is_some_and(|(_, part)| numeric(part))
 }
 
 impl Engine for LlamaCpp {
@@ -135,7 +121,7 @@ impl Engine for LlamaCpp {
     }
 
     fn check_model(&self, _role: Role, snapshot: &Path) -> Result<()> {
-        crate::gguf::inspect(&snapshot.join(&self.file)).context("Invalid GGUF checkpoint")?;
+        crate::gguf::inspect(snapshot, &self.files)?;
         Ok(())
     }
 
@@ -148,7 +134,8 @@ impl Engine for LlamaCpp {
             .arg("--host")
             .arg(launch.socket.file_name().context("Missing socket name")?)
             .arg("--model")
-            .arg(launch.snapshot.join(&self.file))
+            // llama.cpp discovers the remaining shards beside the first.
+            .arg(launch.snapshot.join(crate::gguf::basename(&self.files[0])))
             .args(["--alias", launch.recipe.name.as_str(), "--ctx-size"])
             .arg(self.server.max_context.to_string())
             .args([
@@ -198,7 +185,7 @@ mod tests {
     const RECIPE: &str = include_str!("../../cookbooks/models/qwen3.toml");
 
     #[test]
-    fn only_a_reviewed_runtime_and_single_gguf_are_allowed() {
+    fn requires_a_reviewed_runtime_and_safe_gguf_selection() {
         let home = tempfile::tempdir().unwrap();
         let models = home.path().join("cookbooks/models");
         let engines = home.path().join("cookbooks/engines");
@@ -210,18 +197,35 @@ mod tests {
         let file = "Qwen3-0.6B-Q8_0.gguf";
         for invalid in [
             "../escape.gguf",
-            "sub/file.gguf",
+            "sub/../file.gguf",
+            "sub/./file.gguf",
+            "sub//file.gguf",
+            ".hidden/file.gguf",
+            "sub+file.gguf",
+            "sub/-file.gguf",
             "/tmp/file.gguf",
             "bad\\path.gguf",
             "-option.gguf",
             ".hidden.gguf",
             "model.safetensors",
             "weights.gguf?x",
-            "model-00001-of-00002.gguf",
+            "model-00002-of-00002.gguf",
+            "sub/model-00000-of-00002.gguf",
+            "model-00001-of-00000.gguf",
+            "model-1-of-2.gguf",
+            "model-00001-of-99999.gguf",
             "",
         ] {
             security::write(&path, &RECIPE.replace(file, invalid)).unwrap();
             assert!(load().is_err(), "{invalid}");
+        }
+        for valid in [
+            "sub/file.gguf",
+            "model-00001-of-00002.gguf",
+            "UD-Q4/model-00001-of-00003.gguf",
+        ] {
+            security::write(&path, &RECIPE.replace(file, valid)).unwrap();
+            load().unwrap();
         }
         for invalid in [
             RECIPE.replace("b13468", "latest"),
@@ -254,11 +258,27 @@ mod tests {
     #[test]
     fn server_uses_a_local_file_and_a_single_authenticated_socket() {
         let home = tempfile::tempdir().unwrap();
-        let recipe = Recipe::load(home.path(), &"qwen3".parse().unwrap()).unwrap();
+        let models = home.path().join("cookbooks/models");
+        security::private_dir(&models).unwrap();
+        security::write(
+            &models.join("split.toml"),
+            &RECIPE.replace("Qwen3-0.6B-Q8_0.gguf", "Q4/model-00001-of-00002.gguf"),
+        )
+        .unwrap();
+        for (name, model) in [
+            ("qwen3", "/model path/Qwen3-0.6B-Q8_0.gguf"),
+            ("split", "/model path/model-00001-of-00002.gguf"),
+        ] {
+            check_command(home.path(), name, model);
+        }
+    }
+
+    fn check_command(home: &Path, name: &str, model: &str) {
+        let recipe = Recipe::load(home, &name.parse().unwrap()).unwrap();
         let engine = recipe.engine.as_ref();
         let runtime = runtime::Environment {
-            directory: home.path().to_owned(),
-            executable: home.path().join(EXECUTABLE),
+            directory: home.to_owned(),
+            executable: home.join(EXECUTABLE),
         };
         let command = engine
             .command(Launch {
@@ -276,8 +296,8 @@ mod tests {
         let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
         for pair in [
             ["--host", "e0.sock"],
-            ["--model", "/model path/Qwen3-0.6B-Q8_0.gguf"],
-            ["--alias", "qwen3"],
+            ["--model", model],
+            ["--alias", name],
             ["--ctx-size", "8192"],
             ["--parallel", "1"],
         ] {

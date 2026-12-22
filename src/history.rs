@@ -381,34 +381,12 @@ impl History {
     }
 }
 
-fn manifest_size(source: &Source, path: &Path) -> Result<u64> {
-    let manifest: serde_json::Value =
-        serde_json::from_str(&security::read(path)?.context("Model snapshot is incomplete")?)?;
-    ensure!(
-        manifest["model"] == source.id && manifest["revision"] == source.revision,
-        "Model snapshot identity mismatch"
-    );
-    let files = manifest["files"]
-        .as_array()
-        .context("Invalid model manifest")?;
-    if let Some(name) = &source.file {
-        ensure!(
-            files.len() == 1 && files[0]["name"] == *name,
-            "GGUF file does not match the recipe"
-        );
-    }
-    files.iter().try_fold(0u64, |sum, file| {
-        sum.checked_add(file["size"].as_u64().context("Invalid artifact size")?)
-            .context("Model size overflow")
-    })
-}
-
 fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<ModelRecord> {
     let path = snapshot.join("complete.json");
-    let mut size = manifest_size(&recipe.model.source, &path)?;
+    let mut size = artifacts::manifest_size(&recipe.model.source, &path)?;
     if let Some(draft) = &recipe.draft {
         size = size
-            .checked_add(manifest_size(
+            .checked_add(artifacts::manifest_size(
                 draft,
                 &draft.path(home).join("complete.json"),
             )?)
@@ -420,8 +398,8 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
     let updated = seconds(modified).max(created);
     let declared = &recipe.model.metadata;
     let mut parameter_size = declared.parameter_size.clone();
-    let (context, quantization) = if let Some(file) = &recipe.model.source.file {
-        let gguf = crate::gguf::inspect(&snapshot.join(file))?;
+    let (context, quantization) = if let Some(files) = recipe.model.source.gguf_files()? {
+        let gguf = crate::gguf::inspect(snapshot, &files)?;
         parameter_size = parameter_size.or(gguf.parameter_size);
         (recipe.engine.context_length(), gguf.quantization)
     } else {

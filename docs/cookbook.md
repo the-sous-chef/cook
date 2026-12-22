@@ -21,6 +21,8 @@ cookbooks/
 │   ├── llama.cpp.toml
 │   ├── splash.toml
 │   └── vllm-metal.toml
+├── examples/
+│   └── qwen4-unsloth.toml
 └── models/
     ├── lfm3.toml
     ├── qwen3.toml
@@ -207,11 +209,14 @@ percentage, so Cook shows percentages only for downloads with known sizes.
 
 ## Model acquisition
 
-For llama.cpp, Cook downloads just the file named by `model.file` into
-`COOK_HOME/models/<owner>/<repository>/<commit>-<file>`. The GGUF includes
-the tokenizer and model metadata. Cook checks the header and metadata on
-download and reuse. The engine checks the architecture and loads the
-tensors during `cook up`.
+For llama.cpp, `model.file` selects a GGUF or the first shard of a
+[split GGUF](cookbook-fields.md#llamacpp-settings). Cook downloads only
+the selected files into `COOK_HOME/models/<owner>/<repository>/<commit>-<file>`.
+In the directory name, `+` replaces each `/` in the file path. Cook stores
+the shards side by side with their original filenames. On download and
+reuse, Cook checks each header, the shard order and the total tensor count.
+The first file includes the tokenizer and model metadata. llama.cpp loads
+the tensors during `cook up`.
 
 For vLLM-Metal and Splash, Cook prepares a local snapshot at
 `COOK_HOME/models/<owner>/<repository>/<commit>`. It downloads the model config,
@@ -347,7 +352,7 @@ the shared API address once below the table.
 
 In terminals that support hyperlinks, click `huggingface` in the `WEIGHTS`
 column to open the main model's downloaded revision on Hugging Face.
-For GGUF models, the link opens the selected file. Piped output shows
+For GGUF models, the link opens the selected file or first shard. Piped output shows
 the provider as plain text. Use `cook models --json` to read `source`,
 `revision`, and the optional `file` and `draft` fields in scripts.
 
@@ -402,7 +407,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `supported_apis` | Declared inference protocols exposed through Cook. |
 | `source` | Hugging Face repository ID. |
 | `revision` | Pinned model commit. |
-| `file` | Selected GGUF filename. Omitted for safetensors snapshots. |
+| `file` | Repository path to the selected GGUF or first shard. Omitted for safetensors snapshots. |
 | `status` | Live state, one of `starting`, `idle`, `busy`, or `stopped`. |
 | `loaded` | True for `idle` and `busy`. |
 | `ready_at` | Unix seconds when the current engine became ready, or null while starting or stopped. |

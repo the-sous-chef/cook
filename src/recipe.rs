@@ -126,11 +126,16 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    pub fn gguf_files(&self) -> Result<Option<Vec<String>>> {
+        self.file.as_deref().map(crate::gguf::files).transpose()
+    }
+
     // Different quantizations in a single commit need independent locks,
     // completion manifests and removal lifetimes.
     pub fn snapshot_dir(&self) -> String {
         match &self.file {
-            Some(file) => format!("{}-{file}", self.revision),
+            // '+' is forbidden in model.file, so different directories cannot collide.
+            Some(file) => format!("{}-{}", self.revision, file.replace('/', "+")),
             None => self.revision.clone(),
         }
     }
@@ -288,7 +293,7 @@ impl Recipe {
 
 impl Source {
     pub(crate) fn validate(&self) -> Result<()> {
-        let Self { id, revision, file } = self;
+        let Self { id, revision, .. } = self;
         let parts: Vec<_> = id.split('/').collect();
         ensure!(
             parts.len() == 2
@@ -307,15 +312,7 @@ impl Source {
             revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit()),
             "Model revision must be an immutable 40-character commit SHA"
         );
-        if let Some(file) = file {
-            ensure!(
-                crate::artifacts::safe_name(file)
-                    && file.as_bytes()[0].is_ascii_alphanumeric()
-                    && file.ends_with(".gguf")
-                    && !file.contains(".."),
-                "Model file must be a single .gguf filename in the repository root"
-            );
-        }
+        self.gguf_files()?;
         Ok(())
     }
 }
