@@ -135,19 +135,7 @@ impl Engine for Splash {
     fn check_model(&self, role: Role, snapshot: &Path) -> Result<()> {
         let config = crate::preflight::safetensors(snapshot)?;
         match role {
-            Role::Main => {
-                let text = &config["text_config"];
-                ensure!(
-                    config["model_type"] == "qwen4_moe"
-                        && config["architectures"] == json!(["Qwen4MoeForConditionalGeneration"])
-                        && config["quantization"]["bits"] == 4
-                        && config["quantization"]["mode"] == "affine"
-                        && text["hidden_size"] == 2048
-                        && text["num_hidden_layers"] == 40
-                        && text["vocab_size"] == 248320,
-                    "Splash requires the 4-bit MLX Qwen4-35B-A3B model"
-                );
-            }
+            Role::Main => super::check_qwen4_4bit("Splash", &config)?,
             Role::Draft => {
                 ensure!(
                     config["architectures"] == json!(["DFlash2DraftModel"])

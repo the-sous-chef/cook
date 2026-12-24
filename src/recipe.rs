@@ -14,6 +14,10 @@ const BUNDLED: &[(&str, &str)] = &[
     ("qwen3", include_str!("../cookbooks/models/qwen3.toml")),
     ("qwen4", include_str!("../cookbooks/models/qwen4.toml")),
     (
+        "qwen4-mlx",
+        include_str!("../cookbooks/models/qwen4-mlx.toml"),
+    ),
+    (
         "qwen4-basalt",
         include_str!("../cookbooks/models/qwen4-basalt.toml"),
     ),
@@ -528,6 +532,7 @@ mod tests {
             ("lfm3", "4bit"),
             ("qwen3", "Q8_0"),
             ("qwen4", "4bit"),
+            ("qwen4-mlx", "4bit"),
             ("qwen4-basalt", "NVFP4"),
         ] {
             let recipe = Recipe::load(home.path(), &name.parse().unwrap()).unwrap();

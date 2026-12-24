@@ -13,6 +13,8 @@ Each model pairs a recipe with an engine definition.
 | [`cookbooks/engines/llama.cpp.toml`](../cookbooks/engines/llama.cpp.toml) | The parent pins the Apple Silicon release of llama.cpp and its checksum. |
 | [`cookbooks/models/qwen4.toml`](../cookbooks/models/qwen4.toml) | The recipe selects the target, draft, Splash version, and context. |
 | [`cookbooks/engines/splash.toml`](../cookbooks/engines/splash.toml) | The parent fixes the platform and the reviewed release archive. |
+| [`cookbooks/models/qwen4-mlx.toml`](../cookbooks/models/qwen4-mlx.toml) | The text chat recipe selects a single Qwen4 snapshot and a context limit. |
+| [`cookbooks/engines/mlx-vlm.toml`](../cookbooks/engines/mlx-vlm.toml) | The parent pins the MLX-VLM wheel, checksum and Python dependencies. |
 | [`cookbooks/models/qwen4-basalt.toml`](../cookbooks/models/qwen4-basalt.toml) | The Linux recipe selects the Qwen4 NVFP4 pack, context and cache precision. |
 | [`cookbooks/engines/basalt.toml`](../cookbooks/engines/basalt.toml) | The parent pins the Linux x86-64 and Arm64 releases and checksums. |
 
@@ -26,6 +28,7 @@ and a value. Cook rejects unknown fields.
 | Select the parent file | [`extends` before the first section](#parent-file) |
 | Select the model files | [`[model]`](#model-files) |
 | Serve a GGUF with llama.cpp | [llama.cpp settings](#llamacpp-settings) |
+| Run Qwen4 directly with MLX | [MLX-VLM settings](#mlx-vlm-settings) |
 | Serve a Basalt pack on Blackwell | [Basalt settings](#basalt-settings) |
 | Change the context, memory use, or startup timeout | [`[server]`](#server-settings) |
 | Select Python and the engine packages | [`[runtime]`](#runtime) |
@@ -34,7 +37,7 @@ and a value. Cook rejects unknown fields.
 ## Parent file
 
 The required field `extends` names a file in `cookbooks/engines/`. Cook
-accepts `"vllm-metal.toml"`, `"llama.cpp.toml"`, `"splash.toml"` and `"basalt.toml"`.
+accepts `"vllm-metal.toml"`, `"llama.cpp.toml"`, `"mlx-vlm.toml"`, `"splash.toml"` and `"basalt.toml"`.
 Use the filename alone.
 
 ```toml
@@ -154,6 +157,25 @@ and libstdc++ with `GLIBCXX_3.4.32`. Cook clears `LD_LIBRARY_PATH`.
 
 Cook rejects a separate `[draft]` for Basalt. The startup and pull timeout
 is four hours.
+
+## MLX-VLM settings
+
+The [`qwen4-mlx` recipe](../cookbooks/models/qwen4-mlx.toml) runs on
+Apple Silicon with macOS 15 or later and `uv`. A local engine definition
+must match the [bundled parent](../cookbooks/engines/mlx-vlm.toml).
+
+| Required field | Accepted value |
+| --- | --- |
+| `extends` | `"mlx-vlm.toml"` |
+| `runtime.mlx-vlm` | `"0.8.6"` |
+| `model.id`, `model.revision` | A pinned 4-bit affine MLX Qwen4-35B-A3B safetensors snapshot with tokenizer files and `chat_template.jinja` |
+| `server.max-context` | 1 to 1,048,576 tokens for the prompt and answer together. The bundled recipe uses 32,768. |
+
+Omit `model.file` and `[draft]`. Each worker serves one text chat request at
+a time. The adapter supports `stream`, `stream_options.include_usage`,
+`temperature`, `top_p`, `top_k`, [`reasoning_effort`](cookbook.md#thinking)
+and either `max_tokens` or `max_completion_tokens`. Image input, tools,
+structured output and requests for multiple completions are unsupported.
 
 ## Splash settings
 

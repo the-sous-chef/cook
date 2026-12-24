@@ -1,0 +1,36 @@
+# Direct MLX text generation, without a draft model.
+extends = "mlx-vlm.toml"
+
+[runtime]
+mlx-vlm = "0.8.6"
+
+[model]
+id = "mlx-community/Qwen4-35B-A3B-4bit"
+revision = "8f55c0174eea7d6ee46ccaefdc1b59b219800209"
+
+[model.metadata]
+display-name = "Qwen4-35B-A3B"
+parameter-size = "35B"
+quantization = "4bit"
+family = "qwen"
+lab = "Alibaba"
+license = "Apache-2.0"
+supported-apis = ["chat-completions"]
+
+[model.metadata.modalities]
+input = ["text"]
+output = ["text"]
+
+[model.metadata.capabilities]
+reasoning = true
+temperature = true
+top-p = true
+top-k = true
+tools = false
+structured-output = false
+
+[model.metadata.limits]
+context = 1048576
+
+[server]
+max-context = 32768

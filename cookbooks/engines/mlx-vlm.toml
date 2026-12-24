@@ -1,0 +1,29 @@
+# Reviewed Python runtime for text generation on Apple Silicon.
+[project]
+name = "cook-mlx-vlm"
+version = "0.0.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "mlx-vlm @ https://files.pythonhosted.org/packages/81/40/9d7618fe842666b934eaf6393e0d7eb32f1caf044be511f7603b18a77efe/mlx_vlm-0.8.6-py3-none-any.whl#sha256=96b50f5ee39253498aef57fd5ae76c029422df498e103646a4b5780a4f94b8c6",
+    "mlx==0.33.0",
+    "mlx-lm==0.32.2",
+    "transformers==5.27.1",
+    "pydantic==2.14.4",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+
+[tool.cook]
+engine = "mlx-vlm"
+version = "0.8.6"
+
+[tool.cook.target]
+os = "macos"
+arch = "aarch64"

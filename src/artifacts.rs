@@ -1443,7 +1443,11 @@ mod tests {
             let base = format!("/{}/resolve/{}", source.id, source.revision);
             let mut names = vec!["config.json", "model.safetensors"];
             if has_tokenizer {
-                for name in ["tokenizer.json", "tokenizer_config.json"] {
+                for name in [
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja",
+                ] {
                     names.push(name);
                     app = app.route(
                         &format!("{base}/{name}"),
@@ -1489,6 +1493,14 @@ mod tests {
         assert!(acquire().await.is_err());
         assert!(main_path.join("complete.json").is_file());
         assert!(!draft_path.join("complete.json").exists());
+        // The direct MLX recipe can use the target even while the draft is unavailable.
+        let mlx = Recipe::load(home.path(), &"qwen4-mlx".parse().unwrap()).unwrap();
+        let target = acquire_with_client(&mlx, home.path(), &log, &client, &origin, None, &phase)
+            .await
+            .unwrap();
+        assert!(target.cached && target.draft.is_none());
+        assert_eq!(target.path, main_path);
+        drop(target);
         fail.store(false, Ordering::SeqCst);
         let first = acquire().await.unwrap();
         assert!(!first.cached);

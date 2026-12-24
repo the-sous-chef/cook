@@ -1,6 +1,7 @@
 //! Only reviewed, built-in engines may turn recipe data into a command.
 pub(crate) mod basalt;
 mod llama_cpp;
+mod mlx_vlm;
 mod splash;
 mod vllm_metal;
 
@@ -18,7 +19,7 @@ use crate::{
 pub(crate) fn reserved_name(name: &str) -> bool {
     matches!(
         name,
-        vllm_metal::NAME | splash::NAME | llama_cpp::NAME | basalt::NAME
+        vllm_metal::NAME | splash::NAME | llama_cpp::NAME | basalt::NAME | mlx_vlm::NAME
     )
 }
 
@@ -55,6 +56,11 @@ pub(crate) fn resolve(
                 parent, runtime, server, model,
             )?))
         }
+        mlx_vlm::FILE => {
+            ensure!(draft.is_none(), "MLX-VLM does not accept a draft model");
+            let parent = recipe::local_override(home, "cookbooks/engines", mlx_vlm::FILE)?;
+            Ok(Box::new(mlx_vlm::MlxVlm::resolve(parent, runtime, server)?))
+        }
         splash::FILE => {
             ensure!(draft.is_some(), "Splash requires a pinned [draft] model");
             let parent = recipe::local_override(home, "cookbooks/engines", splash::FILE)?;
@@ -68,8 +74,9 @@ pub(crate) fn resolve(
             )?))
         }
         _ => bail!(
-            "Unsupported engine definition. Expected {}, {}, {} or {}",
+            "Unsupported engine definition. Expected {}, {}, {}, {} or {}",
             basalt::FILE,
+            mlx_vlm::FILE,
             vllm_metal::FILE,
             splash::FILE,
             llama_cpp::FILE
@@ -114,6 +121,21 @@ pub(crate) trait Engine: Send + Sync {
     fn memory_failure(&self, output: &str) -> bool;
     fn startup_stage(&self, output: &str) -> Option<Stage>;
     fn set_thinking(&self, request: &mut Value, enabled: bool);
+}
+
+fn check_qwen4_4bit(engine: &str, config: &Value) -> Result<()> {
+    let text = &config["text_config"];
+    ensure!(
+        config["model_type"] == "qwen4_moe"
+            && config["architectures"] == serde_json::json!(["Qwen4MoeForConditionalGeneration"])
+            && config["quantization"]["bits"] == 4
+            && config["quantization"]["mode"] == "affine"
+            && text["hidden_size"] == 2048
+            && text["num_hidden_layers"] == 40
+            && text["vocab_size"] == 248320,
+        "{engine} requires the 4-bit MLX Qwen4-35B-A3B model"
+    );
+    Ok(())
 }
 
 fn macos_version(engine: &str) -> Result<(u32, u32)> {

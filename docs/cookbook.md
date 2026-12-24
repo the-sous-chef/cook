@@ -20,6 +20,7 @@ cookbooks/
 ├── engines/
 │   ├── basalt.toml
 │   ├── llama.cpp.toml
+│   ├── mlx-vlm.toml
 │   ├── splash.toml
 │   └── vllm-metal.toml
 ├── examples/
@@ -28,6 +29,7 @@ cookbooks/
     ├── lfm3.toml
     ├── qwen3.toml
     ├── qwen4-basalt.toml
+    ├── qwen4-mlx.toml
     └── qwen4.toml
 ```
 
@@ -43,6 +45,11 @@ and its SHA-256 hash. The recipe selects that version and declares the
 [MLX target](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit),
 [DFlash2 draft](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) and
 [serving context](cookbook-fields.md#splash-settings).
+
+The [`qwen4-mlx` recipe](../cookbooks/models/qwen4-mlx.toml) extends
+[`mlx-vlm.toml`](../cookbooks/engines/mlx-vlm.toml). It shares the main
+Qwen4 snapshot with Splash. It runs without a draft and supports
+[text chat and streaming](cookbook-fields.md#mlx-vlm-settings).
 
 The experimental [Qwen4 Blackwell recipe](../cookbooks/models/qwen4-basalt.toml)
 extends [`basalt.toml`](../cookbooks/engines/basalt.toml). Use
@@ -95,7 +102,7 @@ Cook uses the same layout under `COOK_HOME`, which defaults to
 
 Cook looks up each file independently. If a file is missing from its new
 directory, Cook checks the old `COOK_HOME/cookbook/` directory, then uses
-the bundled file if available. Cook bundles `lfm3`, `qwen3`, `qwen4` and `qwen4-basalt`.
+the bundled file if available. Cook bundles `lfm3`, `qwen3`, `qwen4`, `qwen4-mlx` and `qwen4-basalt`.
 
 To create your first local override, run these commands from the repository root.
 
@@ -116,7 +123,7 @@ name, even when two recipes share the same weights and runtime.
 
 Names start with a lowercase ASCII letter or digit and can contain up to 128
 lowercase letters, digits, periods, hyphens, and underscores. Cook reserves
-`controller` for its log and `vllm-metal`, `llama.cpp`, `splash` and `basalt` for the engine definitions.
+`controller` for its log and `vllm-metal`, `llama.cpp`, `mlx-vlm`, `splash` and `basalt` for the engine definitions.
 
 For vLLM-Metal, all server fields are optional. Cook uses the value in the model recipe
 first. If the recipe omits the field, Cook checks `[tool.cook.server]`
@@ -193,6 +200,11 @@ its bundled Python and native Metal engine. Cook passes local directories for
 both checkpoints with `--offline` and `--language-only`. The web UI and disk
 cache are disabled. Cook controls the idle timeout.
 
+For MLX-VLM, Cook prepares a private Python 3.12 environment with `uv`.
+It checks the installed package version and Qwen4 loader before starting the
+worker. The worker loads the local snapshot offline with remote code disabled
+and binds a private socket once the model is ready.
+
 For Basalt, Cook checks the CPU, GPU and driver, verifies the release
 archive for the host architecture and installs its locked dependencies
 with `uv` and managed Python 3.12. Cook runs `basalt doctor` before loading
@@ -235,7 +247,7 @@ For Basalt, `model.file` selects one `.basalt` pack. Cook downloads that file
 into its own snapshot and checks the section bounds and embedded metadata
 checksum on download and reuse.
 
-For vLLM-Metal and Splash, Cook prepares a local snapshot at
+For vLLM-Metal, MLX-VLM and Splash, Cook prepares a local snapshot at
 `COOK_HOME/models/<owner>/<repository>/<commit>`. It downloads the model config,
 tokenizer assets, and safetensors weights from the recipe's exact Hugging Face
 revision. A sharded checkpoint's index determines the required weight files;
@@ -415,7 +427,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `parameter_size` | Main model's parameter size label, such as `"1.7B"`, or null if unknown. |
 | `recipe_quantization` | The label declared in `model.metadata.quantization`, or null if omitted. |
 | `quantization` | Bits, group size and method read from the downloaded checkpoint, or null when unavailable. |
-| `engine` | Engine identifier, such as `vllm-metal`, `llama.cpp`, `splash` or `basalt`. |
+| `engine` | Engine identifier, such as `vllm-metal`, `llama.cpp`, `mlx-vlm`, `splash` or `basalt`. |
 | `display_name`, `family`, `lab` | Model identity declared in the cookbook. |
 | `license` | Declared model license. |
 | `release_date`, `knowledge_cutoff` | Upstream model dates, separate from local cache timestamps. |
@@ -464,21 +476,24 @@ limited to the selected engine's support; Cook does not emulate unsupported
 features. Responses retrieval/cancellation and other engine routes are not
 currently exposed. Browser-origin requests are rejected.
 
-Inference response JSON, error bodies, and SSE events are forwarded unchanged
-from the engine's native OpenAI and Anthropic handlers. Cook does not remove
+The gateway forwards inference response JSON, error bodies and SSE events
+unchanged from each worker. Cook does not remove
 fields, nulls, tool calls, usage, or other protocol data from inference responses.
 
-Access checks and preflight validation run in Rust. Cook does not add Python
-modules or middleware to the prepared runtime.
+Cook validates recipes and snapshots in Rust. The embedded MLX-VLM adapter
+serves only `POST /v1/chat/completions` for text generation. Use
+`"model": "qwen4-mlx"` in requests to the bundled recipe.
 
 The default Cook port is 3500. Set `COOK_PORT` when starting the Cook server to
 use a different port. Changing it requires restarting the server.
 
 ## Thinking
 
-For Qwen4 on Splash, `--thinking false` sends `"reasoning_effort": "none"` and
-`--thinking true` sends `"reasoning_effort": "high"`. Omitting the flag
-leaves the choice to Splash.
+For Qwen4 on Splash or MLX-VLM, `--thinking false` sends `"reasoning_effort": "none"` and
+`--thinking true` sends `"reasoning_effort": "high"`. When omitted, Splash
+chooses its own default and MLX-VLM uses `high`. The MLX-VLM adapter also
+accepts `low` and `xhigh`. It separates `reasoning_content` from the answer
+in `content` for both regular and streamed chat completions.
 
 For LFM3, Qwen3 and `qwen4-basalt`, use `--thinking false` to disable thinking for one
 request or `--thinking true` to enable it. For example, run
@@ -488,7 +503,7 @@ to the chat template. The bundled LFM3 and Qwen3 revisions enable thinking by de
 Other GGUF models need a template that understands `enable_thinking` for this option to work.
 Remove `thinking` from older local recipes before loading them.
 
-API clients can set `chat_template_kwargs.enable_thinking` in the request body
+For LFM3, Qwen3 and `qwen4-basalt`, API clients can set `chat_template_kwargs.enable_thinking` in the request body
 for `/v1/chat/completions`. This example disables thinking with the OpenAI client.
 
 ```python

@@ -3,14 +3,14 @@
 
 #[path = "support/real.rs"]
 mod real;
+#[path = "support/weights.rs"]
+mod weights;
 
 use anyhow::{Context, Result, ensure};
 use real::{Cook, rss_kib};
 use serde_json::{Value, json};
 use std::{
-    fs,
     os::unix::fs::PermissionsExt,
-    path::Path,
     process::Command,
     time::{Duration, Instant},
 };
@@ -81,43 +81,10 @@ async fn macos_splash_and_lfm3() -> Result<()> {
     let cook = Cook::new()?;
     let home = cook.home.path();
     let recipe: toml::Value = toml::from_str(include_str!("../cookbooks/models/qwen4.toml"))?;
-    let snapshot = |source: &toml::Value| {
-        Path::new("models")
-            .join(source["id"].as_str().unwrap())
-            .join(source["revision"].as_str().unwrap())
-    };
-    let main = home.join(snapshot(&recipe["model"]));
-    let draft = home.join(snapshot(&recipe["draft"]));
-    // Optionally clone already downloaded weights for repeated hardware tests.
-    // Cook still fetches metadata and creates the manifests in the fresh home.
-    if let Some(seed) = std::env::var_os("COOK_TEST_HOME") {
-        let lfm: toml::Value = toml::from_str(include_str!("../cookbooks/models/lfm3.toml"))?;
-        for model in [&recipe["model"], &recipe["draft"], &lfm["model"]] {
-            let path = snapshot(model);
-            let source = Path::new(&seed).join(&path);
-            if !source.try_exists()? {
-                continue;
-            }
-            let destination = home.join(path);
-            fs::create_dir_all(&destination)?;
-            for file in fs::read_dir(source)? {
-                let file = file?;
-                if file.file_type()?.is_file()
-                    && file.path().extension().is_some_and(|s| s == "safetensors")
-                {
-                    ensure!(
-                        Command::new("/bin/cp")
-                            .arg("-c")
-                            .arg(file.path())
-                            .arg(&destination)
-                            .status()?
-                            .success(),
-                        "Cannot clone model weights"
-                    );
-                }
-            }
-        }
-    }
+    let main = weights::seed(home, &recipe["model"])?;
+    let draft = weights::seed(home, &recipe["draft"])?;
+    let lfm: toml::Value = toml::from_str(include_str!("../cookbooks/models/lfm3.toml"))?;
+    weights::seed(home, &lfm["model"])?;
     cook.check(&["pull", "qwen4"]).await?;
     assert!(!home.join("runtimes").exists());
     let manifests = || -> Result<_> {
