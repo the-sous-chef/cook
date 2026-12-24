@@ -13,6 +13,7 @@ file = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
 [model.metadata]
 display-name = "Qwen4-35B-A3B"
 parameter-size = "35B"
+quantization = "UD-Q4_K_M"
 family = "qwen"
 lab = "Alibaba"
 license = "Apache-2.0"

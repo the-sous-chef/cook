@@ -143,6 +143,7 @@ and conservative declarations for the selected engine and recipe.
 | --- | --- |
 | `display-name`, `family`, `lab` | Human-readable name, model family, and originating lab. |
 | `parameter-size` | Published size label for the main model, such as `"1.7B"`. Cook uses the embedded GGUF size label if the recipe omits this field. |
+| `quantization` | Main weight variant known before download, such as `"4bit"` or `"UD-Q4_K_M"`. Omit it if unknown. |
 | `license` | License name or identifier. |
 | `release-date`, `knowledge-cutoff` | Calendar dates in `YYYY-MM-DD` format. |
 | `supported-apis` | A list drawn from `completions`, `chat-completions`, `responses`, and `messages`. |
@@ -396,7 +397,8 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `context_length` | Serving context limit in tokens: the recipe override when present, otherwise the checkpoint limit. |
 | `size_bytes` | Total logical size of downloaded model assets, including tokenizer/config files. |
 | `parameter_size` | Main model's parameter size label, such as `"1.7B"`, or null if unknown. |
-| `quantization` | Quantization bits, group size, and method from the checkpoint; null when unavailable. |
+| `recipe_quantization` | The label declared in `model.metadata.quantization`, or null if omitted. |
+| `quantization` | Bits, group size and method read from the downloaded checkpoint, or null when unavailable. |
 | `engine` | Engine identifier, such as `vllm-metal`, `llama.cpp`, or `splash`. |
 | `display_name`, `family`, `lab` | Model identity declared in the cookbook. |
 | `license` | Declared model license. |

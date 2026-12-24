@@ -29,6 +29,7 @@ pub(crate) struct ModelRecord {
     pub draft: Option<Source>,
     pub size_bytes: Option<u64>,
     pub parameter_size: Option<String>,
+    pub recipe_quantization: Option<String>,
     pub context_length: Option<u32>,
     pub quantization: Option<Quantization>,
     pub engine: Option<String>,
@@ -437,6 +438,7 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
         draft: recipe.draft.clone(),
         size_bytes: Some(size),
         parameter_size,
+        recipe_quantization: declared.quantization.clone(),
         context_length: context,
         quantization,
         engine: Some(recipe.engine.name().into()),
@@ -465,6 +467,7 @@ fn metadata_changed(a: &ModelRecord, b: &ModelRecord) -> bool {
         || a.draft != b.draft
         || a.size_bytes != b.size_bytes
         || a.parameter_size != b.parameter_size
+        || a.recipe_quantization != b.recipe_quantization
         || a.context_length != b.context_length
         || a.quantization != b.quantization
         || a.engine != b.engine
@@ -714,6 +717,7 @@ mod tests {
         assert_eq!(original[1]["last_used"], 11);
         assert_eq!(original[1]["display_name"], "LFM3-1.7B");
         assert_eq!(original[1]["parameter_size"], "1.7B");
+        assert_eq!(original[1]["recipe_quantization"], "4bit");
         assert_eq!(original[1]["limits"]["model_context"], 262144);
         assert_eq!(original[0]["display_name"], serde_json::Value::Null);
         assert_eq!(
@@ -779,6 +783,7 @@ mod tests {
         for field in [
             "display_name",
             "parameter_size",
+            "recipe_quantization",
             "family",
             "lab",
             "license",
@@ -828,6 +833,8 @@ mod tests {
             },
         )])[0];
         assert_eq!(record.model.size_bytes, Some(105));
+        assert_eq!(record.model.recipe_quantization.as_deref(), Some("4bit"));
+        assert!(record.model.quantization.is_none());
         assert_eq!(record.model.engine.as_deref(), Some("splash"));
         assert_eq!(record.model.draft, recipe.draft);
         assert!(record.loaded);

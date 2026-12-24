@@ -1330,6 +1330,7 @@ mod tests {
         assert_eq!(history.pulled(&recipe, &path).unwrap(), 640);
         let listing = serde_json::to_value(history.details([])).unwrap();
         assert_eq!(listing[0]["file"], format!("UD-Q4_K_M/{first}"));
+        assert_eq!(listing[0]["recipe_quantization"], "UD-Q4_K_M");
         assert_eq!(listing[0]["parameter_size"], "35B");
         fs::remove_file(path.join(second)).unwrap();
         assert!(!acquire().await.unwrap().cached);

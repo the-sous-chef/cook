@@ -11,6 +11,7 @@ revision = "8f55c0174eea7d6ee46ccaefdc1b59b219800209"
 [model.metadata]
 display-name = "Qwen4-35B-A3B"
 parameter-size = "35B"
+quantization = "4bit"
 family = "qwen"
 lab = "Alibaba"
 license = "Apache-2.0"

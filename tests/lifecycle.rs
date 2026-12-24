@@ -1156,6 +1156,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(catalog[0]["context_length"], 8192);
     assert_eq!(catalog[0]["display_name"], "LFM3-1.7B");
     assert_eq!(catalog[0]["parameter_size"], "1.7B");
+    assert_eq!(catalog[0]["recipe_quantization"], "4bit");
     assert_eq!(catalog[0]["family"], "lfm");
     assert_eq!(catalog[0]["lab"], "Liquid AI");
     assert_eq!(catalog[0]["license"], "LFM Open License v1.0");

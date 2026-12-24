@@ -12,6 +12,7 @@ file = "Qwen3-0.6B-Q8_0.gguf"
 [model.metadata]
 display-name = "Qwen3-0.6B"
 parameter-size = "0.6B"
+quantization = "Q8_0"
 family = "qwen"
 lab = "Alibaba"
 license = "Apache-2.0"

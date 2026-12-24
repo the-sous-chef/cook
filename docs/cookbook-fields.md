@@ -77,7 +77,8 @@ Use a GGUF v3 text model with an embedded tokenizer and chat template.
 To try the bundled recipe, run `cook up qwen3 "Say hello" --thinking false`.
 To use another model, save a recipe such as this one in
 `COOK_HOME/cookbooks/models/small.toml` and change `id`, `revision`, and
-`file` together. Run `cook up small` to load it.
+`file` together. Update the quantization label to match the selected weights
+or omit it if unknown. Run `cook up small` to load it.
 
 ```toml
 extends = "llama.cpp.toml"
@@ -89,6 +90,9 @@ llama-cpp = "b13468"
 id = "Qwen/Qwen3-0.6B-GGUF"
 revision = "23749fefcc72300e3a2ad315e1317431b06b590a"
 file = "Qwen3-0.6B-Q8_0.gguf"
+
+[model.metadata]
+quantization = "Q8_0"
 
 [server]
 max-context = 8192
@@ -248,6 +252,7 @@ The `[model.metadata]` section describes the model and its APIs.
 | --- | --- | --- |
 | `display-name` | The model name in the catalog. | `"LFM3-1.7B"` |
 | `parameter-size` | Published parameter size of the main model. If omitted, Cook uses the GGUF `general.size_label` when available. | `"1.7B"` |
+| `quantization` | The main checkpoint's weight quantization or precision label, available before download. Preserve the publisher's full variant name for GGUF. | `"4bit"`, `"bf16"`, `"Q8_0"`, `"UD-Q4_K_M"`, `"NVFP4"` |
 | `family` | The group of related models. | `"lfm"` |
 | `lab` | The organization that created the model. | `"Liquid AI"` |
 | `license` | The name or ID of the model license. | `"LFM Open License v1.0"` |
@@ -255,8 +260,14 @@ The `[model.metadata]` section describes the model and its APIs.
 | `knowledge-cutoff` | The last date that the training data covers. | LFM3 has no published date. |
 | `supported-apis` | The APIs that this recipe supports. | `["chat-completions", "messages"]` |
 
-Names and license text must contain 1 to 256 bytes. Cook rejects blank
-text and control characters. Dates use the string format `"YYYY-MM-DD"`.
+The quantization label describes the weights pinned by `model.id`,
+`model.revision` and any `model.file`. Changing the label alone leaves the
+download unchanged. The draft model and KV cache can use different precisions.
+For example, the Qwen4 Splash recipe uses `"4bit"` weights and a BF16 draft.
+
+Names, quantization labels and license text must contain 1 to 256 bytes.
+Cook rejects blank text and control characters. Dates use the string
+format `"YYYY-MM-DD"`.
 
 The API list must contain at least one name. Cook accepts each name only once.
 

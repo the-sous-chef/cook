@@ -167,6 +167,7 @@ pub(crate) enum Role {
 pub(crate) struct ModelMetadata {
     pub display_name: Option<String>,
     pub parameter_size: Option<String>,
+    pub quantization: Option<String>,
     pub family: Option<String>,
     pub lab: Option<String>,
     pub license: Option<String>,
@@ -322,6 +323,7 @@ impl ModelMetadata {
         for value in [
             &self.display_name,
             &self.parameter_size,
+            &self.quantization,
             &self.family,
             &self.lab,
             &self.license,
@@ -504,6 +506,18 @@ mod tests {
     }
 
     #[test]
+    fn recipes_declare_main_weight_quantization_before_download() {
+        let home = tempfile::tempdir().unwrap();
+        for (name, expected) in [("lfm3", "4bit"), ("qwen3", "Q8_0"), ("qwen4", "4bit")] {
+            let recipe = Recipe::load(home.path(), &name.parse().unwrap()).unwrap();
+            assert_eq!(
+                recipe.model.metadata.quantization.as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn cookbook_metadata_is_optional_and_does_not_change_installation_or_launch() {
         let home = tempfile::tempdir().unwrap();
         let baseline = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
@@ -534,6 +548,7 @@ mod tests {
         security::write(&path, &toml::to_string(&cookbook).unwrap()).unwrap();
         let missing = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
         assert!(missing.model.metadata.display_name.is_none());
+        assert!(missing.model.metadata.quantization.is_none());
         assert!(missing.model.metadata.capabilities.tools.is_none());
         assert!(missing.model.metadata.supported_apis.is_none());
     }
@@ -550,6 +565,9 @@ mod tests {
             ("display-name", "bad\nname".into()),
             ("parameter-size", " ".into()),
             ("parameter-size", "1B\n2B".into()),
+            ("quantization", " ".into()),
+            ("quantization", "4bit\n".into()),
+            ("quantization", 4.into()),
             ("license", "".into()),
             ("release-date", "2026-02-29".into()),
             ("knowledge-cutoff", "2026-13-01".into()),
