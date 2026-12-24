@@ -1,4 +1,5 @@
 //! Only reviewed, built-in engines may turn recipe data into a command.
+pub(crate) mod basalt;
 mod llama_cpp;
 mod splash;
 mod vllm_metal;
@@ -15,7 +16,10 @@ use crate::{
 };
 
 pub(crate) fn reserved_name(name: &str) -> bool {
-    matches!(name, vllm_metal::NAME | splash::NAME | llama_cpp::NAME)
+    matches!(
+        name,
+        vllm_metal::NAME | splash::NAME | llama_cpp::NAME | basalt::NAME
+    )
 }
 
 pub(crate) fn resolve(
@@ -26,11 +30,24 @@ pub(crate) fn resolve(
     model: &Source,
     draft: Option<&Source>,
 ) -> Result<Box<dyn Engine>> {
-    ensure!(
-        model.file.is_none() || extends == llama_cpp::FILE,
-        "Only llama.cpp accepts model.file"
-    );
+    if let Some(file) = &model.file {
+        ensure!(
+            (extends == llama_cpp::FILE && file.ends_with(".gguf"))
+                || (extends == basalt::FILE && file.ends_with(".basalt")),
+            "model.file requires a .gguf for llama.cpp or a .basalt pack for Basalt"
+        );
+    }
     match extends {
+        basalt::FILE => {
+            ensure!(
+                draft.is_none(),
+                "Basalt packs do not accept a separate draft model"
+            );
+            let parent = recipe::local_override(home, "cookbooks/engines", basalt::FILE)?;
+            Ok(Box::new(basalt::Basalt::resolve(
+                parent, runtime, server, model,
+            )?))
+        }
         llama_cpp::FILE => {
             ensure!(draft.is_none(), "llama.cpp does not accept a draft model");
             let parent = recipe::local_override(home, "cookbooks/engines", llama_cpp::FILE)?;
@@ -51,7 +68,8 @@ pub(crate) fn resolve(
             )?))
         }
         _ => bail!(
-            "Unsupported engine definition. Expected {}, {} or {}",
+            "Unsupported engine definition. Expected {}, {}, {} or {}",
+            basalt::FILE,
             vllm_metal::FILE,
             splash::FILE,
             llama_cpp::FILE

@@ -5,13 +5,15 @@ HTTP API and CLI. Clients can use its OpenAI and Anthropic endpoints or pass
 a prompt to `cook up` and capture the answer. Cook prepares missing dependencies
 and reuses model files and inference runtimes.
 
-Cook runs local text models on Apple Silicon. Build it with Rust and Cargo using `cargo build --locked`.
+Cook runs local text models on Apple Silicon and has experimental support for
+NVIDIA Blackwell on Linux. Build it with Rust and Cargo using `cargo build --locked`.
 
 | Model | Engine | Requirements | Model download |
 | --- | --- | --- | --- |
 | [`lfm3`](cookbooks/models/lfm3.toml) | vLLM-Metal | macOS 15 or later and `uv` on your `PATH` | About 1 GB |
 | [`qwen3`](cookbooks/models/qwen3.toml) | [llama.cpp b13468](https://github.com/ggml-org/llama.cpp/releases/tag/b13468) | macOS 13.3 or later | 639 MB |
 | [`qwen4`](cookbooks/models/qwen4.toml) | [Splash 1.8.2](https://github.com/incoai/splash/releases/tag/1.8.2) | Apple M3 or newer and macOS 26.4 or later | About 33 GB including the DFlash2 draft |
+| [`qwen4-basalt`](cookbooks/models/qwen4-basalt.toml) | [Basalt 0.10.0](https://github.com/jesdga95/basalt/releases/tag/v0.10.0) | [Linux with Blackwell SM 120 or 121](docs/cookbook-fields.md#basalt-settings), cuBLAS 13 and `uv` | 34.4 GB |
 
 ## Load a model or generate text
 
@@ -57,6 +59,10 @@ another GGUF, see [llama.cpp settings](docs/cookbook-fields.md#llamacpp-settings
 `cook pull qwen4` downloads the 4-bit Qwen4-35B-A3B model and its draft
 without installing Splash. On the first `up`, Cook installs the verified
 Splash release in its own cache. The package includes Python.
+
+On a Linux RTX 5090 or DGX Spark, try `cook up qwen4-basalt "Say hello"`.
+This loads the [NVFP4 pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)
+with an 8,192-token context. Hardware validation is pending. On Apple Silicon, keep using `cook up qwen4`.
 
 Use `-` as the prompt to read UTF-8 text from stdin until EOF.
 

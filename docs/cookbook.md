@@ -18,6 +18,7 @@ with `extends = "vllm-metal.toml"`. Cook looks up that filename in `engines/`.
 ```text
 cookbooks/
 ├── engines/
+│   ├── basalt.toml
 │   ├── llama.cpp.toml
 │   ├── splash.toml
 │   └── vllm-metal.toml
@@ -26,6 +27,7 @@ cookbooks/
 └── models/
     ├── lfm3.toml
     ├── qwen3.toml
+    ├── qwen4-basalt.toml
     └── qwen4.toml
 ```
 
@@ -41,6 +43,10 @@ and its SHA-256 hash. The recipe selects that version and declares the
 [MLX target](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit),
 [DFlash2 draft](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) and
 [serving context](cookbook-fields.md#splash-settings).
+
+The experimental [Qwen4 Blackwell recipe](../cookbooks/models/qwen4-basalt.toml)
+extends [`basalt.toml`](../cookbooks/engines/basalt.toml). Use
+`cook up qwen4-basalt` on a [supported Linux system](cookbook-fields.md#basalt-settings).
 
 The vLLM-Metal files divide responsibilities as follows.
 
@@ -89,7 +95,7 @@ Cook uses the same layout under `COOK_HOME`, which defaults to
 
 Cook looks up each file independently. If a file is missing from its new
 directory, Cook checks the old `COOK_HOME/cookbook/` directory, then uses
-the bundled file if available. Cook bundles `lfm3`, `qwen3`, and `qwen4`.
+the bundled file if available. Cook bundles `lfm3`, `qwen3`, `qwen4` and `qwen4-basalt`.
 
 To create your first local override, run these commands from the repository root.
 
@@ -110,7 +116,7 @@ name, even when two recipes share the same weights and runtime.
 
 Names start with a lowercase ASCII letter or digit and can contain up to 128
 lowercase letters, digits, periods, hyphens, and underscores. Cook reserves
-`controller` for its log and `vllm-metal`, `llama.cpp`, and `splash` for the engine definitions.
+`controller` for its log and `vllm-metal`, `llama.cpp`, `splash` and `basalt` for the engine definitions.
 
 For vLLM-Metal, all server fields are optional. Cook uses the value in the model recipe
 first. If the recipe omits the field, Cook checks `[tool.cook.server]`
@@ -187,6 +193,12 @@ its bundled Python and native Metal engine. Cook passes local directories for
 both checkpoints with `--offline` and `--language-only`. The web UI and disk
 cache are disabled. Cook controls the idle timeout.
 
+For Basalt, Cook checks the CPU, GPU and driver, verifies the release
+archive for the host architecture and installs its locked dependencies
+with `uv` and managed Python 3.12. Cook runs `basalt doctor` before loading
+the model. An embedded adapter serves Basalt's API on the private Unix
+socket and reports readiness when the model has loaded.
+
 For vLLM-Metal, Cook combines the common engine mechanics with validated child pins into a
 private cached `pyproject.toml` and runs uv on the user's machine. A private
 `uv.toml` supplies the approved indexes instead of discovering unrelated uv
@@ -219,6 +231,10 @@ reuse, Cook checks each header, the shard order and the total tensor count.
 The first file includes the tokenizer and model metadata. llama.cpp loads
 the tensors during `cook up`.
 
+For Basalt, `model.file` selects one `.basalt` pack. Cook downloads that file
+into its own snapshot and checks the section bounds and embedded metadata
+checksum on download and reuse.
+
 For vLLM-Metal and Splash, Cook prepares a local snapshot at
 `COOK_HOME/models/<owner>/<repository>/<commit>`. It downloads the model config,
 tokenizer assets, and safetensors weights from the recipe's exact Hugging Face
@@ -226,7 +242,7 @@ revision. A sharded checkpoint's index determines the required weight files;
 Cook validates the metadata and shard names before fetching weights. Cook uses a fixed list of supported tokenizer and config assets
 and does not acquire Python model files or pickle weights.
 
-For Qwen4, the draft has its own revision, download lock, and manifest.
+For Qwen4 on Splash, the draft has its own revision, download lock, and manifest.
 It shares the main tokenizer. Cook lists the model after both snapshots pass
 validation. The catalog's `draft` contains its `id` and `revision`, and
 `size_bytes` counts both snapshots. Removing a model keeps any snapshot
@@ -235,7 +251,7 @@ still used by another catalog entry or active worker.
 Cook downloads missing files directly into its own snapshot. It ignores
 the shared Hugging Face cache, even if another app has already downloaded
 the same revision. Two Cook recipes that use the same repository,
-revision, and file selection share one snapshot. Different GGUF files have
+revision, and file selection share one snapshot. Different GGUF or Basalt files have
 separate snapshots. Cook logs progress in `<model>.log`.
 
 Each `cook pull` or `cook up` checks the current shell for `HF_TOKEN`, then
@@ -346,14 +362,14 @@ ignores it.
 `cook models` lists local models in order of most recent use. The table
 shows name, parameter size, disk size, quantization, weights provider,
 context length, engine, status and last use. For Qwen4, `PARAMS` shows the
-main model's total parameter count (`35B`). `SIZE` includes the downloaded
-draft as well.
+main model's total parameter count (`35B`). On Splash, `SIZE` includes the
+downloaded draft as well.
 When a model is ready, Cook also shows uptime since readiness and prints
 the shared API address once below the table.
 
 In terminals that support hyperlinks, click `huggingface` in the `WEIGHTS`
 column to open the main model's downloaded revision on Hugging Face.
-For GGUF models, the link opens the selected file or first shard. Piped output shows
+For GGUF and Basalt models, the link opens the selected file or first shard. Piped output shows
 the provider as plain text. Use `cook models --json` to read `source`,
 `revision`, and the optional `file` and `draft` fields in scripts.
 
@@ -399,7 +415,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `parameter_size` | Main model's parameter size label, such as `"1.7B"`, or null if unknown. |
 | `recipe_quantization` | The label declared in `model.metadata.quantization`, or null if omitted. |
 | `quantization` | Bits, group size and method read from the downloaded checkpoint, or null when unavailable. |
-| `engine` | Engine identifier, such as `vllm-metal`, `llama.cpp`, or `splash`. |
+| `engine` | Engine identifier, such as `vllm-metal`, `llama.cpp`, `splash` or `basalt`. |
 | `display_name`, `family`, `lab` | Model identity declared in the cookbook. |
 | `license` | Declared model license. |
 | `release_date`, `knowledge_cutoff` | Upstream model dates, separate from local cache timestamps. |
@@ -409,7 +425,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `supported_apis` | Declared inference protocols exposed through Cook. |
 | `source` | Hugging Face repository ID. |
 | `revision` | Pinned model commit. |
-| `file` | Repository path to the selected GGUF or first shard. Omitted for safetensors snapshots. |
+| `file` | Repository path to the selected GGUF, first shard or Basalt pack. Omitted for safetensors snapshots. |
 | `status` | Live state, one of `starting`, `idle`, `busy`, or `stopped`. |
 | `loaded` | True for `idle` and `busy`. |
 | `ready_at` | Unix seconds when the current engine became ready, or null while starting or stopped. |
@@ -460,11 +476,11 @@ use a different port. Changing it requires restarting the server.
 
 ## Thinking
 
-For Qwen4, `--thinking false` sends `"reasoning_effort": "none"` and
+For Qwen4 on Splash, `--thinking false` sends `"reasoning_effort": "none"` and
 `--thinking true` sends `"reasoning_effort": "high"`. Omitting the flag
 leaves the choice to Splash.
 
-For LFM3 and Qwen3, use `--thinking false` to disable thinking for one
+For LFM3, Qwen3 and `qwen4-basalt`, use `--thinking false` to disable thinking for one
 request or `--thinking true` to enable it. For example, run
 `cook up qwen3 "Say hello" --thinking false`. The flag requires a prompt.
 When omitted, Cook leaves the choice

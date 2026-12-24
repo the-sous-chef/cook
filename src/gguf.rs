@@ -50,10 +50,6 @@ pub(crate) fn files(first: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-pub(crate) fn basename(file: &str) -> &str {
-    file.rsplit('/').next().unwrap()
-}
-
 #[derive(Default)]
 pub(crate) struct Metadata {
     pub quantization: Option<Quantization>,
@@ -63,7 +59,11 @@ pub(crate) struct Metadata {
 pub(crate) fn inspect(snapshot: &Path, paths: &[String]) -> Result<Metadata> {
     let mut inspection = Inspection::default();
     for (index, path) in paths.iter().enumerate() {
-        inspection.check(&snapshot.join(basename(path)), index, paths.len())?;
+        inspection.check(
+            &snapshot.join(crate::artifacts::basename(path)),
+            index,
+            paths.len(),
+        )?;
     }
     Ok(inspection.metadata)
 }

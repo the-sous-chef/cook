@@ -399,7 +399,16 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
     let updated = seconds(modified).max(created);
     let declared = &recipe.model.metadata;
     let mut parameter_size = declared.parameter_size.clone();
-    let (context, quantization) = if let Some(files) = recipe.model.source.gguf_files()? {
+    let (context, quantization) = if let Some(file) = recipe
+        .model
+        .source
+        .file
+        .as_deref()
+        .filter(|file| file.ends_with(".basalt"))
+    {
+        let quantization = crate::engines::basalt::inspect(&snapshot.join(file))?;
+        (recipe.engine.context_length(), quantization)
+    } else if let Some(files) = recipe.model.source.selected_files()? {
         let gguf = crate::gguf::inspect(snapshot, &files)?;
         parameter_size = parameter_size.or(gguf.parameter_size);
         (recipe.engine.context_length(), gguf.quantization)

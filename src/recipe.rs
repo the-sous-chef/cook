@@ -13,6 +13,10 @@ const BUNDLED: &[(&str, &str)] = &[
     (ModelName::LFM3, LFM3),
     ("qwen3", include_str!("../cookbooks/models/qwen3.toml")),
     ("qwen4", include_str!("../cookbooks/models/qwen4.toml")),
+    (
+        "qwen4-basalt",
+        include_str!("../cookbooks/models/qwen4-basalt.toml"),
+    ),
 ];
 const MODEL_DIR: &str = "cookbooks/models";
 
@@ -126,8 +130,20 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    pub fn gguf_files(&self) -> Result<Option<Vec<String>>> {
-        self.file.as_deref().map(crate::gguf::files).transpose()
+    pub fn selected_files(&self) -> Result<Option<Vec<String>>> {
+        match self.file.as_deref() {
+            None => Ok(None),
+            Some(file) if file.ends_with(".basalt") => {
+                ensure!(
+                    crate::artifacts::safe_name(file)
+                        && file.as_bytes()[0].is_ascii_alphanumeric()
+                        && !file.contains(".."),
+                    "Expected a .basalt filename in the repository root"
+                );
+                Ok(Some(vec![file.to_owned()]))
+            }
+            Some(file) => Ok(Some(crate::gguf::files(file)?)),
+        }
     }
 
     // Different quantizations in a single commit need independent locks,
@@ -313,7 +329,7 @@ impl Source {
             revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit()),
             "Model revision must be an immutable 40-character commit SHA"
         );
-        self.gguf_files()?;
+        self.selected_files()?;
         Ok(())
     }
 }
@@ -508,7 +524,12 @@ mod tests {
     #[test]
     fn recipes_declare_main_weight_quantization_before_download() {
         let home = tempfile::tempdir().unwrap();
-        for (name, expected) in [("lfm3", "4bit"), ("qwen3", "Q8_0"), ("qwen4", "4bit")] {
+        for (name, expected) in [
+            ("lfm3", "4bit"),
+            ("qwen3", "Q8_0"),
+            ("qwen4", "4bit"),
+            ("qwen4-basalt", "NVFP4"),
+        ] {
             let recipe = Recipe::load(home.path(), &name.parse().unwrap()).unwrap();
             assert_eq!(
                 recipe.model.metadata.quantization.as_deref(),

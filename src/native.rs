@@ -33,7 +33,15 @@ impl Release {
                 "{engine} engine sources and security settings are protected"
             );
         }
-        Ok(bundled["tool"]["cook"]["release"].clone().try_into()?)
+        let releases = &bundled["tool"]["cook"]["release"];
+        let release = if releases.get("version").is_some() {
+            releases
+        } else {
+            releases
+                .get(std::env::consts::ARCH)
+                .with_context(|| format!("No {engine} release for {}", std::env::consts::ARCH))?
+        };
+        Ok(release.clone().try_into()?)
     }
 
     pub async fn prepare(

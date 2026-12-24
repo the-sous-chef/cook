@@ -71,10 +71,10 @@ impl Manifest {
             manifest.model == source.id && manifest.revision == source.revision,
             "Cached model identity does not match the recipe"
         );
-        if let Some(expected) = source.gguf_files()? {
+        if let Some(expected) = source.selected_files()? {
             ensure!(
                 manifest.files.iter().map(|f| &f.name).eq(&expected),
-                "GGUF files do not match the recipe"
+                "Selected files do not match the recipe"
             );
         } else {
             ensure!(
@@ -124,7 +124,7 @@ pub(crate) fn stage_removal(
         .context("Model snapshot is in use")?;
     // A damaged or missing manifest should not prevent removal. Check the
     // directory itself and refuse to delete anything outside Cook's file set.
-    let gguf_files = source.gguf_files()?;
+    let selected_files = source.selected_files()?;
     for entry in fs::read_dir(&path)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -138,8 +138,8 @@ pub(crate) fn stage_removal(
         ensure!(
             entry.file_type()?.is_file()
                 && (matches!(name, "complete.json" | "download.lock")
-                    || match &gguf_files {
-                        Some(paths) => paths.iter().any(|p| gguf::basename(p) == name),
+                    || match &selected_files {
+                        Some(paths) => paths.iter().any(|p| basename(p) == name),
                         None => supported(name),
                     }
                     || Partial::is_name(name)),
@@ -265,7 +265,7 @@ impl Download<'_> {
         if let Some(manifest) = Manifest::read(source, &manifest_path)? {
             let mut complete = true;
             for artifact in &manifest.files {
-                let path = snapshot.join(gguf::basename(&artifact.name));
+                let path = snapshot.join(basename(&artifact.name));
                 match fs::metadata(&path) {
                     Ok(metadata)
                         if metadata.is_file()
@@ -289,10 +289,10 @@ impl Download<'_> {
             &format!("Preparing model {} at {}", source.id, source.revision),
         )?;
         let required = engine.required_metadata(role);
-        let gguf_files = source.gguf_files()?;
+        let selected_files = source.selected_files()?;
         let mut fetch = Fetch {
             source,
-            gguf_files: gguf_files.as_deref(),
+            selected_files: selected_files.as_deref(),
             role,
             required,
             client,
@@ -305,26 +305,29 @@ impl Download<'_> {
             total: None,
         };
         let mut files = Vec::new();
-        if let Some(names) = &gguf_files {
+        if let Some(names) = &selected_files {
             let mut inspection = gguf::Inspection::default();
             fetch.total = Some(
                 names
                     .iter()
-                    .filter(|name| !snapshot.join(gguf::basename(name)).is_file())
+                    .filter(|name| !snapshot.join(basename(name)).is_file())
                     .count(),
             );
             for (index, name) in names.iter().enumerate() {
                 let before = fetch.completed;
                 files.push(fetch.file(name, true).await?.unwrap());
-                let path = snapshot.join(gguf::basename(name));
-                inspection
-                    .check(&path, index, names.len())
-                    .inspect_err(|_| {
-                        // Keep earlier shards for a retry. Never remove a pre-existing file.
-                        if fetch.completed > before {
-                            let _ = fs::remove_file(&path);
-                        }
-                    })?;
+                let path = snapshot.join(basename(name));
+                let check = if name.ends_with(".gguf") {
+                    inspection.check(&path, index, names.len())
+                } else {
+                    engine.check_model(role, &snapshot)
+                };
+                check.inspect_err(|_| {
+                    // Keep earlier shards for a retry. Never remove a pre-existing file.
+                    if fetch.completed > before {
+                        let _ = fs::remove_file(&path);
+                    }
+                })?;
             }
         } else {
             for name in fetch.metadata_names().await? {
@@ -356,7 +359,7 @@ impl Download<'_> {
 
 struct Fetch<'a> {
     source: &'a Source,
-    gguf_files: Option<&'a [String]>,
+    selected_files: Option<&'a [String]>,
     role: Role,
     required: &'static [&'static str],
     client: &'a reqwest::Client,
@@ -475,13 +478,13 @@ impl Fetch<'_> {
 
     async fn file(&mut self, name: &str, required: bool) -> Result<Option<Artifact>> {
         ensure!(
-            match self.gguf_files {
+            match self.selected_files {
                 Some(paths) => paths.iter().any(|p| p == name),
                 None => supported(name),
             },
             "Unsupported model artifact: {name}"
         );
-        let destination = self.snapshot.join(gguf::basename(name));
+        let destination = self.snapshot.join(basename(name));
         if destination.is_file() {
             let size = fs::metadata(&destination)?.len();
             ensure!(size > 0, "Cached model artifact is empty: {name}");
@@ -529,7 +532,7 @@ impl Fetch<'_> {
             .map_err(reqwest::Error::without_url)?
         {
             transfer.bytes += chunk.len() as u64;
-            let limit = if name.ends_with(".safetensors") || name.ends_with(".gguf") {
+            let limit = if name.ends_with(".safetensors") || self.selected_files.is_some() {
                 1024 * 1024 * 1024 * 1024u64
             } else {
                 128 * 1024 * 1024
@@ -568,6 +571,10 @@ impl Fetch<'_> {
             size,
         }))
     }
+}
+
+pub(crate) fn basename(file: &str) -> &str {
+    file.rsplit('/').next().unwrap()
 }
 
 pub(crate) fn safe_name(name: &str) -> bool {
@@ -1105,7 +1112,7 @@ mod tests {
         let log = home.path().join("test.log");
         let mut fetch = Fetch {
             source: &recipe.model.source,
-            gguf_files: None,
+            selected_files: None,
             role: Role::Main,
             required: recipe.engine.required_metadata(Role::Main),
             client: &client,
@@ -1143,7 +1150,7 @@ mod tests {
         let log = home.path().join("test.log");
         let mut fetch = Fetch {
             source: &recipe.model.source,
-            gguf_files: None,
+            selected_files: None,
             role: Role::Main,
             required: recipe.engine.required_metadata(Role::Main),
             client: &client,
@@ -1165,6 +1172,62 @@ mod tests {
                 .to_string_lossy()
                 .ends_with(".partial")
         }));
+    }
+
+    #[tokio::test]
+    async fn basalt_pulls_only_the_pack_and_checks_it_on_cache_hits() {
+        use crate::{engines::basalt, history::History};
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let recipe = Recipe::load(root, &"qwen4-basalt".parse().unwrap()).unwrap();
+        let source = &recipe.model.source;
+        let name = source.file.as_deref().unwrap();
+        let path = source.path(root);
+        let pack = path.join(name);
+        let wanted = format!("/{}/resolve/{}/{name}", source.id, source.revision);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let app = Router::new().fallback(move |request: Request| {
+            assert_eq!(request.uri().path(), wanted);
+            let attempt = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    b"invalid pack".to_vec()
+                } else {
+                    basalt::fixture()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let log = root.join("test.log");
+        let phase = watch::channel(Phase::Downloading(None)).0;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let acquire = || acquire_with_client(&recipe, root, &log, &client, &origin, None, &phase);
+        assert!(acquire().await.is_err());
+        assert!(!pack.exists() && !path.join("complete.json").exists());
+        assert!(!acquire().await.unwrap().cached);
+        server.abort();
+        assert!(acquire().await.unwrap().cached);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let history = History::load(root).unwrap();
+        assert_eq!(
+            history.pulled(&recipe, &path).unwrap(),
+            basalt::fixture().len() as u64
+        );
+        let listing = serde_json::to_value(history.details([])).unwrap();
+        assert_eq!(listing[0]["engine"], "basalt");
+        assert_eq!(listing[0]["file"], name);
+        assert_eq!(listing[0]["quantization"]["method"], "NVFP4");
+        assert_eq!(listing[0]["context_length"], 8192);
+        assert!(!root.join("runtimes").exists());
+        let mut damaged = basalt::fixture();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&pack, damaged).unwrap();
+        assert!(acquire().await.is_err());
+        history.remove(&recipe.name, None, []).unwrap();
+        assert!(!path.exists());
     }
 
     #[tokio::test]

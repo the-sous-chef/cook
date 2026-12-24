@@ -63,7 +63,7 @@ impl LlamaCpp {
             release,
             server,
             files: model
-                .gguf_files()?
+                .selected_files()?
                 .context("llama.cpp requires model.file")?,
         })
     }
@@ -135,7 +135,11 @@ impl Engine for LlamaCpp {
             .arg(launch.socket.file_name().context("Missing socket name")?)
             .arg("--model")
             // llama.cpp discovers the remaining shards beside the first.
-            .arg(launch.snapshot.join(crate::gguf::basename(&self.files[0])))
+            .arg(
+                launch
+                    .snapshot
+                    .join(crate::artifacts::basename(&self.files[0])),
+            )
             .args(["--alias", launch.recipe.name.as_str(), "--ctx-size"])
             .arg(self.server.max_context.to_string())
             .args([

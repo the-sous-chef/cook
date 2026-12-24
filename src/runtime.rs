@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     native,
     process::{Process, ProcessExit},
-    uv,
+    security, uv,
 };
 
 // Large multi-shard models can take hours on a residential connection.
@@ -23,6 +23,8 @@ pub(crate) const MAX_STARTUP: Duration = Duration::from_secs(4 * 60 * 60);
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Project<'a> {
     Uv(&'a uv::Project),
+    // An archive with a Python server and a publisher-supplied lockfile.
+    LockedArchive(&'a native::Release),
     Archive {
         release: &'a native::Release,
         executable: &'static str,
@@ -44,6 +46,35 @@ impl Project<'_> {
     ) -> Result<Environment> {
         match self {
             Self::Uv(project) => project.prepare(home, log, cancel, deadline).await,
+            Self::LockedArchive(release) => {
+                let directory = release.prepare(home, log, cancel, deadline).await?;
+                let mut command = security::command("uv");
+                command
+                    .args([
+                        "sync",
+                        "--no-config",
+                        "--locked",
+                        "--no-dev",
+                        "--no-build",
+                        "--managed-python",
+                        "--python",
+                        "3.12",
+                    ])
+                    .env("UV_PROJECT_ENVIRONMENT", directory.join(".venv"))
+                    .current_dir(&directory);
+                install_command(
+                    command,
+                    "Cannot prepare the locked Python server with uv",
+                    log,
+                    cancel,
+                    deadline,
+                )
+                .await?;
+                Ok(Environment {
+                    executable: directory.join(".venv/bin/python"),
+                    directory,
+                })
+            }
             Self::Archive {
                 release,
                 executable,

@@ -13,6 +13,8 @@ Each model pairs a recipe with an engine definition.
 | [`cookbooks/engines/llama.cpp.toml`](../cookbooks/engines/llama.cpp.toml) | The parent pins the Apple Silicon release of llama.cpp and its checksum. |
 | [`cookbooks/models/qwen4.toml`](../cookbooks/models/qwen4.toml) | The recipe selects the target, draft, Splash version, and context. |
 | [`cookbooks/engines/splash.toml`](../cookbooks/engines/splash.toml) | The parent fixes the platform and the reviewed release archive. |
+| [`cookbooks/models/qwen4-basalt.toml`](../cookbooks/models/qwen4-basalt.toml) | The Linux recipe selects the Qwen4 NVFP4 pack, context and cache precision. |
+| [`cookbooks/engines/basalt.toml`](../cookbooks/engines/basalt.toml) | The parent pins the Linux x86-64 and Arm64 releases and checksums. |
 
 In TOML, a heading such as `[server]` starts a section. Each field has a name
 and a value. Cook rejects unknown fields.
@@ -24,6 +26,7 @@ and a value. Cook rejects unknown fields.
 | Select the parent file | [`extends` before the first section](#parent-file) |
 | Select the model files | [`[model]`](#model-files) |
 | Serve a GGUF with llama.cpp | [llama.cpp settings](#llamacpp-settings) |
+| Serve a Basalt pack on Blackwell | [Basalt settings](#basalt-settings) |
 | Change the context, memory use, or startup timeout | [`[server]`](#server-settings) |
 | Select Python and the engine packages | [`[runtime]`](#runtime) |
 | Describe the model in the catalog | [`[model.metadata]`](#model-metadata) |
@@ -31,7 +34,8 @@ and a value. Cook rejects unknown fields.
 ## Parent file
 
 The required field `extends` names a file in `cookbooks/engines/`. Cook
-accepts `"vllm-metal.toml"`, `"llama.cpp.toml"`, and `"splash.toml"`. Use the filename alone.
+accepts `"vllm-metal.toml"`, `"llama.cpp.toml"`, `"splash.toml"` and `"basalt.toml"`.
+Use the filename alone.
 
 ```toml
 extends = "vllm-metal.toml"
@@ -59,8 +63,8 @@ sets `max-num-seqs = 4`, Cook uses `4`. If the model recipe sets
 
 ## Model files
 
-Every `[model]` section requires both fields below. llama.cpp also requires
-[`file`](#llamacpp-settings).
+Every `[model]` section requires both fields below. [llama.cpp](#llamacpp-settings)
+and [Basalt](#basalt-settings) also require `file`.
 
 | Field | Meaning | Required format |
 | --- | --- | --- |
@@ -124,6 +128,32 @@ recipe is unverified. The bundled `qwen4` recipe still uses Splash.
 Cook allows four hours for a pull or startup. It runs one server slot per
 model. The llama.cpp engine does not support draft models or multimodal
 projectors. Local engine definitions must match the bundled parent.
+
+## Basalt settings
+
+The experimental [`qwen4-basalt` recipe](../cookbooks/models/qwen4-basalt.toml)
+serves text on GPU 0. Cook selects one of two [Linux builds](https://github.com/jesdga95/basalt/blob/v0.10.0/docs/platforms.md).
+
+| CPU | GPU compute capability | Example |
+| --- | --- | --- |
+| x86-64 with AVX2 | 12.0 (`sm_120`) | GeForce RTX 5090 |
+| Arm64 with dot product instructions | 12.1 (`sm_121`) | DGX Spark |
+
+Install `uv` and `nvidia-smi` on your `PATH`. Use NVIDIA driver 580.95.05
+or later. If you use the 615 branch, upgrade to at least 615.71.09 to avoid
+repeating output. The system loader must find cuBLAS 13, glibc 2.38 or later
+and libstdc++ with `GLIBCXX_3.4.32`. Cook clears `LD_LIBRARY_PATH`.
+
+| Field | Accepted value |
+| --- | --- |
+| `extends` | `"basalt.toml"` |
+| `runtime.basalt` | `"0.10.0"` |
+| `model.file` | A single Basalt v2 pack in the repository root. Use up to 200 ASCII characters including the `.basalt` suffix. Start with a letter or digit. Letters, digits, underscores, hyphens and periods are allowed. Consecutive periods are forbidden. |
+| `server.max-context` | Required token limit from 1 to 1,048,576. The bundled recipe uses 8,192. |
+| `server.kv` | Optional KV cache precision. Choose `"int8"`, `"fp16"` or `"nvfp4"`. The bundled recipe uses `"int8"`. |
+
+Cook rejects a separate `[draft]` for Basalt. The startup and pull timeout
+is four hours.
 
 ## Splash settings
 

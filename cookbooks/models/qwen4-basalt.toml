@@ -1,0 +1,37 @@
+# Experimental Linux Blackwell recipe. Hardware validation is pending.
+# https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt
+extends = "basalt.toml"
+
+[runtime]
+basalt = "0.10.0"
+
+[model]
+id = "jesdga/Qwen4-35B-A3B-Basalt"
+revision = "e986e975935d96b01f491dd9f9bf4ca9dce112d5"
+file = "Qwen4-35B-A3B-NVFP4.basalt"
+
+[model.metadata]
+display-name = "Qwen4-35B-A3B"
+parameter-size = "35B"
+quantization = "NVFP4"
+family = "qwen"
+lab = "Alibaba"
+license = "Apache-2.0"
+supported-apis = ["completions", "chat-completions", "responses", "messages"]
+
+[model.metadata.modalities]
+input = ["text"]
+output = ["text"]
+
+[model.metadata.capabilities]
+reasoning = true
+temperature = true
+top-p = true
+top-k = true
+
+[model.metadata.limits]
+context = 1048576
+
+[server]
+max-context = 8192
+kv = "int8"

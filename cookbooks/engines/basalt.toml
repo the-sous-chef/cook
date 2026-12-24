@@ -1,0 +1,16 @@
+# Basalt's Linux archives include the native engine, Python server and uv.lock.
+[tool.cook]
+engine = "basalt"
+
+[tool.cook.target]
+os = "linux"
+
+[tool.cook.release.x86_64]
+version = "0.10.0"
+url = "https://github.com/jesdga95/basalt/releases/download/v0.10.0/basalt-v0.10.0-linux-x64.tar.gz"
+sha256 = "9770620da927d1cb6e6d3e0a5235f04f3cd12d49457ae837060ded0833251392"
+
+[tool.cook.release.aarch64]
+version = "0.10.0"
+url = "https://github.com/jesdga95/basalt/releases/download/v0.10.0/basalt-v0.10.0-linux-arm64.tar.gz"
+sha256 = "990e5b1fca0d971cc3c59ab9aca50104a191e9641bcc100cc43fb10123e541f7"
