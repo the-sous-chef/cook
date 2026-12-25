@@ -10,13 +10,20 @@ pub(crate) struct Transfer {
     pub filename: String,
     pub position: Option<(usize, usize)>,
     pub bytes: u64,
+    pub resumed: u64,
+    pub verifying: bool,
     pub total: Option<u64>,
     pub elapsed: Duration,
 }
 
 impl Transfer {
     pub fn message(&self, model: &ModelName) -> String {
-        let mut text = format!("Downloading {model}  ");
+        let action = if self.verifying {
+            "Verifying"
+        } else {
+            "Downloading"
+        };
+        let mut text = format!("{action} {model}  ");
         if let Some((number, count)) = self.position {
             let width = count.to_string().len();
             text.push_str(&format!("[{number:>width$}/{count}] "));
@@ -32,7 +39,8 @@ impl Transfer {
             text.push_str(&format!(" / {}  {}%", amount(total), percent.min(100)));
         }
         if !self.elapsed.is_zero() {
-            let rate = (self.bytes as f64 / self.elapsed.as_secs_f64()) as u64;
+            let rate = (self.bytes.saturating_sub(self.resumed) as f64 / self.elapsed.as_secs_f64())
+                as u64;
             text.push_str(&format!("  {}/s", size(rate)));
         }
         text
@@ -111,6 +119,29 @@ mod tests {
     }
 
     #[test]
+    fn resumed_rate_counts_only_new_bytes() {
+        let model = ModelName::lfm3();
+        let mut transfer = Transfer {
+            filename: "model.safetensors".into(),
+            bytes: 700_000_000,
+            resumed: 600_000_000,
+            total: Some(1_000_000_000),
+            elapsed: Duration::from_secs(10),
+            ..Transfer::default()
+        };
+        assert_eq!(
+            transfer.message(&model),
+            "Downloading lfm3  model.safetensors  700 MB / 1 GB  70%  10.0 MB/s"
+        );
+        transfer.verifying = true;
+        transfer.elapsed = Duration::ZERO;
+        assert_eq!(
+            transfer.message(&model),
+            "Verifying lfm3  model.safetensors  700 MB / 1 GB  70%"
+        );
+    }
+
+    #[test]
     fn transfer_does_not_guess_missing_lengths() {
         let model = ModelName::lfm3();
         let mut transfer = Transfer {
@@ -119,6 +150,7 @@ mod tests {
             bytes: 624_000_000,
             total: Some(991_000_000),
             elapsed: Duration::from_secs(32),
+            ..Transfer::default()
         };
         assert_eq!(
             transfer.message(&model),

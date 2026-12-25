@@ -173,7 +173,10 @@ shared API address appears below the table.
 
 Run `cook pull lfm3` in another terminal to follow the same download.
 Ctrl+C disconnects your terminal. When the last pull client leaves, Cook
-cancels the transfer and keeps completed files for the next attempt.
+stops the transfer and keeps the partial weights. Run the same `cook pull`
+or `cook up` again to resume, even after restarting Cook. Cook retries
+temporary network failures automatically and checks each downloaded weight
+against the pinned Hugging Face revision’s SHA-256 before using it.
 
 Cook keeps weights and Hugging Face metadata together under `COOK_HOME/models`,
 separate from the Hugging Face cache used by other apps. Stopping Cook keeps

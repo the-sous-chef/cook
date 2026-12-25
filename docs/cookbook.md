@@ -289,24 +289,33 @@ In a terminal, `pull` and `up` show the current file and its position, such
 as `[2/8] tokenizer.json`. Cook uses the pinned revision's file list
 to count missing files. On a retry, the count excludes completed files.
 If the list is unavailable, Cook checks optional files individually and
-shows the count once it knows which weights to fetch. The byte count and
-transfer rate are per file. Cook shows the file size and percentage when
-the server supplies a content length.
+shows the count once it knows which weights to fetch. The byte count includes
+saved progress. The transfer rate counts only bytes received in the current
+attempt. A separate verification step checks the completed weight file.
 
 Multiple `cook pull` clients for the same model share one download. Each
 terminal shows the current progress, even if it joined partway through.
 Ctrl+C exits that client with status 130. The download continues while any
 pull client remains connected, including a client with redirected output.
-When the last one disconnects, Cook cancels the transfer and deletes the
-partial file. A separate `cook up` continues independently. Use
-`cook down <model>` to stop both operations for everyone.
+When the last one disconnects, Cook stops the pull. A separate `cook up`
+continues independently. Use `cook down <model>` to stop both operations
+for everyone.
 
-Downloads go through temporary files and are renamed only after completion.
+Run the same `cook pull` or `cook up` to resume a GGUF, Safetensors or
+Basalt weight file, even after restarting Cook. For a dropped connection,
+timeout, HTTP 408, 429 or 5xx response, Cook retries each file up to three
+times, waiting 1, 2 and 4 seconds within the recipe’s startup deadline.
+If retries run out, Cook keeps the partial weight for your next attempt.
+Interrupted configuration and tokenizer files restart from the beginning.
+
+Cook requests the missing bytes from the pinned revision. If storage ignores
+or rejects the range, Cook can restart that file from byte zero. Cook checks
+the full size and SHA-256 before renaming the weight. A digest mismatch
+discards the partial file. Earlier completed shards stay on disk.
 A `complete.json` manifest records model identity, revision, filenames, and
 sizes once all required artifacts are present and metadata validation passes.
-Later starts check the manifest and reuse that snapshot without Hub requests.
-Cancellation and failed downloads do not publish a complete snapshot; finished
-files remain available for a retry. Stopping a model retains its files.
+Later starts check the manifest and reuse that snapshot without Hub requests
+or a fresh hash of every weight.
 
 vLLM receives the local snapshot as both its model and tokenizer path. Cook sets
 Hugging Face and Transformers offline mode and removes download credentials

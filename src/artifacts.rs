@@ -1,6 +1,9 @@
 //! Cook owns model acquisition; engines receive a complete local snapshot.
 
 pub(crate) mod auth;
+#[cfg(test)]
+mod recovery_tests;
+mod transfer;
 
 use std::{
     collections::BTreeSet,
@@ -13,11 +16,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use tokio::{
-    io::AsyncWriteExt,
-    sync::watch,
-    time::{Instant, sleep},
-};
+use tokio::{sync::watch, time::sleep};
 
 use crate::{
     controller::Phase,
@@ -166,13 +165,7 @@ pub(crate) async fn acquire(
     hf_token: Option<String>,
 ) -> Result<Snapshot> {
     phase.send_replace(Phase::Downloading(None));
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(60))
-        .build()?;
+    let client = http_client(true, reqwest::redirect::Policy::limited(5))?;
     acquire_with_client(
         recipe,
         home,
@@ -183,6 +176,16 @@ pub(crate) async fn acquire(
         phase,
     )
     .await
+}
+
+fn http_client(https_only: bool, redirects: reqwest::redirect::Policy) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .https_only(https_only)
+        .no_proxy()
+        .redirect(redirects)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .build()?)
 }
 
 async fn acquire_with_client(
@@ -293,6 +296,10 @@ impl Download<'_> {
         let mut fetch = Fetch {
             source,
             selected_files: selected_files.as_deref(),
+            hub: http_client(
+                origin.starts_with("https:"),
+                reqwest::redirect::Policy::none(),
+            )?,
             role,
             required,
             client,
@@ -350,14 +357,16 @@ impl Download<'_> {
             files,
         };
         let temporary = Partial::new(&snapshot)?;
-        security::write(&temporary.0, &serde_json::to_string_pretty(&manifest)?)?;
-        fs::rename(&temporary.0, &manifest_path)?;
+        security::write(&temporary.path, &serde_json::to_string_pretty(&manifest)?)?;
+        fs::rename(&temporary.path, &manifest_path)?;
         record(log, "Model snapshot ready for local inference")?;
         Ok((snapshot, false))
     }
 }
 
 struct Fetch<'a> {
+    // HEAD must see the Hub's weight digest before the redirect to storage.
+    hub: reqwest::Client,
     source: &'a Source,
     selected_files: Option<&'a [String]>,
     role: Role,
@@ -373,8 +382,7 @@ struct Fetch<'a> {
 }
 
 impl Fetch<'_> {
-    async fn request(&self, url: String) -> Result<reqwest::Response> {
-        let mut request = self.client.get(url);
+    async fn request(&self, mut request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         if let Some(token) = self.token {
             request = request.bearer_auth(token);
         }
@@ -399,10 +407,10 @@ impl Fetch<'_> {
         }
 
         let mut response = self
-            .request(format!(
+            .request(self.client.get(format!(
                 "{}/api/models/{}/revision/{}?expand=siblings",
                 self.origin, self.source.id, self.source.revision
-            ))
+            )))
             .await?
             .error_for_status()
             .map_err(reqwest::Error::without_url)?;
@@ -485,8 +493,8 @@ impl Fetch<'_> {
             "Unsupported model artifact: {name}"
         );
         let destination = self.snapshot.join(basename(name));
-        if destination.is_file() {
-            let size = fs::metadata(&destination)?.len();
+        if let Some(file) = security::open_readonly(&destination)? {
+            let size = file.metadata()?.len();
             ensure!(size > 0, "Cached model artifact is empty: {name}");
             return Ok(Some(Artifact {
                 name: name.into(),
@@ -505,66 +513,14 @@ impl Fetch<'_> {
         };
         self.phase
             .send_replace(Phase::Downloading(Some(transfer.clone())));
-        let request = self.request(format!(
-            "{}/{}/resolve/{}/{name}",
-            self.origin, self.source.id, self.source.revision
-        ));
-        let mut response = request
+        let Some(size) = self
+            .download(name, required, &mut transfer)
             .await
-            .with_context(|| format!("Cannot download {name}"))?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND && !required {
+            .with_context(|| format!("Cannot download {name}"))?
+        else {
             self.total = self.total.map(|count| count - 1);
             return Ok(None);
-        }
-        response
-            .error_for_status_ref()
-            .map_err(reqwest::Error::without_url)
-            .with_context(|| format!("Cannot download required model artifact {name}"))?;
-        transfer.total = response.content_length();
-        let partial = Partial::new(self.snapshot)?;
-        let mut output = tokio::fs::File::from_std(security::private_file(&partial.0, false)?);
-        let start = Instant::now();
-        let mut progress = start;
-        let mut last_log = start;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(reqwest::Error::without_url)?
-        {
-            transfer.bytes += chunk.len() as u64;
-            let limit = if name.ends_with(".safetensors") || self.selected_files.is_some() {
-                1024 * 1024 * 1024 * 1024u64
-            } else {
-                128 * 1024 * 1024
-            };
-            ensure!(
-                transfer.bytes <= limit,
-                "Model artifact is too large: {name}"
-            );
-            output.write_all(&chunk).await?;
-            if progress.elapsed() >= Duration::from_millis(250) {
-                transfer.elapsed = start.elapsed();
-                self.phase
-                    .send_replace(Phase::Downloading(Some(transfer.clone())));
-                progress = Instant::now();
-            }
-            if last_log.elapsed() >= Duration::from_secs(5) {
-                record(
-                    self.log,
-                    &format!("Downloading {name}: {} MiB", transfer.bytes / (1024 * 1024)),
-                )?;
-                last_log = Instant::now();
-            }
-        }
-        let size = transfer.bytes;
-        ensure!(
-            size > 0 && transfer.total.is_none_or(|expected| size == expected),
-            "Incomplete model artifact: {name}"
-        );
-        output.flush().await?;
-        output.sync_all().await?;
-        drop(output);
-        fs::rename(&partial.0, &destination)?;
+        };
         self.completed += 1;
         Ok(Some(Artifact {
             name: name.into(),
@@ -644,7 +600,10 @@ fn record(log: &Path, message: &str) -> Result<()> {
     crate::logs::append(log, format!("cook: {message}\n").as_bytes())
 }
 
-struct Partial(PathBuf);
+struct Partial {
+    path: PathBuf,
+    resumable: bool,
+}
 
 impl Partial {
     fn is_name(name: &str) -> bool {
@@ -654,15 +613,27 @@ impl Partial {
     }
 
     fn new(directory: &Path) -> Result<Self> {
-        Ok(Self(
-            directory.join(format!(".{}.partial", security::random_key()?)),
-        ))
+        Ok(Self {
+            path: directory.join(format!(".{}.partial", security::random_key()?)),
+            resumable: false,
+        })
+    }
+
+    fn weight(directory: &Path, name: &str, sha256: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let id = Sha256::digest(format!("{name}\0{sha256}"));
+        Self {
+            path: directory.join(format!(".{id:x}.partial")),
+            resumable: true,
+        }
     }
 }
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if !self.resumable {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -680,6 +651,34 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
+    fn weight_headers(revision: &str, bytes: &[u8]) -> Response {
+        use sha2::{Digest, Sha256};
+        (
+            StatusCode::FOUND,
+            [
+                ("x-repo-commit", revision.to_owned()),
+                ("x-linked-size", bytes.len().to_string()),
+                ("x-linked-etag", format!("\"{:x}\"", Sha256::digest(bytes))),
+                ("location", "/storage".to_owned()),
+            ],
+        )
+            .into_response()
+    }
+
+    fn weight_response(
+        req: &Request,
+        revision: &str,
+        bytes: Vec<u8>,
+        count: &AtomicUsize,
+    ) -> Response {
+        if req.method() == "HEAD" {
+            weight_headers(revision, &bytes)
+        } else {
+            count.fetch_add(1, Ordering::SeqCst);
+            bytes.into_response()
+        }
+    }
+
     #[derive(Clone, Default)]
     struct Hub {
         requests: Arc<AtomicUsize>,
@@ -693,7 +692,6 @@ mod tests {
     }
 
     async fn serve(State(hub): State<Hub>, request: Request) -> Response {
-        hub.requests.fetch_add(1, Ordering::SeqCst);
         let expected = hub.authenticated.then_some("Bearer fixture-token");
         assert_eq!(
             request
@@ -702,6 +700,11 @@ mod tests {
                 .map(|v| v.to_str().unwrap()),
             expected
         );
+        if request.method() == "HEAD" {
+            assert!(request.uri().path().ends_with("model-1.safetensors"));
+            return weight_headers(&"d".repeat(40), &vec![42u8; 256 * 1024]);
+        }
+        hub.requests.fetch_add(1, Ordering::SeqCst);
         if request.uri().path().starts_with("/api/models/") {
             assert_eq!(
                 request.uri().path_and_query().unwrap().as_str(),
@@ -773,7 +776,7 @@ mod tests {
         }
     }
 
-    fn recipe(home: &Path) -> Recipe {
+    pub(super) fn recipe(home: &Path) -> Recipe {
         let mut value: toml::Value =
             toml::from_str(include_str!("../cookbooks/models/lfm3.toml")).unwrap();
         value["model"]["id"] = "cook-tests/download-model".into();
@@ -966,7 +969,7 @@ mod tests {
             panic!("Expected progress for failed weight");
         };
         assert_eq!(transfer.position, Some((4, 4)));
-        assert_eq!(hub.requests.load(Ordering::SeqCst), 5);
+        assert_eq!(hub.requests.load(Ordering::SeqCst), 8); // 3 transient retries
         hub.fail_weight.store(false, Ordering::SeqCst);
         assert_eq!(
             acquire_with_client(
@@ -987,7 +990,7 @@ mod tests {
             panic!("Expected progress for retry");
         };
         assert_eq!(transfer.position, Some((1, 1)));
-        assert_eq!(hub.requests.load(Ordering::SeqCst), 7);
+        assert_eq!(hub.requests.load(Ordering::SeqCst), 10);
         assert_eq!(
             fs::read(snapshot.join("model-1.safetensors")).unwrap(),
             vec![42u8; 256 * 1024]
@@ -1113,6 +1116,7 @@ mod tests {
         let mut fetch = Fetch {
             source: &recipe.model.source,
             selected_files: None,
+            hub: client.clone(),
             role: Role::Main,
             required: recipe.engine.required_metadata(Role::Main),
             client: &client,
@@ -1132,49 +1136,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truncated_downloads_are_not_published_or_left_as_cached_files() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let home = tempfile::tempdir().unwrap();
-        let recipe = recipe(home.path());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = [0; 4096];
-            let received = stream.read(&mut buffer).await.unwrap();
-            assert!(received > 0);
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\npartial weight bytes").await.unwrap();
-            stream.shutdown().await.unwrap();
-        });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let log = home.path().join("test.log");
-        let mut fetch = Fetch {
-            source: &recipe.model.source,
-            selected_files: None,
-            role: Role::Main,
-            required: recipe.engine.required_metadata(Role::Main),
-            client: &client,
-            origin: &origin,
-            token: None,
-            snapshot: home.path(),
-            phase: &watch::channel(Phase::Downloading(None)).0,
-            log: &log,
-            completed: 0,
-            total: None,
-        };
-        assert!(fetch.file("model.safetensors", true).await.is_err());
-        server.await.unwrap();
-        assert!(!home.path().join("model.safetensors").exists());
-        assert!(fs::read_dir(home.path()).unwrap().all(|entry| {
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".partial")
-        }));
-    }
-
-    #[tokio::test]
     async fn basalt_pulls_only_the_pack_and_checks_it_on_cache_hits() {
         use crate::{engines::basalt, history::History};
         let home = tempfile::tempdir().unwrap();
@@ -1187,16 +1148,16 @@ mod tests {
         let wanted = format!("/{}/resolve/{}/{name}", source.id, source.revision);
         let attempts = Arc::new(AtomicUsize::new(0));
         let count = attempts.clone();
+        let revision = source.revision.clone();
         let app = Router::new().fallback(move |request: Request| {
             assert_eq!(request.uri().path(), wanted);
-            let attempt = count.fetch_add(1, Ordering::SeqCst);
-            async move {
-                if attempt == 0 {
-                    b"invalid pack".to_vec()
-                } else {
-                    basalt::fixture()
-                }
-            }
+            let bytes = if count.load(Ordering::SeqCst) == 0 {
+                b"invalid pack".to_vec()
+            } else {
+                basalt::fixture()
+            };
+            let response = weight_response(&request, &revision, bytes, &count);
+            async move { response }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1254,8 +1215,9 @@ mod tests {
             format!("{base}/other.gguf"),
         ];
         let bytes = crate::gguf::fixture();
+        let revision = source.revision.clone();
         let app = Router::new().fallback(move |request: Request| {
-            let index = count.fetch_add(1, Ordering::SeqCst);
+            let index = count.load(Ordering::SeqCst);
             assert_eq!(request.uri().path(), expected[index]);
             assert_eq!(request.headers()["authorization"], "Bearer fixture-token");
             let bytes = if index == 0 {
@@ -1263,7 +1225,8 @@ mod tests {
             } else {
                 bytes.clone()
             };
-            async move { bytes }
+            let response = weight_response(&request, &revision, bytes, &count);
+            async move { response }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1360,8 +1323,9 @@ mod tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let count = requests.clone();
         let base = format!("/{}/resolve/{}/UD-Q4_K_M", source.id, source.revision);
+        let revision = source.revision.clone();
         let app = Router::new().fallback(move |request: Request| {
-            let i = count.fetch_add(1, Ordering::SeqCst);
+            let i = count.load(Ordering::SeqCst);
             let (file, position, shard) = match i {
                 0 => (first, (1, 2), 0),
                 1 => (second, (2, 2), 0), // server returned shard 1 twice
@@ -1373,7 +1337,9 @@ mod tests {
                 panic!("Missing GGUF download progress");
             };
             assert_eq!(transfer.position, Some(position));
-            async move { gguf::shard_fixture(shard, 2, 2) }
+            let bytes = gguf::shard_fixture(shard, 2, 2);
+            let response = weight_response(&request, &revision, bytes, &count);
+            async move { response }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1460,6 +1426,7 @@ mod tests {
                 .map(|n| serde_json::json!({"rfilename":n}))
                 .collect();
             let flag = flag.clone();
+            let revision = source.revision.clone();
             app = app
                 .route(
                     &format!("/api/models/{}/revision/{}", source.id, source.revision),
@@ -1479,7 +1446,8 @@ mod tests {
                         } else {
                             "weights".into_response()
                         }
-                    }),
+                    })
+                    .head(move || async move { weight_headers(&revision, b"weights") }),
                 );
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
