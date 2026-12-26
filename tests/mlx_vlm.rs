@@ -16,7 +16,8 @@ use std::{os::unix::fs::PermissionsExt, time::Duration};
 async fn macos_qwen4_mlx() -> Result<()> {
     let cook = Cook::new()?;
     let home = cook.home.path();
-    let recipe: toml::Value = toml::from_str(include_str!("../cookbooks/models/qwen4-mlx.toml"))?;
+    let recipe: toml::Value =
+        toml::from_str(include_str!("../cookbooks/models/qwen4/qwen4-mlx.toml"))?;
     let snapshot = weights::seed(home, &recipe["model"])?;
     let name = "qwen4-mlx";
     cook.check(&["pull", name]).await?;

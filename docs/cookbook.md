@@ -23,22 +23,34 @@ cookbooks/
 │   ├── mlx-vlm.toml
 │   ├── splash.toml
 │   └── vllm-metal.toml
-├── examples/
-│   └── qwen4-unsloth.toml
 └── models/
-    ├── lfm3.toml
-    ├── qwen3.toml
-    ├── qwen4-basalt.toml
-    ├── qwen4-mlx.toml
-    └── qwen4.toml
+    ├── lfm3/
+    │   └── lfm3.toml
+    ├── qwen3/
+    │   └── qwen3.toml
+    └── qwen4/
+        ├── qwen4-basalt.toml
+        ├── qwen4-mlx.toml
+        ├── qwen4-splash.toml
+        └── qwen4-unsloth.toml
 ```
 
-The [Qwen3 recipe](../cookbooks/models/qwen3.toml) extends
+The directory gives the model ID. The filename without `.toml` gives the
+recipe ID. It must equal the model ID or start with that ID followed by a
+hyphen and a variant name. Each recipe ID must be unique across groups.
+The Hugging Face repository stays in `model.id`.
+
+`cook up qwen4` defaults to `qwen4-splash`. You can also request that
+recipe explicitly with `cook up qwen4-splash`. Use the name you started
+for API requests and `cook down`. The [Unsloth recipe](cookbook-fields.md#llamacpp-settings)
+is an opt-in example in the same group.
+
+The [Qwen3 recipe](../cookbooks/models/qwen3/qwen3.toml) extends
 [`llama.cpp.toml`](../cookbooks/engines/llama.cpp.toml). Its `model.file`
 selects the Q8_0 version of [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF).
 See [llama.cpp settings](cookbook-fields.md#llamacpp-settings) for a minimal recipe.
 
-The [Qwen4 recipe](../cookbooks/models/qwen4.toml) extends
+The [Qwen4 recipe](../cookbooks/models/qwen4/qwen4-splash.toml) extends
 [`splash.toml`](../cookbooks/engines/splash.toml). The parent pins the
 reviewed [Splash release](https://github.com/incoai/splash/releases/tag/1.8.2)
 and its SHA-256 hash. The recipe selects that version and declares the
@@ -46,12 +58,12 @@ and its SHA-256 hash. The recipe selects that version and declares the
 [DFlash2 draft](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) and
 [serving context](cookbook-fields.md#splash-settings).
 
-The [`qwen4-mlx` recipe](../cookbooks/models/qwen4-mlx.toml) extends
+The [`qwen4-mlx` recipe](../cookbooks/models/qwen4/qwen4-mlx.toml) extends
 [`mlx-vlm.toml`](../cookbooks/engines/mlx-vlm.toml). It shares the main
 Qwen4 snapshot with Splash. It runs without a draft and supports
 [text chat and streaming](cookbook-fields.md#mlx-vlm-settings).
 
-The experimental [Qwen4 Blackwell recipe](../cookbooks/models/qwen4-basalt.toml)
+The experimental [Qwen4 Blackwell recipe](../cookbooks/models/qwen4/qwen4-basalt.toml)
 extends [`basalt.toml`](../cookbooks/engines/basalt.toml). Use
 `cook up qwen4-basalt` on a [supported Linux system](cookbook-fields.md#basalt-settings).
 
@@ -97,28 +109,31 @@ update; incompatible installations fail rather than falling back silently.
 Cook uses the same layout under `COOK_HOME`, which defaults to
 `~/Library/Application Support/Cook`.
 
-- `cookbooks/models/<model>.toml` supplies a complete model recipe.
+- `cookbooks/models/<model>/<recipe>.toml` supplies a complete model recipe.
 - `cookbooks/engines/vllm-metal.toml` supplies shared engine defaults.
 
 Cook looks up each file independently. If a file is missing from its new
 directory, Cook checks the old `COOK_HOME/cookbook/` directory, then uses
-the bundled file if available. Cook bundles `lfm3`, `qwen3`, `qwen4`, `qwen4-mlx` and `qwen4-basalt`.
+the bundled file if available. Cook bundles `lfm3`, `qwen3`, `qwen4-splash`,
+`qwen4-mlx` and `qwen4-basalt`. A local `qwen4/qwen4.toml` takes precedence
+for the short name. Otherwise both `qwen4` and `qwen4-splash` pick up a
+local `qwen4/qwen4-splash.toml` override.
 
 To create your first local override, run these commands from the repository root.
 
 ```sh
 models="${COOK_HOME:-$HOME/Library/Application Support/Cook}/cookbooks/models"
-mkdir -p "$models"
-cp -n cookbooks/models/lfm3.toml "$models/"
+mkdir -p "$models/lfm3"
+cp -n cookbooks/models/lfm3/lfm3.toml "$models/lfm3/"
 ```
 
 Edit the runtime versions or server settings in the local file.
 Then restart the model.
 
-To keep a second configuration, save a complete LFM3 recipe as `small.toml`
-in the same directory. Run `cook up small` to load it alongside `lfm3`
-if memory allows. Use `small` as the API model name and look for
-`small.log` in the Cook home. The catalog keeps a separate entry for each
+To keep a second configuration, save a complete LFM3 recipe as `lfm3-small.toml`
+in the same directory. Run `cook up lfm3-small` to load it alongside `lfm3`
+if memory allows. Use `lfm3-small` as the API model name and look for
+`lfm3-small.log` in the Cook home. The catalog keeps a separate entry for each
 name, even when two recipes share the same weights and runtime.
 
 Names start with a lowercase ASCII letter or digit and can contain up to 128

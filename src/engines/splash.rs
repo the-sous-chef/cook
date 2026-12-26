@@ -260,13 +260,13 @@ mod tests {
     fn recipes_can_only_select_reviewed_runtime_and_valid_sources() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let models = home.join("cookbooks/models");
+        let models = home.join("cookbooks/models/small");
         let engines = home.join("cookbooks/engines");
         security::private_dir(&models).unwrap();
         security::private_dir(&engines).unwrap();
         let name = "small".parse().unwrap();
         let recipe = models.join("small.toml");
-        let good = include_str!("../../cookbooks/models/qwen4.toml");
+        let good = include_str!("../../cookbooks/models/qwen4/qwen4-splash.toml");
         for invalid in [
             good.replace("1.8.2", "latest"),
             good.replace("32768", "0"),

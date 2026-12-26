@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn server_defaults_and_overrides_have_the_same_runtime() {
         let child: toml::Table =
-            toml::from_str(include_str!("../../../cookbooks/models/lfm3.toml")).unwrap();
+            toml::from_str(include_str!("../../../cookbooks/models/lfm3/lfm3.toml")).unwrap();
         let runtime = child["runtime"].as_table().unwrap().clone();
         let server = child["server"].as_table().unwrap().clone();
         let bundled = VllmMetal::resolve(None, runtime.clone(), server.clone()).unwrap();

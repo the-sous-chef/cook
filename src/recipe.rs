@@ -8,18 +8,24 @@ use crate::{
     security,
 };
 
-const LFM3: &str = include_str!("../cookbooks/models/lfm3.toml");
+const LFM3: &str = include_str!("../cookbooks/models/lfm3/lfm3.toml");
 const BUNDLED: &[(&str, &str)] = &[
     (ModelName::LFM3, LFM3),
-    ("qwen3", include_str!("../cookbooks/models/qwen3.toml")),
-    ("qwen4", include_str!("../cookbooks/models/qwen4.toml")),
+    (
+        "qwen3",
+        include_str!("../cookbooks/models/qwen3/qwen3.toml"),
+    ),
+    (
+        "qwen4-splash",
+        include_str!("../cookbooks/models/qwen4/qwen4-splash.toml"),
+    ),
     (
         "qwen4-mlx",
-        include_str!("../cookbooks/models/qwen4-mlx.toml"),
+        include_str!("../cookbooks/models/qwen4/qwen4-mlx.toml"),
     ),
     (
         "qwen4-basalt",
-        include_str!("../cookbooks/models/qwen4-basalt.toml"),
+        include_str!("../cookbooks/models/qwen4/qwen4-basalt.toml"),
     ),
 ];
 const MODEL_DIR: &str = "cookbooks/models";
@@ -251,39 +257,85 @@ pub(crate) fn local_override(
     Ok(None)
 }
 
+// A group may itself contain hyphens. Match at a separator, never by a
+// partial prefix such as "qwen4" in "qwen40".
+fn in_group(group: &str, recipe: &str) -> bool {
+    recipe == group
+        || recipe
+            .strip_prefix(group)
+            .and_then(|suffix| suffix.strip_prefix('-'))
+            .is_some_and(|variant| !variant.is_empty())
+}
+
+fn local_recipes(home: &Path) -> Result<Vec<(String, String)>> {
+    let root = home.join(MODEL_DIR);
+    let mut recipes = Vec::new();
+    if security::open_dir(&root)?.is_none() {
+        return Ok(recipes);
+    }
+    for entry in std::fs::read_dir(&root)? {
+        let entry = entry?;
+        let Ok(group) = entry.file_name().into_string() else {
+            continue;
+        };
+        if group.parse::<ModelName>().is_err() || entry.file_type()?.is_file() {
+            continue;
+        }
+        if security::open_dir(&entry.path())?.is_none() {
+            continue;
+        }
+        for file in std::fs::read_dir(entry.path())? {
+            let file = file?;
+            if let Some(id) = file
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".toml"))
+                && id.parse::<ModelName>().is_ok()
+                && in_group(&group, id)
+            {
+                recipes.push((group.clone(), id.to_owned()));
+            }
+        }
+    }
+    Ok(recipes)
+}
+
 impl Recipe {
     pub fn load(home: &Path, name: &ModelName) -> Result<Self> {
-        let filename = format!("{name}.toml");
-        let bundled = BUNDLED.iter().find(|(stem, _)| *stem == name.as_str());
-        let contents = match local_override(home, MODEL_DIR, &filename)? {
+        let local = local_recipes(home)?;
+        // Keep the requested name for the API, history and worker lifecycle.
+        let id = match name.as_str() {
+            "qwen4" if !local.iter().any(|(_, id)| id == "qwen4") => "qwen4-splash",
+            id => id,
+        };
+        let filename = format!("{id}.toml");
+        let mut groups = local.iter().filter(|(_, recipe)| recipe == id);
+        let group = groups.next().map_or(id, |(group, _)| group.as_str());
+        ensure!(
+            groups.next().is_none(),
+            "Multiple model directories contain {filename}"
+        );
+        let directory = format!("{MODEL_DIR}/{group}");
+        let bundled = BUNDLED.iter().find(|(stem, _)| *stem == id);
+        let contents = match local_override(home, &directory, &filename)? {
             Some(contents) => contents,
             None if let Some((_, contents)) = bundled => (*contents).into(),
             None => {
-                let dir = home.join(MODEL_DIR);
-                let mut names: Vec<_> = BUNDLED
+                let names = BUNDLED
                     .iter()
-                    .map(|(name, _)| ModelName((*name).into()))
-                    .collect();
-                if let Ok(files) = std::fs::read_dir(&dir) {
-                    for file in files.flatten() {
-                        if let Some(stem) = file
-                            .file_name()
-                            .to_str()
-                            .and_then(|s| s.strip_suffix(".toml"))
-                            && let Ok(candidate) = stem.parse::<ModelName>()
-                        {
-                            names.push(candidate);
-                        }
-                    }
-                }
-                let hint = name
-                    .suggestion(names.iter().map(ModelName::as_str))
-                    .unwrap_or_else(|| format!("Expected {}", dir.join(filename).display()));
+                    .map(|(id, _)| *id)
+                    .chain(["qwen4"])
+                    .chain(local.iter().map(|(_, id)| id.as_str()));
+                let hint = name.suggestion(names).unwrap_or_else(|| {
+                    let group = id.split_once('-').map_or(id, |(prefix, _)| prefix);
+                    let path = home.join(MODEL_DIR).join(group).join(filename);
+                    format!("Expected {}", path.display())
+                });
                 bail!("no recipe for \"{name}\". {hint}");
             }
         };
         let child: ModelRecipe =
-            toml::from_str(&contents).with_context(|| format!("Invalid {name}.toml"))?;
+            toml::from_str(&contents).with_context(|| format!("Invalid {filename}"))?;
 
         child.model.source.validate()?;
         child.model.metadata.validate()?;
@@ -492,7 +544,7 @@ mod tests {
         let load = || Recipe::load(root, &name);
         assert_eq!(load().unwrap().engine.startup_timeout().as_secs(), 120);
 
-        let models = root.join(MODEL_DIR);
+        let models = root.join(MODEL_DIR).join("small");
         security::private_dir(&models).unwrap();
         let path = models.join("small.toml");
         security::write(
@@ -522,7 +574,85 @@ mod tests {
         security::write(&root.join(MODEL_DIR).join(ENGINE_FILE), "invalid engine").unwrap();
         Recipe::load(root, &ModelName::lfm3()).unwrap();
         let err = Recipe::load(root, &"small".parse().unwrap()).err().unwrap();
-        assert!(err.to_string().contains("cookbooks/models/small.toml"));
+        assert!(
+            err.to_string()
+                .contains("cookbooks/models/small/small.toml")
+        );
+    }
+
+    #[test]
+    fn catalog_groups_match_recipe_ids_and_explicit_bundles() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(MODEL_DIR);
+        let mut seen = std::collections::BTreeSet::new();
+        for group in std::fs::read_dir(root).unwrap() {
+            let group = group.unwrap();
+            if !group.file_type().unwrap().is_dir() {
+                assert!(group.path().extension().is_none_or(|ext| ext != "toml"));
+                continue;
+            }
+            let model = group.file_name().into_string().unwrap();
+            model.parse::<ModelName>().unwrap();
+            for file in std::fs::read_dir(group.path()).unwrap() {
+                let path = file.unwrap().path();
+                if path.extension().is_none_or(|ext| ext != "toml") {
+                    continue;
+                }
+                let id = path.file_stem().unwrap().to_str().unwrap();
+                id.parse::<ModelName>().unwrap();
+                assert!(in_group(&model, id), "{}", path.display());
+                assert!(seen.insert(id.to_owned()), "duplicate recipe {id}");
+                let bundled = BUNDLED.iter().find(|(name, _)| *name == id);
+                if id == "qwen4-unsloth" {
+                    assert!(bundled.is_none());
+                } else {
+                    assert_eq!(bundled.unwrap().1, std::fs::read_to_string(path).unwrap());
+                }
+            }
+        }
+        assert!(seen.contains("qwen4-unsloth"));
+        assert_eq!(seen.len(), BUNDLED.len() + 1);
+    }
+
+    #[test]
+    fn qwen4_defaults_to_splash_and_uses_its_grouped_override() {
+        let home = tempfile::tempdir().unwrap();
+        let load = |id: &str| Recipe::load(home.path(), &id.parse().unwrap());
+        let default = load("qwen4").unwrap();
+        let splash = load("qwen4-splash").unwrap();
+        assert_eq!(default.name.as_str(), "qwen4");
+        assert_eq!(default.engine.name(), "splash");
+        assert_eq!(default.model.source, splash.model.source);
+        assert_eq!(default.draft, splash.draft);
+        let missing = load("qwen4-unsloth").err().unwrap();
+        assert!(missing.to_string().contains("qwen4/qwen4-unsloth.toml"));
+        let group = home.path().join(MODEL_DIR).join("qwen4");
+        security::private_dir(&group).unwrap();
+        security::write(&group.join("qwen4-splash.toml"), "broken").unwrap();
+        assert!(load("qwen4").is_err());
+        assert!(load("qwen4-splash").is_err());
+        assert!(load("qwen4-mlx").is_ok());
+    }
+
+    #[test]
+    fn local_variants_require_a_unique_group_and_a_complete_prefix() {
+        let home = tempfile::tempdir().unwrap();
+        let load = |id: &str| Recipe::load(home.path(), &id.parse().unwrap());
+        let root = home.path().join(MODEL_DIR);
+        let group = root.join("custom-model");
+        security::private_dir(&group).unwrap();
+        security::write(&group.join("custom-model-fast.toml"), LFM3).unwrap();
+        security::write(&group.join("custom-modelx.toml"), LFM3).unwrap();
+        assert!(load("custom-model-fast").is_ok());
+        assert!(load("custom-modelx").is_err());
+        let err = load("custom-model-fats").err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("Did you mean \"custom-model-fast\"?")
+        );
+        security::private_dir(&root.join("custom")).unwrap();
+        security::write(&root.join("custom/custom-model-fast.toml"), LFM3).unwrap();
+        let err = load("custom-model-fast").err().unwrap();
+        assert!(err.to_string().contains("Multiple model directories"));
     }
 
     #[test]
@@ -532,6 +662,7 @@ mod tests {
             ("lfm3", "4bit"),
             ("qwen3", "Q8_0"),
             ("qwen4", "4bit"),
+            ("qwen4-splash", "4bit"),
             ("qwen4-mlx", "4bit"),
             ("qwen4-basalt", "NVFP4"),
         ] {
@@ -547,8 +678,8 @@ mod tests {
     fn cookbook_metadata_is_optional_and_does_not_change_installation_or_launch() {
         let home = tempfile::tempdir().unwrap();
         let baseline = Recipe::load(home.path(), &crate::ModelName::lfm3()).unwrap();
-        security::private_dir(&home.path().join("cookbooks/models")).unwrap();
-        let path = home.path().join("cookbooks/models/lfm3.toml");
+        security::private_dir(&home.path().join("cookbooks/models/lfm3")).unwrap();
+        let path = home.path().join("cookbooks/models/lfm3/lfm3.toml");
         let mut cookbook: toml::Value = toml::from_str(LFM3).unwrap();
         cookbook["model"]["metadata"]["display-name"] = "Locally named model".into();
         cookbook["model"]["metadata"]
@@ -582,8 +713,8 @@ mod tests {
     #[test]
     fn malformed_metadata_and_execution_settings_are_rejected() {
         let home = tempfile::tempdir().unwrap();
-        security::private_dir(&home.path().join("cookbooks/models")).unwrap();
-        let path = home.path().join("cookbooks/models/lfm3.toml");
+        security::private_dir(&home.path().join("cookbooks/models/lfm3")).unwrap();
+        let path = home.path().join("cookbooks/models/lfm3/lfm3.toml");
         let baseline: toml::Value = toml::from_str(LFM3).unwrap();
         let mut cases = Vec::new();
         for (field, value) in [

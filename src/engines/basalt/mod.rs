@@ -263,7 +263,7 @@ mod tests {
     use crate::recipe::{ModelName, Recipe};
     use std::ffi::OsStr;
 
-    const RECIPE: &str = include_str!("../../../cookbooks/models/qwen4-basalt.toml");
+    const RECIPE: &str = include_str!("../../../cookbooks/models/qwen4/qwen4-basalt.toml");
 
     #[test]
     fn blackwell_must_match_the_release_and_driver() {
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn rejects_unsafe_or_mismatched_basalt_recipes() {
         let home = tempfile::tempdir().unwrap();
-        let path = home.path().join("cookbooks/models/test.toml");
+        let path = home.path().join("cookbooks/models/test/test.toml");
         security::private_dir(path.parent().unwrap()).unwrap();
         let name = "test".parse().unwrap();
         let load = || Recipe::load(home.path(), &name);
@@ -372,7 +372,7 @@ mod tests {
             RECIPE.replace("8192", "1048577"),
             format!("{RECIPE}\nport=8000"),
             format!("{RECIPE}\n[draft]\nid='x/y'\nrevision='{}'", "0".repeat(40)),
-            include_str!("../../../cookbooks/models/qwen3.toml")
+            include_str!("../../../cookbooks/models/qwen3/qwen3.toml")
                 .replace("Qwen3-0.6B-Q8_0.gguf", file),
         ] {
             security::write(&path, &bad).unwrap();

@@ -778,12 +778,12 @@ mod tests {
 
     pub(super) fn recipe(home: &Path) -> Recipe {
         let mut value: toml::Value =
-            toml::from_str(include_str!("../cookbooks/models/lfm3.toml")).unwrap();
+            toml::from_str(include_str!("../cookbooks/models/lfm3/lfm3.toml")).unwrap();
         value["model"]["id"] = "cook-tests/download-model".into();
         value["model"]["revision"] = "d".repeat(40).into();
-        security::private_dir(&home.join("cookbooks/models")).unwrap();
+        security::private_dir(&home.join("cookbooks/models/lfm3")).unwrap();
         security::write(
-            &home.join("cookbooks/models/lfm3.toml"),
+            &home.join("cookbooks/models/lfm3/lfm3.toml"),
             &toml::to_string(&value).unwrap(),
         )
         .unwrap();
@@ -1199,10 +1199,10 @@ mod tests {
         let first = Recipe::load(root, &"qwen3".parse().unwrap()).unwrap();
         let source = &first.model.source;
         let filename = source.file.as_deref().unwrap();
-        let models = root.join("cookbooks/models");
+        let models = root.join("cookbooks/models/other");
         security::private_dir(&models).unwrap();
         let variant =
-            include_str!("../cookbooks/models/qwen3.toml").replace(filename, "other.gguf");
+            include_str!("../cookbooks/models/qwen3/qwen3.toml").replace(filename, "other.gguf");
         security::write(&models.join("other.toml"), &variant).unwrap();
         let mut other = Recipe::load(root, &"other".parse().unwrap()).unwrap();
         other.model.metadata.parameter_size = None;
@@ -1301,11 +1301,11 @@ mod tests {
         use crate::history::History;
         let home = tempfile::tempdir().unwrap();
         let root = home.path();
-        let models = root.join("cookbooks/models");
+        let models = root.join("cookbooks/models/qwen4");
         security::private_dir(&models).unwrap();
         security::write(
             &models.join("qwen4-unsloth.toml"),
-            include_str!("../cookbooks/examples/qwen4-unsloth.toml"),
+            include_str!("../cookbooks/models/qwen4/qwen4-unsloth.toml"),
         )
         .unwrap();
         let recipe = Recipe::load(root, &"qwen4-unsloth".parse().unwrap()).unwrap();

@@ -7,15 +7,15 @@ Each model pairs a recipe with an engine definition.
 
 | File | Purpose |
 | --- | --- |
-| [`cookbooks/models/lfm3.toml`](../cookbooks/models/lfm3.toml) | The model recipe selects the model and the software versions. It also sets limits for the server. |
+| [`cookbooks/models/lfm3/lfm3.toml`](../cookbooks/models/lfm3/lfm3.toml) | The model recipe selects the model and the software versions. It also sets limits for the server. |
 | [`cookbooks/engines/vllm-metal.toml`](../cookbooks/engines/vllm-metal.toml) | The parent file defines the engine, the platform, and the package sources. It can also set server defaults. |
-| [`cookbooks/models/qwen3.toml`](../cookbooks/models/qwen3.toml) | The recipe selects a single GGUF file, llama.cpp build, and context. |
+| [`cookbooks/models/qwen3/qwen3.toml`](../cookbooks/models/qwen3/qwen3.toml) | The recipe selects a single GGUF file, llama.cpp build, and context. |
 | [`cookbooks/engines/llama.cpp.toml`](../cookbooks/engines/llama.cpp.toml) | The parent pins the Apple Silicon release of llama.cpp and its checksum. |
-| [`cookbooks/models/qwen4.toml`](../cookbooks/models/qwen4.toml) | The recipe selects the target, draft, Splash version, and context. |
+| [`cookbooks/models/qwen4/qwen4-splash.toml`](../cookbooks/models/qwen4/qwen4-splash.toml) | The recipe selects the target, draft, Splash version, and context. |
 | [`cookbooks/engines/splash.toml`](../cookbooks/engines/splash.toml) | The parent fixes the platform and the reviewed release archive. |
-| [`cookbooks/models/qwen4-mlx.toml`](../cookbooks/models/qwen4-mlx.toml) | The text chat recipe selects a single Qwen4 snapshot and a context limit. |
+| [`cookbooks/models/qwen4/qwen4-mlx.toml`](../cookbooks/models/qwen4/qwen4-mlx.toml) | The text chat recipe selects a single Qwen4 snapshot and a context limit. |
 | [`cookbooks/engines/mlx-vlm.toml`](../cookbooks/engines/mlx-vlm.toml) | The parent pins the MLX-VLM wheel, checksum and Python dependencies. |
-| [`cookbooks/models/qwen4-basalt.toml`](../cookbooks/models/qwen4-basalt.toml) | The Linux recipe selects the Qwen4 NVFP4 pack, context and cache precision. |
+| [`cookbooks/models/qwen4/qwen4-basalt.toml`](../cookbooks/models/qwen4/qwen4-basalt.toml) | The Linux recipe selects the Qwen4 NVFP4 pack, context and cache precision. |
 | [`cookbooks/engines/basalt.toml`](../cookbooks/engines/basalt.toml) | The parent pins the Linux x86-64 and Arm64 releases and checksums. |
 
 In TOML, a heading such as `[server]` starts a section. Each field has a name
@@ -48,7 +48,7 @@ Cook reads [local overrides](cookbook.md#local-overrides) from
 `COOK_HOME/cookbooks/`. The default location is
 `~/Library/Application Support/Cook/cookbooks/`.
 
-- A local `models/lfm3.toml` replaces the entire model recipe. A file with only a
+- A local `models/lfm3/lfm3.toml` replaces the entire model recipe. A file with only a
   `[server]` section is incomplete.
 - A local `engines/vllm-metal.toml` can change only `[tool.cook.server]`. All
   [other sections](#protected-parent-fields) must match the parent file that
@@ -75,15 +75,17 @@ and [Basalt](#basalt-settings) also require `file`.
 | `revision` | The exact version of the files in that repository. | A commit ID with 40 hexadecimal characters. Cook rejects branch names such as `"main"`. |
 
 The recipe filename sets the [local name](cookbook.md#local-overrides).
-For example, `cook up small` reads `small.toml` and serves the checkpoint
-as `small`.
+Store each recipe under its model ID. The filename must equal that ID
+or add a hyphen and a variant. For example, `cook up small` reads
+`models/small/small.toml` and `cook up qwen4-mlx` reads
+`models/qwen4/qwen4-mlx.toml`.
 
 ## llama.cpp settings
 
 Use a GGUF v3 text model with an embedded tokenizer and chat template.
 To try the bundled recipe, run `cook up qwen3 "Say hello" --thinking false`.
 To use another model, save a recipe such as this one in
-`COOK_HOME/cookbooks/models/small.toml` and change `id`, `revision`, and
+`COOK_HOME/cookbooks/models/small/small.toml` and change `id`, `revision`, and
 `file` together. Update the quantization label to match the selected weights
 or omit it if unknown. Run `cook up small` to load it.
 
@@ -116,7 +118,7 @@ For a split GGUF, select the first shard, ending in `-00001-of-NNNNN.gguf`.
 Cook fetches the numbered files from the same directory and revision.
 It supports 2 to 128 shards. llama.cpp opens them together without a merge.
 
-The [Unsloth Qwen4 example](../cookbooks/examples/qwen4-unsloth.toml)
+The [Unsloth Qwen4 example](../cookbooks/models/qwen4/qwen4-unsloth.toml)
 selects both [UD-Q4_K_M shards](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M)
 with one field in `[model]`.
 
@@ -124,7 +126,7 @@ with one field in `[model]`.
 file = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
 ```
 
-To try it, save the example in `COOK_HOME/cookbooks/models/qwen4-unsloth.toml`.
+To try it, save the example in `COOK_HOME/cookbooks/models/qwen4/qwen4-unsloth.toml`.
 `cook pull qwen4-unsloth` downloads about 35.18 GB. Inference with this
 recipe is unverified. The bundled `qwen4` recipe still uses Splash.
 
@@ -134,7 +136,7 @@ projectors. Local engine definitions must match the bundled parent.
 
 ## Basalt settings
 
-The experimental [`qwen4-basalt` recipe](../cookbooks/models/qwen4-basalt.toml)
+The experimental [`qwen4-basalt` recipe](../cookbooks/models/qwen4/qwen4-basalt.toml)
 serves text on GPU 0. Cook selects one of two [Linux builds](https://github.com/jesdga95/basalt/blob/v0.10.0/docs/platforms.md).
 
 | CPU | GPU compute capability | Example |
@@ -160,7 +162,7 @@ is four hours.
 
 ## MLX-VLM settings
 
-The [`qwen4-mlx` recipe](../cookbooks/models/qwen4-mlx.toml) runs on
+The [`qwen4-mlx` recipe](../cookbooks/models/qwen4/qwen4-mlx.toml) runs on
 Apple Silicon with macOS 15 or later and `uv`. A local engine definition
 must match the [bundled parent](../cookbooks/engines/mlx-vlm.toml).
 
@@ -229,7 +231,7 @@ recipe. The LFM3 chat template enables thinking by default.
 
 ### Change a server setting
 
-1. If you have no local recipe, copy [`lfm3.toml`](../cookbooks/models/lfm3.toml) to `COOK_HOME/cookbooks/models/`.
+1. If you have no local recipe, copy [`lfm3.toml`](../cookbooks/models/lfm3/lfm3.toml) to `COOK_HOME/cookbooks/models/lfm3/`.
 2. Open the local `lfm3.toml` file.
 3. In `[server]`, change `max-model-len = 8192` to `max-model-len = 4096`.
 4. Save the file.

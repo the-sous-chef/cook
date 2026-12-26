@@ -80,10 +80,11 @@ async fn gateway(cook: &Cook, pid: i32) -> Result<()> {
 async fn macos_splash_and_lfm3() -> Result<()> {
     let cook = Cook::new()?;
     let home = cook.home.path();
-    let recipe: toml::Value = toml::from_str(include_str!("../cookbooks/models/qwen4.toml"))?;
+    let recipe: toml::Value =
+        toml::from_str(include_str!("../cookbooks/models/qwen4/qwen4-splash.toml"))?;
     let main = weights::seed(home, &recipe["model"])?;
     let draft = weights::seed(home, &recipe["draft"])?;
-    let lfm: toml::Value = toml::from_str(include_str!("../cookbooks/models/lfm3.toml"))?;
+    let lfm: toml::Value = toml::from_str(include_str!("../cookbooks/models/lfm3/lfm3.toml"))?;
     weights::seed(home, &lfm["model"])?;
     cook.check(&["pull", "qwen4"]).await?;
     assert!(!home.join("runtimes").exists());

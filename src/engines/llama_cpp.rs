@@ -186,12 +186,12 @@ mod tests {
     use crate::recipe::{ModelName, Recipe};
     use std::ffi::OsStr;
 
-    const RECIPE: &str = include_str!("../../cookbooks/models/qwen3.toml");
+    const RECIPE: &str = include_str!("../../cookbooks/models/qwen3/qwen3.toml");
 
     #[test]
     fn requires_a_reviewed_runtime_and_safe_gguf_selection() {
         let home = tempfile::tempdir().unwrap();
-        let models = home.path().join("cookbooks/models");
+        let models = home.path().join("cookbooks/models/small");
         let engines = home.path().join("cookbooks/engines");
         security::private_dir(&models).unwrap();
         security::private_dir(&engines).unwrap();
@@ -244,7 +244,7 @@ mod tests {
                 "{RECIPE}\n[draft]\nid = 'org/draft'\nrevision = '{}'",
                 "b".repeat(40)
             ),
-            include_str!("../../cookbooks/models/lfm3.toml")
+            include_str!("../../cookbooks/models/lfm3/lfm3.toml")
                 .replace("[model]", "[model]\nfile = 'model.gguf'"),
         ] {
             security::write(&path, &invalid).unwrap();
@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn server_uses_a_local_file_and_a_single_authenticated_socket() {
         let home = tempfile::tempdir().unwrap();
-        let models = home.path().join("cookbooks/models");
+        let models = home.path().join("cookbooks/models/split");
         security::private_dir(&models).unwrap();
         security::write(
             &models.join("split.toml"),

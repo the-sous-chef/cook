@@ -171,13 +171,13 @@ mod tests {
     };
     use std::ffi::OsStr;
 
-    const RECIPE: &str = include_str!("../../../cookbooks/models/qwen4-mlx.toml");
+    const RECIPE: &str = include_str!("../../../cookbooks/models/qwen4/qwen4-mlx.toml");
 
     #[test]
     fn accepts_only_the_reviewed_runtime_and_a_single_snapshot() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let home = temp.path();
-        let models = home.join("cookbooks/models");
+        let models = home.join("cookbooks/models/custom");
         let engines = home.join("cookbooks/engines");
         security::private_dir(&models)?;
         security::private_dir(&engines)?;
