@@ -2148,6 +2148,30 @@ async fn rm_uses_the_saved_revision_without_starting_cook() {
 }
 
 #[tokio::test]
+async fn catalog_probes_are_quiet_but_incomplete_control_requests_are_logged() {
+    let fixture = Fixture::empty().await;
+    let home = fixture.home.path();
+    for _ in 0..4 {
+        assert!(fixture.catalog().await.is_empty());
+    }
+
+    // Unlike a catalog probe, a client that starts a frame must finish it.
+    let mut stream = tokio::net::UnixStream::connect(home.join("control.sock"))
+        .await
+        .unwrap();
+    stream.write_all(b"{").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let log = || fs::read_to_string(home.join("controller.log")).unwrap();
+    wait_for(|| log().contains("Incomplete or oversized control request")).await;
+    let raw = log();
+    assert_eq!(raw.matches("Control request:").count(), 1, "{raw}");
+    let events = fs::read_to_string(home.join("logs/controller.jsonl")).unwrap();
+    let event: serde_json::Value = serde_json::from_str(&events).unwrap();
+    assert_eq!(event["code"], "control_request_failed");
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() {
     let home = tempfile::Builder::new()
         .prefix("cook-list-test-")

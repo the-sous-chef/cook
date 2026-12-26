@@ -204,8 +204,14 @@ async fn handle(
     state: Arc<State>,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    let peer = match stream.peer_cred() {
+        Ok(peer) => peer,
+        // `cook models` can close its socket probe before macOS returns peer credentials.
+        Err(error) if error.kind() == ErrorKind::NotConnected => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
     anyhow::ensure!(
-        stream.peer_cred()?.uid() == unsafe { libc::geteuid() },
+        peer.uid() == unsafe { libc::geteuid() },
         "Control client belongs to another user"
     );
     let (read, mut write) = stream.into_split();
