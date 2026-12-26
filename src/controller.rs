@@ -239,6 +239,7 @@ async fn handle(
                 model: ModelName::lfm3(),
                 action,
                 recipe_version: None,
+                bundle: None,
                 progress: false,
                 hf_token: None,
             })
@@ -283,16 +284,36 @@ async fn handle(
             model,
             action,
             recipe_version,
+            bundle,
             progress,
             hf_token,
         }) => {
             let run = !matches!(action, ModelAction::Pull);
+            let prepare = async {
+                let recipe = Recipe::selected(&config.home, &model, bundle.as_deref())?;
+                if let Some(expected) = recipe_version {
+                    anyhow::ensure!(
+                        recipe.version == expected,
+                        "Recipe version mismatch for {model}. Requested {expected}, controller found {}",
+                        recipe.version
+                    );
+                }
+                work(
+                    config,
+                    &state,
+                    recipe,
+                    run,
+                    hf_token,
+                    progress.then_some(&mut write),
+                )
+                .await
+            };
             // Each socket carries one request. Watch for EOF independently of
             // progress writes, including quiet pulls and stalled downloads.
             tokio::select! {
                 biased;
                 _ = read.fill_buf(), if !run => return Ok(()),
-                result = work(config, &state, model, recipe_version, run, hf_token, progress.then_some(&mut write)) => result,
+                result = prepare => result,
             }
         }
         Ok(Request::Remove { model }) => remove(&state, &model).await,
@@ -322,12 +343,12 @@ async fn handle(
 async fn work(
     config: Config,
     state: &State,
-    model: ModelName,
-    recipe_version: Option<String>,
+    recipe: Recipe,
     run: bool,
     hf_token: Option<String>,
     mut display: Option<&mut tokio::net::unix::OwnedWriteHalf>,
 ) -> Result<String> {
+    let model = recipe.name.clone();
     let (mut phase, started, reused, _puller) = {
         let mut jobs = state.jobs.lock().await;
         jobs.instances.retain(|job| !job.task.is_finished());
@@ -351,14 +372,6 @@ async fn work(
                 jobs.instances.remove(index);
                 reusable = None;
             }
-        }
-        let recipe = Recipe::load(&config.home, &model)?;
-        if let Some(expected) = recipe_version {
-            anyhow::ensure!(
-                recipe.version == expected,
-                "Recipe version mismatch for {model}. Requested {expected}, controller found {}",
-                recipe.version
-            );
         }
         // Pull and load share a single catalog entry per name. Never relabel
         // an active worker or attach to a load using a different recipe.

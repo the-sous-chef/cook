@@ -3612,3 +3612,6 @@ async fn startup_oom_cannot_interrupt_a_stream() {
     assert_eq!(fixture.loaded().await, ["target"]);
     fixture.finish().await;
 }
+
+#[path = "support/registry.rs"]
+mod registry;

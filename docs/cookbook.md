@@ -104,10 +104,45 @@ for example `cook up qwen4-splash@6da974393566`. Cook accepts 12 to 64
 lowercase hex digits or the full `recipe_version` from `cook models --json`.
 Use the full value for reproducible scripts.
 
-The check applies to the recipe available locally. A mismatch stops the
-command before download. Cook cannot fetch older recipes. If the active
+Cook checks the selected local or remote recipe. A mismatch stops the
+command before downloading weights. Cook cannot fetch older recipes. If the active
 model uses a different version, run `cook down <name>` before switching.
 Use the name alone for the API and `cook down`.
+
+## Custom recipe sources
+
+By default Cook uses bundled recipes and local overrides. For a preview
+of a site such as cookup.sh, point a single command at a static recipe
+directory. Give the base URL above `recipes/`, including any path prefix.
+
+```sh
+cook pull qwen3 --url http://127.0.0.1:8000 --insecure
+cook up qwen3@5d8de5a0fbf3 "Say hello" --url http://127.0.0.1:8000 --insecure
+```
+
+**Only use a source you trust.** Both flags are required, even on localhost.
+`--insecure` acknowledges that the source can choose different model files
+and runtime settings. Anyone who can replace an HTTP response can change
+the recipe and its hashes together. Prefer HTTPS and check a full version
+pin obtained independently. HTTPS certificate verification stays enabled.
+
+Cook requests `<base>/recipes/<recipe-id>.json` once. The `qwen4` shortcut
+requests `qwen4-splash.json`. The URL must use HTTP or HTTPS and omit
+credentials, query parameters and fragments. Cook refuses redirects and
+responses larger than 16 KiB. A failed request stops the command.
+
+The static JSON object contains the model group in `model`, the filename
+stem in `recipe`, the 40-digit Git commit in `catalog_revision` and the
+combined `version`. Both `cookbook.model` and `cookbook.engine` contain
+the exact `toml` string and its lowercase `sha256` hex digest. Cook and
+its controller verify both files, the version and the usual engine
+restrictions. The reported commit is metadata supplied by the source.
+
+The custom source receives only the recipe request. Cook still gets
+weights and runtimes from their respective hosts. Hugging Face tokens
+stay out of the recipe request. Cook keeps the downloaded weights and
+records the version in `cook models --json`. The URL and TOMLs do not
+replace local overrides. Repeat both flags for each custom pull or load.
 
 ## Runtime pins
 
@@ -481,6 +516,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `name` | Cook model name, such as `lfm3`. |
 | `recipe_id` | Resolved recipe filename stem, such as `qwen4-splash` for `qwen4`. |
 | `recipe_version` | Full [recipe version](#recipe-versions) recorded for this entry, or null if unknown. |
+| `custom_source` | True when Cook recorded this entry from a [custom recipe source](#custom-recipe-sources). |
 | `created` | When this model was first cached locally, as Unix seconds. |
 | `updated` | When cached artifacts or selected model metadata last changed, as Unix seconds. |
 | `last_used` | Most recent successful load or accepted inference, as Unix seconds; null if unknown or unused. |

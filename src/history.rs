@@ -31,6 +31,7 @@ pub(crate) struct ModelRecord {
     pub parameter_size: Option<String>,
     pub recipe_id: Option<String>,
     pub recipe_version: Option<String>,
+    pub custom_source: bool,
     pub recipe_quantization: Option<String>,
     pub target: Option<crate::requirements::Target>,
     pub requirements: Option<crate::requirements::Requirements>,
@@ -147,6 +148,11 @@ impl History {
         // Bad/missing recipes and snapshots never prevent server startup.
         let records = self.records.lock().unwrap().clone();
         for record in records {
+            // Never overwrite a custom recipe's recorded version with a
+            // bundled recipe that happens to use the same weights.
+            if record.custom_source {
+                continue;
+            }
             let Ok(name) = record.name.parse() else {
                 continue;
             };
@@ -453,6 +459,7 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
         parameter_size,
         recipe_id: Some(recipe.id.clone()),
         recipe_version: Some(recipe.version.clone()),
+        custom_source: recipe.custom_source,
         recipe_quantization: declared.quantization.clone(),
         target: Some(recipe.engine.target().clone()),
         requirements: Some(recipe.requirements.clone()),
@@ -486,6 +493,7 @@ fn metadata_changed(a: &ModelRecord, b: &ModelRecord) -> bool {
         || a.parameter_size != b.parameter_size
         || a.recipe_id != b.recipe_id
         || a.recipe_version != b.recipe_version
+        || a.custom_source != b.custom_source
         || a.recipe_quantization != b.recipe_quantization
         || a.requirements != b.requirements
         || a.target != b.target

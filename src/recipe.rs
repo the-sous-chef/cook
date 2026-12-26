@@ -48,6 +48,13 @@ impl ModelName {
         &self.0
     }
 
+    pub fn default_recipe(&self) -> &str {
+        match self.as_str() {
+            "qwen4" => "qwen4-splash",
+            id => id,
+        }
+    }
+
     // Suggest only an unambiguous close match. Callers still fail the command.
     pub fn suggestion<'a>(&self, candidates: impl IntoIterator<Item = &'a str>) -> Option<String> {
         let limit = if self.0.len() >= 8 { 2 } else { 1 };
@@ -142,15 +149,25 @@ impl FromStr for Selection {
 }
 
 impl Selection {
-    pub fn load(self, home: &Path) -> Result<(Recipe, Option<String>)> {
-        let recipe = Recipe::load(home, &self.name)?;
-        if let Some(pin) = self.pin {
+    pub fn name(&self) -> &ModelName {
+        &self.name
+    }
+
+    pub fn load(
+        self,
+        home: &Path,
+        bundle: Option<&crate::registry::Bundle>,
+    ) -> Result<(Recipe, Option<String>)> {
+        let recipe = Recipe::selected(home, &self.name, bundle)?;
+        if let Some(pin) = &self.pin {
             ensure!(
                 recipe.version.starts_with(&format!("sha256:{pin}")),
-                "Recipe version mismatch for {}. Requested {pin}, found {} locally",
+                "Recipe version mismatch for {}. Requested {pin}, found {}",
                 self.name,
                 recipe.version
             );
+        }
+        if self.pin.is_some() || bundle.is_some() {
             // Require the controller to resolve exactly what the client checked.
             let expected = recipe.version.clone();
             Ok((recipe, Some(expected)))
@@ -174,6 +191,7 @@ pub(crate) struct Recipe {
     pub name: ModelName,
     pub id: String,
     pub version: String,
+    pub custom_source: bool,
     pub model: Model,
     pub draft: Option<Source>,
     pub engine: Box<dyn Engine>,
@@ -372,7 +390,37 @@ fn local_recipes(home: &Path) -> Result<Vec<(String, String)>> {
     Ok(recipes)
 }
 
+enum Parent<'a> {
+    Local(&'a Path),
+    Supplied(&'a str),
+}
+
 impl Recipe {
+    pub fn selected(
+        home: &Path,
+        name: &ModelName,
+        bundle: Option<&crate::registry::Bundle>,
+    ) -> Result<Self> {
+        match bundle {
+            Some(bundle) => bundle.resolve(name),
+            None => Self::load(home, name),
+        }
+    }
+
+    pub fn from_registry(
+        name: &ModelName,
+        group: &str,
+        id: &str,
+        model: &str,
+        engine: &str,
+    ) -> Result<Self> {
+        ensure!(
+            in_group(group, id),
+            "Recipe {id} does not belong to {group}"
+        );
+        Self::parse(name, id, model, Parent::Supplied(engine))
+    }
+
     pub fn check_platform(&self) -> Result<()> {
         self.engine
             .target()
@@ -382,9 +430,10 @@ impl Recipe {
     pub fn load(home: &Path, name: &ModelName) -> Result<Self> {
         let local = local_recipes(home)?;
         // Keep the requested name for the API, history and worker lifecycle.
-        let id = match name.as_str() {
-            "qwen4" if !local.iter().any(|(_, id)| id == "qwen4") => "qwen4-splash",
-            id => id,
+        let id = if local.iter().any(|(_, id)| id == name.as_str()) {
+            name.as_str()
+        } else {
+            name.default_recipe()
         };
         let filename = format!("{id}.toml");
         let mut groups = local.iter().filter(|(_, recipe)| recipe == id);
@@ -412,8 +461,12 @@ impl Recipe {
                 bail!("no recipe for \"{name}\". {hint}");
             }
         };
+        Self::parse(name, id, &contents, Parent::Local(home))
+    }
+
+    fn parse(name: &ModelName, id: &str, contents: &str, origin: Parent<'_>) -> Result<Self> {
         let child: ModelRecipe =
-            toml::from_str(&contents).with_context(|| format!("Invalid {filename}"))?;
+            toml::from_str(contents).with_context(|| format!("Invalid {id}.toml"))?;
 
         child.model.source.validate()?;
         child.model.metadata.validate()?;
@@ -426,8 +479,11 @@ impl Recipe {
             );
         }
         let bundled = engines::definition(&child.extends)?;
-        let parent = local_override(home, "cookbooks/engines", &child.extends)?;
-        let version = version(&contents, parent.as_deref().unwrap_or(bundled));
+        let parent = match origin {
+            Parent::Local(home) => local_override(home, "cookbooks/engines", &child.extends)?,
+            Parent::Supplied(text) => Some(text.to_owned()),
+        };
+        let version = version(contents, parent.as_deref().unwrap_or(bundled));
         let engine = engines::resolve(
             parent,
             &child.extends,
@@ -446,6 +502,7 @@ impl Recipe {
             name: name.clone(),
             id: id.to_owned(),
             version,
+            custom_source: matches!(origin, Parent::Supplied(_)),
             model: child.model,
             draft: child.draft,
             engine,

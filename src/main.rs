@@ -14,6 +14,7 @@ mod preflight;
 mod process;
 mod progress;
 mod recipe;
+mod registry;
 mod requirements;
 mod runtime;
 mod security;
@@ -45,8 +46,10 @@ enum Action {
     /// Load a model and optionally generate one response
     #[command(aliases = ["load", "serve", "run"])]
     Up {
-        /// Local model name, optionally followed by @version
+        /// Model name, optionally followed by @version
         model: Selection,
+        #[command(flatten)]
+        registry: registry::Registry,
         /// Prompt text or - to read stdin. Omit to load without generating
         prompt: Option<String>,
         /// Enable or disable thinking for this request (default: model preference)
@@ -63,8 +66,10 @@ enum Action {
     Down { model: ModelName },
     /// Download a model
     Pull {
-        /// Local model name, optionally followed by @version
+        /// Model name, optionally followed by @version
         model: Selection,
+        #[command(flatten)]
+        registry: registry::Registry,
     },
     /// Stop a model and remove its log and unshared model files
     #[command(visible_alias = "rm")]
@@ -170,6 +175,8 @@ pub(crate) enum Request {
         action: ModelAction,
         #[serde(skip_serializing_if = "Option::is_none")]
         recipe_version: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bundle: Option<Box<registry::Bundle>>,
         #[serde(default)]
         progress: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,12 +297,13 @@ async fn run() -> Result<()> {
                 .cause(error)
                 .record(&config.home);
         }),
-        Action::Pull { model } => {
-            let (recipe, pin) = model.load(&config.home)?;
+        Action::Pull { model, registry } => {
+            let bundle = registry.fetch(model.name()).await?;
+            let (recipe, pin) = model.load(&config.home, bundle.as_deref())?;
             // Dropping this request closes only our connection and clears
             // terminal progress. The controller owns the shared download.
             tokio::select! {
-                result = prepare_model(&config, recipe.name, ModelAction::Pull, pin) => notice(&result?),
+                result = prepare_model(&config, recipe.name, ModelAction::Pull, pin, bundle) => notice(&result?),
                 interrupted = tokio::signal::ctrl_c() => {
                     interrupted?;
                     std::process::exit(130);
@@ -305,13 +313,15 @@ async fn run() -> Result<()> {
         }
         Action::Up {
             model,
+            registry,
             prompt,
             thinking,
             quiet,
             ttl,
         } => {
             let prompt = prompt.map(inference::read_prompt).transpose()?;
-            let (recipe, pin) = model.load(&config.home)?;
+            let bundle = registry.fetch(model.name()).await?;
+            let (recipe, pin) = model.load(&config.home, bundle.as_deref())?;
             let model = recipe.name.clone();
             recipe.check_platform()?;
             if !quiet
@@ -321,7 +331,8 @@ async fn run() -> Result<()> {
             {
                 eprintln!("Warning for {model}. {warning}");
             }
-            let ready = prepare_model(&config, model, ModelAction::Load { ttl }, pin).await?;
+            let ready =
+                prepare_model(&config, model, ModelAction::Load { ttl }, pin, bundle).await?;
             if let Some(prompt) = prompt {
                 inference::generate(&config, &recipe, &prompt, thinking, ttl).await
             } else {
@@ -364,6 +375,7 @@ async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
             model,
             action: ModelAction::StopModel,
             recipe_version: None,
+            bundle: None,
             progress: false,
             hf_token: None,
         },
@@ -388,6 +400,7 @@ async fn prepare_model(
     model: ModelName,
     action: ModelAction,
     recipe_version: Option<String>,
+    bundle: Option<Box<registry::Bundle>>,
 ) -> Result<String> {
     let (stream, _) = connect_or_launch(config).await?;
     exchange(
@@ -397,6 +410,7 @@ async fn prepare_model(
             model,
             action,
             recipe_version,
+            bundle,
             progress: progress::Line::enabled(),
             // The controller can outlive this shell, login, or account.
             hf_token: artifacts::auth::token(),
@@ -506,6 +520,7 @@ async fn exchange(config: &Config, stream: UnixStream, request: Request) -> Resu
             model,
             action,
             recipe_version: None,
+            bundle: None,
             ..
         } = &request
     {
