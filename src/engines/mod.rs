@@ -108,7 +108,7 @@ pub(crate) trait Engine: Send + Sync {
     fn name(&self) -> &'static str;
     fn context_length(&self) -> Option<u32>;
     fn startup_timeout(&self) -> Duration;
-    fn check_platform(&self) -> Result<()>;
+    fn target(&self) -> &crate::requirements::Target;
     fn project(&self) -> runtime::Project<'_>;
     fn check_runtime(&self, directory: &Path) -> Result<()>;
     fn required_metadata(&self, role: Role) -> &'static [&'static str];
@@ -136,24 +136,4 @@ fn check_qwen4_4bit(engine: &str, config: &Value) -> Result<()> {
         "{engine} requires the 4-bit MLX Qwen4-35B-A3B model"
     );
     Ok(())
-}
-
-fn macos_version(engine: &str) -> Result<(u32, u32)> {
-    ensure!(
-        cfg!(all(target_os = "macos", target_arch = "aarch64")),
-        "{engine} requires Apple Silicon macOS"
-    );
-    let output = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "Cannot determine the macOS version"
-    );
-    let version = String::from_utf8(output.stdout)?;
-    let mut parts = version.trim().split('.');
-    Ok((
-        parts.next().unwrap_or("").parse()?,
-        parts.next().unwrap_or("0").parse()?,
-    ))
 }

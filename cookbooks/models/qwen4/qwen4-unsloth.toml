@@ -1,6 +1,12 @@
-# Example for split GGUF loading. Inference with this build is unverified.
+# Example for split GGUF loading. Opt in with a local override.
 # https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M
 extends = "llama.cpp.toml"
+
+[requirements]
+# Pinned model snapshot, excluding the runtime.
+disk-bytes = 35_184_587_040
+# Tested on a 64 GiB M5 Pro with short prompts. Minimum and full-context use are unknown.
+recommended-ram-bytes = 68_719_476_736
 
 [runtime]
 llama-cpp = "b13468"

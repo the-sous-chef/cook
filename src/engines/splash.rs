@@ -26,6 +26,7 @@ struct Server {
 }
 
 pub(super) struct Splash {
+    target: crate::requirements::Target,
     release: Release,
     server: Server,
 }
@@ -36,7 +37,7 @@ impl Splash {
         runtime: toml::Table,
         server: toml::Table,
     ) -> Result<Self> {
-        let release = Release::reviewed("Splash", ENGINE, parent)?;
+        let (release, target) = Release::reviewed("Splash", ENGINE, parent)?;
         let runtime: Runtime = runtime
             .try_into()
             .context("Invalid Splash runtime settings")?;
@@ -52,16 +53,12 @@ impl Splash {
             (1..=1048576).contains(&server.max_context),
             "max-context must be between 1 and 1048576"
         );
-        Ok(Self { release, server })
+        Ok(Self {
+            target,
+            release,
+            server,
+        })
     }
-}
-
-fn supported_chip(brand: &str) -> bool {
-    brand
-        .strip_prefix("Apple M")
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major >= 3)
 }
 
 impl Engine for Splash {
@@ -77,19 +74,8 @@ impl Engine for Splash {
         runtime::MAX_STARTUP
     }
 
-    fn check_platform(&self) -> Result<()> {
-        ensure!(
-            super::macos_version("Splash")? >= (26, 4),
-            "Splash requires macOS 26.4 or later"
-        );
-        let chip = std::process::Command::new("/usr/sbin/sysctl")
-            .args(["-n", "machdep.cpu.brand_string"])
-            .output()?;
-        ensure!(
-            chip.status.success() && supported_chip(&String::from_utf8(chip.stdout)?),
-            "Splash requires an Apple M3 or newer"
-        );
-        Ok(())
+    fn target(&self) -> &crate::requirements::Target {
+        &self.target
     }
 
     fn project(&self) -> runtime::Project<'_> {
@@ -245,16 +231,6 @@ mod tests {
         runtime::Environment,
     };
     use std::ffi::OsStr;
-
-    #[test]
-    fn platform_check_recognizes_apple_silicon_generations() {
-        for chip in ["Apple M3", "Apple M5 Pro\n", "Apple M10 Max"] {
-            assert!(supported_chip(chip));
-        }
-        for chip in ["Apple M1 Max", "Apple M2 Ultra", "Apple M", "Intel"] {
-            assert!(!supported_chip(chip));
-        }
-    }
 
     #[test]
     fn recipes_can_only_select_reviewed_runtime_and_valid_sources() {

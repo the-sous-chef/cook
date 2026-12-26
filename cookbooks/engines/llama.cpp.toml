@@ -5,6 +5,7 @@ engine = "llama.cpp"
 [tool.cook.target]
 os = "macos"
 arch = "aarch64"
+minimum-os = "13.3"
 
 [tool.cook.release]
 version = "b13468"

@@ -4,6 +4,19 @@ engine = "basalt"
 
 [tool.cook.target]
 os = "linux"
+# https://github.com/jesdga95/basalt/blob/v0.10.0/docs/platforms.md
+prerequisites = ["uv", "nvidia-smi", "cuBLAS 13", "glibc >= 2.38", "GLIBCXX_3.4.32"]
+minimum-nvidia-driver = "580.95.05"
+# Earlier drivers on branch 615 can produce repeating output.
+driver-branch-minimum = { 615 = "615.71.09" }
+
+[tool.cook.target.arch.x86_64]
+cpu-feature = "avx2"
+compute-capability = "12.0"
+
+[tool.cook.target.arch.aarch64]
+cpu-feature = "dotprod"
+compute-capability = "12.1"
 
 [tool.cook.release.x86_64]
 version = "0.10.0"

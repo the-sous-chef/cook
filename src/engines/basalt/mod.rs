@@ -37,6 +37,7 @@ struct Server {
 }
 
 pub(super) struct Basalt {
+    target: crate::requirements::Target,
     release: Release,
     server: Server,
     file: String,
@@ -49,7 +50,7 @@ impl Basalt {
         server: toml::Table,
         source: &Source,
     ) -> Result<Self> {
-        let release = Release::reviewed(NAME, ENGINE, parent)?;
+        let (release, target) = Release::reviewed(NAME, ENGINE, parent)?;
         let runtime: Runtime = runtime
             .try_into()
             .context("Invalid Basalt runtime settings")?;
@@ -71,51 +72,12 @@ impl Basalt {
         );
         let file = source.file.clone().context("Basalt requires model.file")?;
         Ok(Self {
+            target,
             release,
             server,
             file,
         })
     }
-}
-
-fn check_gpu(arch: &str, gpu: &str) -> Result<()> {
-    ensure!(
-        gpu.trim().lines().count() == 1,
-        "Expected one GPU from nvidia-smi"
-    );
-    let (capability, driver) = gpu
-        .trim()
-        .split_once(',')
-        .context("Cannot determine NVIDIA GPU and driver")?;
-    ensure!(
-        matches!(
-            (arch, capability.trim()),
-            ("x86_64", "12.0") | ("aarch64", "12.1")
-        ),
-        "Basalt requires Blackwell GPU 0 with compute capability 12.0 on x86-64 or 12.1 on Arm64"
-    );
-    // Linux release requirements and the 615 driver regression are documented
-    // in Basalt v0.10.0's docs/platforms.md.
-    let parts = driver
-        .trim()
-        .split('.')
-        .map(str::parse::<u32>)
-        .collect::<Result<Vec<_>, _>>()
-        .context("Invalid NVIDIA driver version")?;
-    let version = match *parts.as_slice() {
-        [major, minor] => (major, minor, 0),
-        [major, minor, patch] => (major, minor, patch),
-        _ => anyhow::bail!("Invalid NVIDIA driver version"),
-    };
-    ensure!(
-        version >= (580, 95, 5),
-        "Basalt requires NVIDIA driver 580.95.05 or newer"
-    );
-    ensure!(
-        version.0 != 615 || version >= (615, 71, 9),
-        "Basalt can loop on this NVIDIA driver. Update to 615.71.09 or newer"
-    );
-    Ok(())
 }
 
 impl Engine for Basalt {
@@ -131,35 +93,8 @@ impl Engine for Basalt {
         runtime::MAX_STARTUP
     }
 
-    fn check_platform(&self) -> Result<()> {
-        ensure!(
-            cfg!(target_os = "linux"),
-            "Basalt requires Linux with an NVIDIA Blackwell GPU"
-        );
-        #[cfg(target_arch = "x86_64")]
-        ensure!(
-            std::is_x86_feature_detected!("avx2"),
-            "Basalt requires AVX2 on x86-64"
-        );
-        #[cfg(target_arch = "aarch64")]
-        ensure!(
-            std::arch::is_aarch64_feature_detected!("dotprod"),
-            "Basalt requires Arm dot product instructions"
-        );
-        let output = security::command("nvidia-smi")
-            .args([
-                "--id=0",
-                "--query-gpu=compute_cap,driver_version",
-                "--format=csv,noheader,nounits",
-            ])
-            .as_std_mut()
-            .output()
-            .context("Cannot run nvidia-smi to check Blackwell support")?;
-        ensure!(
-            output.status.success(),
-            "Cannot query GPU 0 with nvidia-smi"
-        );
-        check_gpu(std::env::consts::ARCH, std::str::from_utf8(&output.stdout)?)
+    fn target(&self) -> &crate::requirements::Target {
+        &self.target
     }
 
     fn project(&self) -> runtime::Project<'_> {
@@ -266,27 +201,6 @@ mod tests {
     const RECIPE: &str = include_str!("../../../cookbooks/models/qwen4/qwen4-basalt.toml");
 
     #[test]
-    fn blackwell_must_match_the_release_and_driver() {
-        assert!(check_gpu("x86_64", "12.0, 580.95.05\n").is_ok());
-        assert!(check_gpu("x86_64", "12.0, 615.71.09").is_ok());
-        assert!(check_gpu("aarch64", "12.1, 590.44").is_ok());
-        for invalid in [
-            "12.1, 580.95.05",
-            "10.0, 600.00",
-            "8.9, 590.00",
-            "12.0, 575.10",
-            "12.0, 580.95.04",
-            "12.0, 615.71.08",
-            "12.0, N/A",
-            "",
-            "12.0, 590.00\n8.9, 560.0",
-        ] {
-            assert!(check_gpu("x86_64", invalid).is_err(), "{invalid}");
-        }
-        assert!(check_gpu("aarch64", "12.0, 590.00").is_err());
-    }
-
-    #[test]
     fn pinned_recipe_uses_the_private_server_and_local_pack() {
         let home = tempfile::tempdir().unwrap();
         let recipe = Recipe::load(home.path(), &"qwen4-basalt".parse().unwrap()).unwrap();
@@ -340,7 +254,7 @@ mod tests {
             assert_eq!(body["chat_template_kwargs"]["enable_thinking"], enabled);
         }
         if !cfg!(target_os = "linux") {
-            assert!(engine.check_platform().is_err());
+            assert!(recipe.check_platform().is_err());
         }
     }
 

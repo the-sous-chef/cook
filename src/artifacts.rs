@@ -157,6 +157,31 @@ pub(crate) struct Snapshot {
     pub cached: bool,
 }
 
+fn check_space(volume: &Path, missing: u64) -> Result<()> {
+    let free = fs2::available_space(volume).context("Cannot determine free model storage")?;
+    ensure!(
+        missing <= free,
+        "Insufficient model storage: need {missing} bytes, {free} available"
+    );
+    Ok(())
+}
+
+// A recipe describes a cold cache. If either snapshot already exists, use
+// the actual remaining weight lengths during transfer, including resumed files.
+fn check_cold_storage(recipe: &Recipe, home: &Path) -> Result<()> {
+    let Some(size) = recipe.requirements.disk_bytes else {
+        return Ok(());
+    };
+    let root = home.join("models");
+    security::private_dir(&root)?;
+    for source in std::iter::once(&recipe.model.source).chain(&recipe.draft) {
+        if source.path(home).try_exists()? {
+            return Ok(());
+        }
+    }
+    check_space(&root, size)
+}
+
 pub(crate) async fn acquire(
     recipe: &Recipe,
     home: &Path,
@@ -164,6 +189,7 @@ pub(crate) async fn acquire(
     phase: &watch::Sender<Phase>,
     hf_token: Option<String>,
 ) -> Result<Snapshot> {
+    check_cold_storage(recipe, home)?;
     phase.send_replace(Phase::Downloading(None));
     let client = http_client(true, reqwest::redirect::Policy::limited(5))?;
     acquire_with_client(
@@ -774,6 +800,26 @@ mod tests {
             }
             _ => StatusCode::NOT_FOUND.into_response(),
         }
+    }
+
+    #[test]
+    fn cold_space_check_does_not_charge_for_cached_or_partial_snapshots() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let mut recipe = Recipe::load(home, &"qwen4".parse().unwrap()).unwrap();
+        recipe.requirements.disk_bytes = Some(u64::MAX);
+        assert!(
+            check_cold_storage(&recipe, home)
+                .unwrap_err()
+                .to_string()
+                .contains("Insufficient model storage")
+        );
+        security::private_dir(&recipe.draft.as_ref().unwrap().path(home)).unwrap();
+        check_cold_storage(&recipe, home).unwrap();
+        let mut mlx = Recipe::load(home, &"qwen4-mlx".parse().unwrap()).unwrap();
+        mlx.requirements.disk_bytes = Some(u64::MAX);
+        security::private_dir(&recipe.model.source.path(home)).unwrap();
+        check_cold_storage(&mlx, home).unwrap();
     }
 
     pub(super) fn recipe(home: &Path) -> Recipe {

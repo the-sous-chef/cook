@@ -28,7 +28,8 @@ impl VllmMetal {
         let runtime: Runtime = runtime
             .try_into()
             .context("Invalid vLLM runtime settings")?;
-        runtime.validate()?;
+        let target = crate::requirements::Target::read(&parent)?;
+        runtime.validate(target.macos_floor()?)?;
         settings.extend(server);
         let server: Server = settings
             .try_into()
@@ -40,6 +41,7 @@ impl VllmMetal {
         runtime.install_settings(&mut parent)?;
         parent["tool"].as_table_mut().unwrap().remove("cook");
         Ok(Self {
+            target,
             project: uv::Project::new(NAME, "private-api-v2", &parent)?,
             runtime,
             server,
@@ -89,7 +91,6 @@ pub(super) enum ReasoningParser {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) struct Runtime {
     pub python: String,
-    pub minimum_macos: u32,
     #[serde(default)]
     exclude_triton: bool,
     pub vllm: Wheel,
@@ -136,14 +137,10 @@ fn take_server_settings(parent: &mut toml::Value) -> Result<toml::Table> {
 }
 
 impl Runtime {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, minimum_macos: (u32, u32, u32)) -> Result<()> {
         ensure!(
             ["3.12", "3.13"].contains(&self.python.as_str()),
             "This handler supports Python 3.12 or 3.13"
-        );
-        ensure!(
-            (11..=99).contains(&self.minimum_macos),
-            "minimum-macos must be a macOS major version"
         );
         let python_tag = self.python.replace('.', "");
         for (package, artifact, prefix) in [
@@ -196,12 +193,12 @@ impl Runtime {
                 "{package} wheel must target macOS arm64"
             );
             let major: u32 = platform[1].parse().context("Invalid wheel macOS version")?;
-            let _: u32 = platform[2]
+            let minor: u32 = platform[2]
                 .parse()
                 .context("Invalid wheel macOS minor version")?;
             ensure!(
-                self.minimum_macos >= major,
-                "minimum-macos is below the {package} wheel requirement"
+                minimum_macos >= (major, minor, 0),
+                "Engine minimum-os is below the {package} wheel requirement"
             );
         }
         if let Some(torch) = &self.pytorch {
@@ -309,6 +306,19 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_must_fit_the_parent_platform_even_at_minor_versions() {
+        let mut child: toml::Value =
+            toml::from_str(include_str!("../../../cookbooks/models/lfm3/lfm3.toml")).unwrap();
+        let runtime = child["runtime"].as_table_mut().unwrap();
+        let wheel = &mut runtime["vllm-metal"]["wheel"];
+        *wheel = wheel.as_str().unwrap().replace("15_0", "15_1").into();
+        let error = VllmMetal::resolve(None, runtime.clone(), toml::Table::new())
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("minimum-os"));
+    }
 
     #[test]
     fn server_defaults_and_overrides_have_the_same_runtime() {

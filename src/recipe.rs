@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     engines::{self, Engine},
+    requirements::Requirements,
     security,
 };
 
@@ -108,12 +109,15 @@ pub(crate) struct Recipe {
     pub model: Model,
     pub draft: Option<Source>,
     pub engine: Box<dyn Engine>,
+    pub requirements: Requirements,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelRecipe {
     extends: String,
+    #[serde(default)]
+    requirements: Requirements,
     model: Model,
     draft: Option<Source>,
     runtime: toml::Table,
@@ -301,6 +305,12 @@ fn local_recipes(home: &Path) -> Result<Vec<(String, String)>> {
 }
 
 impl Recipe {
+    pub fn check_platform(&self) -> Result<()> {
+        self.engine
+            .target()
+            .check(self.engine.name(), &self.requirements)
+    }
+
     pub fn load(home: &Path, name: &ModelName) -> Result<Self> {
         let local = local_recipes(home)?;
         // Keep the requested name for the API, history and worker lifecycle.
@@ -355,7 +365,11 @@ impl Recipe {
             &child.model.source,
             child.draft.as_ref(),
         )?;
+        child
+            .requirements
+            .validate(engine.target(), child.model.metadata.limits.context)?;
         Ok(Self {
+            requirements: child.requirements,
             name: name.clone(),
             model: child.model,
             draft: child.draft,

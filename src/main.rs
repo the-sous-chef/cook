@@ -14,6 +14,7 @@ mod preflight;
 mod process;
 mod progress;
 mod recipe;
+mod requirements;
 mod runtime;
 mod security;
 mod uv;
@@ -301,7 +302,7 @@ async fn run() -> Result<()> {
         } => {
             let prompt = prompt.map(inference::read_prompt).transpose()?;
             let recipe = Recipe::load(&config.home, &model)?;
-            recipe.engine.check_platform()?;
+            recipe.check_platform()?;
             let ready = prepare_model(&config, model, ModelAction::Load { ttl }).await?;
             if let Some(prompt) = prompt {
                 inference::generate(&config, &recipe, &prompt, thinking, ttl).await

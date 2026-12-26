@@ -30,6 +30,8 @@ pub(crate) struct ModelRecord {
     pub size_bytes: Option<u64>,
     pub parameter_size: Option<String>,
     pub recipe_quantization: Option<String>,
+    pub target: Option<crate::requirements::Target>,
+    pub requirements: Option<crate::requirements::Requirements>,
     pub context_length: Option<u32>,
     pub quantization: Option<Quantization>,
     pub engine: Option<String>,
@@ -448,6 +450,8 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
         size_bytes: Some(size),
         parameter_size,
         recipe_quantization: declared.quantization.clone(),
+        target: Some(recipe.engine.target().clone()),
+        requirements: Some(recipe.requirements.clone()),
         context_length: context,
         quantization,
         engine: Some(recipe.engine.name().into()),
@@ -477,6 +481,8 @@ fn metadata_changed(a: &ModelRecord, b: &ModelRecord) -> bool {
         || a.size_bytes != b.size_bytes
         || a.parameter_size != b.parameter_size
         || a.recipe_quantization != b.recipe_quantization
+        || a.requirements != b.requirements
+        || a.target != b.target
         || a.context_length != b.context_length
         || a.quantization != b.quantization
         || a.engine != b.engine

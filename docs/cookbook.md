@@ -71,7 +71,7 @@ The vLLM-Metal files divide responsibilities as follows.
 
 | Parent | Child |
 | --- | --- |
-| Engine identity and Apple Silicon target | Python version and minimum macOS version |
+| Engine identity, Apple Silicon target and minimum macOS version | Python version and model resource requirements |
 | Approved vLLM and vLLM-Metal release origins | Exact release versions, wheel filenames, and SHA-256 hashes |
 | Default PyPI index and isolated uv project | Optional PyTorch version overrides and approved index selection |
 | Optional server defaults | Release-specific workarounds such as the Triton exclusion |
@@ -92,7 +92,7 @@ under the parent's approved GitHub release origins. The child cannot supply
 arbitrary source URLs, package names, commands, or Python modules.
 
 The current handler accepts Python 3.12 or 3.13. Wheels must match the named
-release, Apple Silicon target, and selected Python ABI; the recipe's minimum
+release, Apple Silicon target, and selected Python ABI; the engine parent's minimum
 macOS version cannot be below the wheel requirements. Optional PyTorch pins
 are limited to torch, torchvision, and torchaudio with `pypi` or `nightly-cpu`
 index selection. The nightly index is explicit and unavailable to other
@@ -159,6 +159,14 @@ either limit, vLLM selects that limit.
 
 The startup timeout covers runtime preparation, model download, and the wait
 for the engine to become ready. It also applies to a standalone `cook pull`.
+
+## Hardware requirements
+
+The parent sets platform requirements in `[tool.cook.target]`. Model
+recipes set disk space, memory minimums, recommendations and context
+estimates in `[requirements]`. See the [field reference](cookbook-fields.md#hardware-requirements).
+For existing vLLM-Metal overrides, remove `runtime.minimum-macos` from
+the model and use the current parent. Its `minimum-os` includes the minor version.
 
 ## Model metadata
 
@@ -449,6 +457,8 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `context_length` | Serving context limit in tokens: the recipe override when present, otherwise the checkpoint limit. |
 | `size_bytes` | Total logical size of downloaded model assets, including tokenizer/config files. |
 | `parameter_size` | Main model's parameter size label, such as `"1.7B"`, or null if unknown. |
+| `target` | Engine platform, driver and prerequisite information from the protected parent. |
+| `requirements` | Recipe resource guidance. Nested keys follow the TOML spelling. Unknown sizes are null. |
 | `recipe_quantization` | The label declared in `model.metadata.quantization`, or null if omitted. |
 | `quantization` | Bits, group size and method read from the downloaded checkpoint, or null when unavailable. |
 | `engine` | Engine identifier, such as `vllm-metal`, `llama.cpp`, `mlx-vlm`, `splash` or `basalt`. |

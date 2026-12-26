@@ -26,6 +26,7 @@ struct Server {
 }
 
 pub(super) struct MlxVlm {
+    target: crate::requirements::Target,
     version: String,
     max_context: u32,
     project: uv::Project,
@@ -59,8 +60,10 @@ impl MlxVlm {
             (1..=1048576).contains(&server.max_context),
             "max-context must be between 1 and 1048576"
         );
+        let target = crate::requirements::Target::read(&project)?;
         project["tool"].as_table_mut().unwrap().remove("cook");
         Ok(Self {
+            target,
             project: uv::Project::new(NAME, &runtime.mlx_vlm, &project)?,
             version: runtime.mlx_vlm,
             max_context: server.max_context,
@@ -81,12 +84,8 @@ impl Engine for MlxVlm {
         runtime::MAX_STARTUP
     }
 
-    fn check_platform(&self) -> Result<()> {
-        ensure!(
-            super::macos_version("MLX-VLM")? >= (15, 0),
-            "MLX-VLM requires macOS 15 or later"
-        );
-        Ok(())
+    fn target(&self) -> &crate::requirements::Target {
+        &self.target
     }
 
     fn project(&self) -> runtime::Project<'_> {

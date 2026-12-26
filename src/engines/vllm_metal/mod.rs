@@ -18,6 +18,7 @@ const VLLM_MODULE: &str = "vllm.entrypoints.cli.main";
 const VLLM_PLUGINS: &str = "metal,metal_model_metadata";
 
 pub(super) struct VllmMetal {
+    target: crate::requirements::Target,
     runtime: Runtime,
     server: Server,
     project: uv::Project,
@@ -36,14 +37,8 @@ impl Engine for VllmMetal {
         Duration::from_secs(self.server.startup_timeout_secs)
     }
 
-    fn check_platform(&self) -> Result<()> {
-        let (major, _) = super::macos_version("vLLM-Metal")?;
-        ensure!(
-            major >= self.runtime.minimum_macos,
-            "This recipe requires macOS {} or later",
-            self.runtime.minimum_macos
-        );
-        Ok(())
+    fn target(&self) -> &crate::requirements::Target {
+        &self.target
     }
 
     fn project(&self) -> runtime::Project<'_> {

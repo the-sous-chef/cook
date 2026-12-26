@@ -2,9 +2,12 @@
 # Installation source: https://github.com/vllm-project/vllm-metal/blob/v0.34.0/install.sh
 extends = "vllm-metal.toml"
 
+[requirements]
+# Pinned model snapshot, excluding the runtime.
+disk-bytes = 991_059_565
+
 [runtime]
 python = "3.12"
-minimum-macos = 15
 # This release's CPU wheel declares Linux-only Triton artifacts.
 exclude-triton = true
 

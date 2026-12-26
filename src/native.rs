@@ -14,7 +14,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{runtime::install_command, security};
+use crate::{requirements::Target, runtime::install_command, security};
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -25,7 +25,11 @@ pub(crate) struct Release {
 }
 
 impl Release {
-    pub fn reviewed(engine: &str, definition: &str, parent: Option<String>) -> Result<Self> {
+    pub fn reviewed(
+        engine: &str,
+        definition: &str,
+        parent: Option<String>,
+    ) -> Result<(Self, Target)> {
         let bundled: toml::Value = toml::from_str(definition)?;
         if let Some(local) = parent {
             ensure!(
@@ -41,7 +45,7 @@ impl Release {
                 .get(std::env::consts::ARCH)
                 .with_context(|| format!("No {engine} release for {}", std::env::consts::ARCH))?
         };
-        Ok(release.clone().try_into()?)
+        Ok((release.clone().try_into()?, Target::read(&bundled)?))
     }
 
     pub async fn prepare(

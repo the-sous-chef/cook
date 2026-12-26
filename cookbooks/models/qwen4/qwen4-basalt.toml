@@ -2,6 +2,12 @@
 # https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt
 extends = "basalt.toml"
 
+[requirements]
+# Pinned model snapshot, excluding the runtime.
+disk-bytes = 34_384_266_513
+# The default n-gram table uses direct reads from the model volume.
+requires-ssd = true
+
 [runtime]
 basalt = "0.10.0"
 

@@ -26,6 +26,7 @@ and a value. Cook rejects unknown fields.
 | Task | Section in the model recipe |
 | --- | --- |
 | Select the parent file | [`extends` before the first section](#parent-file) |
+| Describe disk space and memory | [Hardware requirements](#hardware-requirements) |
 | Select the model files | [`[model]`](#model-files) |
 | Serve a GGUF with llama.cpp | [llama.cpp settings](#llamacpp-settings) |
 | Run Qwen4 directly with MLX | [MLX-VLM settings](#mlx-vlm-settings) |
@@ -63,6 +64,56 @@ For each vLLM-Metal server field, Cook uses the first value it finds in this lis
 For example, Cook uses `max-num-seqs = 1` by default. If the local parent
 sets `max-num-seqs = 4`, Cook uses `4`. If the model recipe sets
 `max-num-seqs = 2`, Cook uses `2`.
+
+## Hardware requirements
+
+Cook combines the engine's protected `[tool.cook.target]` with the model
+recipe's optional `[requirements]`. See the [Splash parent](../cookbooks/engines/splash.toml)
+and its [Qwen4 recipe](../cookbooks/models/qwen4/qwen4-splash.toml).
+
+```toml
+# Engine
+[tool.cook.target]
+os = "macos"
+arch = "aarch64"
+minimum-os = "26.4"
+minimum-apple-m = 3
+```
+
+The Mac target uses a dotted OS version. Omit `minimum-apple-m` for any
+Apple Silicon generation. The [Basalt target](../cookbooks/engines/basalt.toml)
+maps each Linux CPU architecture to a CPU feature and GPU compute capability.
+Its NVIDIA driver must satisfy both the general minimum and any higher
+minimum for its driver branch. The optional `prerequisites` list names
+external tools and libraries. Cook uses built-in engine checks and never
+executes strings from the list.
+
+```toml
+# Model
+[requirements]
+disk-bytes = 32_969_439_941
+recommended-ram-bytes = 68_719_476_736
+```
+
+| Recipe field | Meaning |
+| --- | --- |
+| `disk-bytes` | Total bytes for the selected model files, metadata and optional draft on an empty cache. Budget additional space for runtime installation. |
+| `minimum-ram-bytes`, `minimum-vram-bytes` | Hard capacity requirements for host memory and dedicated GPU memory. |
+| `recommended-ram-bytes`, `recommended-vram-bytes` | Guidance for choosing a machine. Each recommendation must be at least the corresponding minimum. |
+| `requires-ssd` | The serving profile needs SSD storage even with cached weights. Check the model volume manually. Cook does not probe its storage medium. |
+| `[[requirements.memory-estimates]]` | One estimate per token `context` with `ram-bytes`, `vram-bytes` or both. List contexts in increasing order up to the model limit. These estimates are advisory. |
+
+Use positive integer bytes. Omit unknown values. Apple Silicon shares
+memory between the CPU and GPU, so only declare RAM. The 64 GiB guidance
+for the three Mac Qwen4 recipes comes from short prompts on an M5 Pro.
+The minimum and the peak at full context remain unknown. A download size
+alone says little about peak memory. When changing weights, quantization
+or context, review the measurements again.
+
+`cook up` checks the engine target and known memory minimums before
+runtime setup. `cook pull` can fetch files for another machine. Both
+commands check storage for a cold cache and check the remaining bytes
+of each weight during a transfer. A cached snapshot incurs no download.
 
 ## Model files
 
@@ -127,8 +178,8 @@ file = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
 ```
 
 To try it, save the example in `COOK_HOME/cookbooks/models/qwen4/qwen4-unsloth.toml`.
-`cook pull qwen4-unsloth` downloads about 35.18 GB. Inference with this
-recipe is unverified. The bundled `qwen4` recipe still uses Splash.
+`cook pull qwen4-unsloth` downloads about 35.18 GB. Short prompts ran on a 64 GiB
+M5 Pro. The bundled `qwen4` recipe still uses Splash.
 
 Cook allows four hours for a pull or startup. It runs one server slot per
 model. The llama.cpp engine does not support draft models or multimodal
@@ -253,7 +304,6 @@ The `[runtime]` section contains these fields.
 | Field | Meaning | Accepted values |
 | --- | --- | --- |
 | `python` | The version of Python that the engine uses. | Required. `"3.12"` or `"3.13"`. |
-| `minimum-macos` | The oldest major version of macOS that can run this recipe. | Required. Integer from `11` to `99`. Both engine packages must support this version. |
 | `exclude-triton` | If the value is `true`, `uv` skips the Triton package. The vLLM release for LFM3 lists Triton files that work only on Linux. | Optional. `true` or `false`. The default is `false`. |
 
 ### Engine packages
@@ -405,3 +455,5 @@ in that file.
 | `[tool.cook.sources]` | `vllm-metal` | The base URL for Metal plugin releases. |
 | `[tool.cook.target]` | `os` | The operating system, `"macos"`. |
 | `[tool.cook.target]` | `arch` | The processor architecture, `"aarch64"`. |
+| `[tool.cook.target]` | `minimum-os` | Oldest supported macOS version. Both wheels must work on this version. |
+| `[tool.cook.target]` | `prerequisites` | External tools required for setup, including `uv`. |

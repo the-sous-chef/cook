@@ -1,6 +1,12 @@
 # Text-only MLX target and matching BF16 DFlash2 draft.
 extends = "splash.toml"
 
+[requirements]
+# Pinned model snapshot and DFlash2, excluding the runtime.
+disk-bytes = 32_969_439_941
+# Tested on a 64 GiB M5 Pro with short prompts. Minimum and full-context use are unknown.
+recommended-ram-bytes = 68_719_476_736
+
 [runtime]
 splash = "1.8.2"
 

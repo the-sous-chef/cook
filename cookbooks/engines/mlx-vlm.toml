@@ -27,3 +27,5 @@ version = "0.8.6"
 [tool.cook.target]
 os = "macos"
 arch = "aarch64"
+minimum-os = "15.0"
+prerequisites = ["uv"]

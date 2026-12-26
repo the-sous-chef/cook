@@ -5,6 +5,8 @@ engine = "splash"
 [tool.cook.target]
 os = "macos"
 arch = "aarch64"
+minimum-os = "26.4"
+minimum-apple-m = 3
 
 [tool.cook.release]
 version = "1.8.2"

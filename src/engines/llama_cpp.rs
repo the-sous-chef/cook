@@ -31,6 +31,7 @@ struct Server {
 }
 
 pub(super) struct LlamaCpp {
+    target: crate::requirements::Target,
     release: Release,
     server: Server,
     files: Vec<String>,
@@ -43,7 +44,7 @@ impl LlamaCpp {
         server: toml::Table,
         model: &Source,
     ) -> Result<Self> {
-        let release = Release::reviewed(NAME, ENGINE, parent)?;
+        let (release, target) = Release::reviewed(NAME, ENGINE, parent)?;
         let runtime: Runtime = runtime
             .try_into()
             .context("Invalid llama.cpp runtime settings")?;
@@ -60,6 +61,7 @@ impl LlamaCpp {
             "max-context must be between 1 and 1048576"
         );
         Ok(Self {
+            target,
             release,
             server,
             files: model
@@ -82,12 +84,8 @@ impl Engine for LlamaCpp {
         runtime::MAX_STARTUP
     }
 
-    fn check_platform(&self) -> Result<()> {
-        ensure!(
-            super::macos_version(NAME)? >= (13, 3),
-            "llama.cpp requires macOS 13.3 or later"
-        );
-        Ok(())
+    fn target(&self) -> &crate::requirements::Target {
+        &self.target
     }
 
     fn project(&self) -> runtime::Project<'_> {

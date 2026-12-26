@@ -165,6 +165,9 @@ impl Fetch<'_> {
         }
 
         if expected != Some(offset) {
+            if let Some(total) = expected {
+                super::check_space(self.snapshot, total - offset)?;
+            }
             let Some((response, start)) = self.get_bytes(url, offset, expected, required).await?
             else {
                 return Ok(None);

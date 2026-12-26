@@ -61,7 +61,7 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
         hf_token,
     } = job;
     let engine = recipe.engine.as_ref();
-    engine.check_platform()?;
+    recipe.check_platform()?;
     let deadline = Instant::now() + engine.startup_timeout();
     // One startup at a time. Established servers continue accepting requests,
     // and another startup cannot replace a victim during this retry loop.
@@ -106,7 +106,9 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
             return Err(error);
         }
         let error = error.context("Not enough memory to start the model");
-        if !could_fit(size, physical_memory())
+        // This retry heuristic only applies to a Mac's unified memory.
+        if !cfg!(target_os = "macos")
+            || !could_fit(size, crate::requirements::physical_memory())
             || cancel.is_cancelled()
             || Instant::now() >= deadline
         {
@@ -270,21 +272,6 @@ fn memory_failure(
         .iter()
         .any(|marker| text.contains(marker))
         || engine.memory_failure(&text)
-}
-
-fn physical_memory() -> Option<u64> {
-    let output = std::process::Command::new("/usr/sbin/sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
 }
 
 // A conservative retry gate, never an admission check. Disk size is only

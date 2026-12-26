@@ -1,6 +1,10 @@
 # https://huggingface.co/Qwen/Qwen3-0.6B-GGUF
 extends = "llama.cpp.toml"
 
+[requirements]
+# Pinned model snapshot, excluding the runtime.
+disk-bytes = 639_446_688
+
 [runtime]
 llama-cpp = "b13468"
 

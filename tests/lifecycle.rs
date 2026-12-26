@@ -822,6 +822,33 @@ async fn selected_recipe_controls_the_engine_request_logs_and_catalog() {
 }
 
 #[tokio::test]
+async fn minimum_ram_blocks_startup_before_installation() {
+    let fixture = Fixture::empty().await;
+    fixture.alias("oversized");
+    let path = fixture
+        .home
+        .path()
+        .join("cookbooks/models/oversized/oversized.toml");
+    let text = fs::read_to_string(&path).unwrap().replace(
+        "[requirements]",
+        "[requirements]\nminimum-ram-bytes = 9_000_000_000_000_000",
+    );
+    fs::write(path, text).unwrap();
+    let output = fixture
+        .server_command("up")
+        .arg("oversized")
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("9000000000000000 bytes RAM"), "{error}");
+    assert!(!fixture.home.path().join("runtime-path").exists());
+    assert!(!fixture.cached_snapshot().exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn unknown_or_unsafe_model_names_never_fall_back_to_lfm3() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -1159,6 +1186,9 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(catalog[0]["display_name"], "LFM3-1.7B");
     assert_eq!(catalog[0]["parameter_size"], "1.7B");
     assert_eq!(catalog[0]["recipe_quantization"], "4bit");
+    assert_eq!(catalog[0]["target"]["minimum-os"], "15.0");
+    assert_eq!(catalog[0]["requirements"]["disk-bytes"], 991_059_565);
+    assert!(catalog[0]["requirements"]["minimum-ram-bytes"].is_null());
     assert_eq!(catalog[0]["family"], "lfm");
     assert_eq!(catalog[0]["lab"], "Liquid AI");
     assert_eq!(catalog[0]["license"], "LFM Open License v1.0");
