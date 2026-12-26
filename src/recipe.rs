@@ -2,6 +2,7 @@ use std::{fmt, path::Path, str::FromStr};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     engines::{self, Engine},
@@ -104,8 +105,75 @@ impl fmt::Display for ModelName {
     }
 }
 
+pub const SHORT_VERSION: usize = 12;
+
+/// A pin constrains selection. It never becomes part of a worker or file name.
+#[derive(Clone, Debug)]
+pub(crate) struct Selection {
+    name: ModelName,
+    pin: Option<String>,
+}
+
+impl FromStr for Selection {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        let Some((name, pin)) = value.split_once('@') else {
+            return Ok(Self {
+                name: value.parse()?,
+                pin: None,
+            });
+        };
+        let hex = pin.strip_prefix("sha256:").unwrap_or(pin);
+        if !(SHORT_VERSION..=64).contains(&hex.len())
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "Expected {SHORT_VERSION} to 64 lowercase hexadecimal digits for the recipe version"
+            ));
+        }
+        Ok(Self {
+            name: name.parse()?,
+            pin: Some(hex.into()),
+        })
+    }
+}
+
+impl Selection {
+    pub fn load(self, home: &Path) -> Result<(Recipe, Option<String>)> {
+        let recipe = Recipe::load(home, &self.name)?;
+        if let Some(pin) = self.pin {
+            ensure!(
+                recipe.version.starts_with(&format!("sha256:{pin}")),
+                "Recipe version mismatch for {}. Requested {pin}, found {} locally",
+                self.name,
+                recipe.version
+            );
+            // Require the controller to resolve exactly what the client checked.
+            let expected = recipe.version.clone();
+            Ok((recipe, Some(expected)))
+        } else {
+            Ok((recipe, None))
+        }
+    }
+}
+
+// The fixed-size binary digests are always ordered model first, engine second.
+// Hash the original bytes, including comments, whitespace and line endings.
+fn version(model: &str, engine: &str) -> String {
+    let digest = Sha256::new()
+        .chain_update(Sha256::digest(model.as_bytes()))
+        .chain_update(Sha256::digest(engine.as_bytes()))
+        .finalize();
+    format!("sha256:{digest:x}")
+}
+
 pub(crate) struct Recipe {
     pub name: ModelName,
+    pub id: String,
+    pub version: String,
     pub model: Model,
     pub draft: Option<Source>,
     pub engine: Box<dyn Engine>,
@@ -357,8 +425,11 @@ impl Recipe {
                 "Main and draft models must differ"
             );
         }
+        let bundled = engines::definition(&child.extends)?;
+        let parent = local_override(home, "cookbooks/engines", &child.extends)?;
+        let version = version(&contents, parent.as_deref().unwrap_or(bundled));
         let engine = engines::resolve(
-            home,
+            parent,
             &child.extends,
             child.runtime,
             child.server,
@@ -373,6 +444,8 @@ impl Recipe {
         Ok(Self {
             requirements,
             name: name.clone(),
+            id: id.to_owned(),
+            version,
             model: child.model,
             draft: child.draft,
             engine,
@@ -594,6 +667,71 @@ mod tests {
             err.to_string()
                 .contains("cookbooks/models/small/small.toml")
         );
+    }
+
+    #[test]
+    fn pins_cannot_change_the_local_model_name_or_accept_partial_input() {
+        for input in [
+            "lfm3@",
+            "lfm3@123456789ab",
+            "lfm3@123456789abZ",
+            "lfm3@123456789abc@def",
+            "../evil@123456789abc",
+        ] {
+            assert!(input.parse::<Selection>().is_err(), "{input}");
+        }
+        assert!(
+            format!("lfm3@{}", "1".repeat(65))
+                .parse::<Selection>()
+                .is_err()
+        );
+        assert!("lfm3@123456789abc".parse::<ModelName>().is_err());
+    }
+
+    #[test]
+    fn version_matches_the_catalog_hash_contract() {
+        let model = "extends = \"example.toml\"\n";
+        let engine = "[tool.cook]\nengine = \"example\"\n";
+        assert_eq!(
+            version(model, engine),
+            "sha256:03b545f652719edef9a9e10b7a3872bdadacf3d3c465e51e7e536c6b90ca4d57"
+        );
+        assert_ne!(version(model, engine), version(engine, model));
+        assert_ne!(version(model, engine), version(model.trim(), engine));
+    }
+
+    #[test]
+    fn effective_files_determine_versions_even_for_matching_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let load = |id: &str| Recipe::load(home.path(), &id.parse().unwrap()).unwrap();
+        let base = load("qwen4");
+        assert_eq!(base.id, "qwen4-splash");
+        assert_eq!(base.version, load("qwen4-splash").version);
+        let mlx = load("qwen4-mlx");
+        assert_ne!(base.version, mlx.version);
+        let models = home.path().join(MODEL_DIR).join("qwen4");
+        security::private_dir(&models).unwrap();
+        let model = include_str!("../cookbooks/models/qwen4/qwen4-splash.toml");
+        let engine = include_str!("../cookbooks/engines/splash.toml");
+        let file = models.join("qwen4-splash.toml");
+        security::write(&file, model).unwrap();
+        assert_eq!(base.version, load("qwen4").version);
+        let changed = format!("# revision note\n{model}");
+        security::write(&file, &changed).unwrap();
+        let child = load("qwen4").version;
+        assert_ne!(base.version, child);
+        let parents = home.path().join("cookbooks/engines");
+        security::private_dir(&parents).unwrap();
+        let parent = format!("{engine}\n");
+        security::write(&parents.join("splash.toml"), &parent).unwrap();
+        let both = load("qwen4").version;
+        assert_eq!(both, version(&changed, &parent));
+        assert_ne!(both, child);
+        assert_eq!(mlx.version, load("qwen4-mlx").version);
+        security::write(&file, model).unwrap();
+        assert_ne!(base.version, load("qwen4").version);
+        security::write(&parents.join("splash.toml"), engine).unwrap();
+        assert_eq!(base.version, load("qwen4").version);
     }
 
     #[test]

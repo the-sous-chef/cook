@@ -20,7 +20,7 @@ use crate::{
 
 pub(super) const NAME: &str = "basalt";
 pub(super) const FILE: &str = "basalt.toml";
-const ENGINE: &str = include_str!("../../../cookbooks/engines/basalt.toml");
+pub(super) const ENGINE: &str = include_str!("../../../cookbooks/engines/basalt.toml");
 const SERVER: &str = include_str!("server.py");
 
 #[derive(Deserialize)]

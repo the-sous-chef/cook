@@ -4,7 +4,8 @@ use serde::Deserialize;
 use super::{FILE, NAME, VllmMetal};
 use crate::uv;
 
-const ENGINE: &str = include_str!("../../../cookbooks/engines/vllm-metal.toml");
+pub(in crate::engines) const ENGINE: &str =
+    include_str!("../../../cookbooks/engines/vllm-metal.toml");
 
 impl VllmMetal {
     pub(in crate::engines) fn resolve(

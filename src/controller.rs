@@ -45,6 +45,7 @@ struct Instance {
     // Each running model owns a socket slot. Pulls have no socket.
     slot: Option<usize>,
     model: ModelName,
+    version: String,
     started: Instant,
     sources: Vec<Source>,
     cancel: CancellationToken,
@@ -237,6 +238,7 @@ async fn handle(
             .map(|action| Request::Model {
                 model: ModelName::lfm3(),
                 action,
+                recipe_version: None,
                 progress: false,
                 hf_token: None,
             })
@@ -280,6 +282,7 @@ async fn handle(
         Ok(Request::Model {
             model,
             action,
+            recipe_version,
             progress,
             hf_token,
         }) => {
@@ -289,7 +292,7 @@ async fn handle(
             tokio::select! {
                 biased;
                 _ = read.fill_buf(), if !run => return Ok(()),
-                result = work(config, &state, model, run, hf_token, progress.then_some(&mut write)) => result,
+                result = work(config, &state, model, recipe_version, run, hf_token, progress.then_some(&mut write)) => result,
             }
         }
         Ok(Request::Remove { model }) => remove(&state, &model).await,
@@ -320,6 +323,7 @@ async fn work(
     config: Config,
     state: &State,
     model: ModelName,
+    recipe_version: Option<String>,
     run: bool,
     hf_token: Option<String>,
     mut display: Option<&mut tokio::net::unix::OwnedWriteHalf>,
@@ -348,6 +352,21 @@ async fn work(
                 reusable = None;
             }
         }
+        let recipe = Recipe::load(&config.home, &model)?;
+        if let Some(expected) = recipe_version {
+            anyhow::ensure!(
+                recipe.version == expected,
+                "Recipe version mismatch for {model}. Requested {expected}, controller found {}",
+                recipe.version
+            );
+        }
+        // Pull and load share a single catalog entry per name. Never relabel
+        // an active worker or attach to a load using a different recipe.
+        anyhow::ensure!(
+            jobs.active()
+                .all(|job| job.model != model || job.version == recipe.version),
+            "A different recipe version of {model} is active. Run 'cook down {model}' first"
+        );
         if let Some(index) = reusable {
             let job = &jobs.instances[index];
             anyhow::ensure!(
@@ -362,7 +381,6 @@ async fn work(
             }
             (job.phase.clone(), job.started, ready, puller)
         } else {
-            let recipe = Recipe::load(&config.home, &model)?;
             let sources = std::iter::once(&recipe.model.source)
                 .chain(&recipe.draft)
                 .cloned()
@@ -380,6 +398,7 @@ async fn work(
             let slot = run.then(|| jobs.next_slot());
             let history = state.history.clone();
             let started = Instant::now();
+            let version = recipe.version.clone();
             let task = tokio::spawn(async move {
                 let job = model::Job {
                     config: &worker_config,
@@ -409,6 +428,7 @@ async fn work(
             jobs.instances.push(Instance {
                 slot,
                 model: model.clone(),
+                version,
                 started,
                 sources,
                 cancel,

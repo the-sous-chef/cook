@@ -1147,6 +1147,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert!(!table.contains('\x1b'));
     for value in [
         "NAME",
+        "VERSION",
         "PARAMS",
         "SIZE",
         "QUANT",
@@ -1179,6 +1180,12 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(catalog[0]["context_length"], 8192);
     assert_eq!(catalog[0]["display_name"], "LFM3-1.7B");
     assert_eq!(catalog[0]["parameter_size"], "1.7B");
+    assert_eq!(catalog[0]["recipe_id"], "lfm3");
+    let version = catalog[0]["recipe_version"].as_str().unwrap();
+    let digest = version.strip_prefix("sha256:").unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(table.contains(&digest[..12]));
+    assert!(!table.contains(digest));
     assert_eq!(catalog[0]["recipe_quantization"], "4bit");
     assert_eq!(catalog[0]["target"]["minimum-os"], "15.0");
     assert_eq!(catalog[0]["requirements"]["disk-bytes"], 991_059_565);
@@ -2231,7 +2238,7 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
         b"No local models. Run 'cook pull lfm3' to download one\n"
     );
     let catalog = serde_json::json!([
-        {"name":"recent","parameter_size":"1.7B","size_bytes":991059565,"context_length":8192,"quantization":{"bits":4},"engine":"vllm-metal"},
+        {"name":"recent","recipe_version":format!("sha256:{}", "0123456789abcdef".repeat(4)),"parameter_size":"1.7B","size_bytes":991059565,"context_length":8192,"quantization":{"bits":4},"engine":"vllm-metal"},
         {"name":"older"}
     ]).to_string();
     fs::write(home.path().join("models.json"), &catalog).unwrap();
@@ -2244,6 +2251,7 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
         rows[1].split_whitespace().collect::<Vec<_>>(),
         [
             "recent",
+            "0123456789ab",
             "1.7B",
             "991.1",
             "MB",
@@ -2257,7 +2265,9 @@ async fn model_listing_is_read_only_preserves_order_and_never_starts_a_server() 
     );
     assert_eq!(
         rows[2].split_whitespace().collect::<Vec<_>>(),
-        ["older", "-", "-", "-", "-", "-", "-", "stopped", "never"]
+        [
+            "older", "-", "-", "-", "-", "-", "-", "-", "stopped", "never"
+        ]
     );
     let narrow = command().env("COLUMNS", "24").output().await.unwrap();
     assert!(narrow.status.success());
@@ -2979,6 +2989,99 @@ async fn local_parent_files_cannot_register_a_new_engine() {
     }
     assert!(!home.join("models").exists());
     assert!(!home.join("runtimes").exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn controller_checks_the_clients_full_recipe_version_before_download() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let fixture = Fixture::empty().await;
+    let mut stream = tokio::net::UnixStream::connect(fixture.home.path().join("control.sock"))
+        .await
+        .unwrap();
+    let request = serde_json::json!({"model": {
+        "model": "lfm3", "action": "pull", "recipe_version": format!("sha256:{}", "0".repeat(64))
+    }});
+    stream
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = String::new();
+    timeout(
+        Duration::from_secs(5),
+        BufReader::new(stream).read_line(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let result: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(result["ok"], false);
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("version mismatch")
+    );
+    assert!(!fixture.home.path().join("models").exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn recipe_pins_check_local_definitions_and_active_workers_without_replacing_weights() {
+    let fixture = Fixture::new().await;
+    assert!(fixture.run("pull").await.status.success());
+    let snapshot = fixture.cached_snapshot();
+    let manifest = fs::read(snapshot.join("complete.json")).unwrap();
+    let catalog = fixture.catalog().await;
+    let version = catalog[0]["recipe_version"].as_str().unwrap();
+    let short = &version.strip_prefix("sha256:").unwrap()[..12];
+
+    let pull = fixture
+        .server_command("pull")
+        .arg(format!("lfm3@{version}"))
+        .output()
+        .await
+        .unwrap();
+    assert!(pull.status.success(), "{pull:?}");
+    let loaded = fixture.up(&format!("lfm3@{short}")).await;
+    assert!(loaded.status.success(), "{loaded:?}");
+    assert_eq!(fixture.loaded().await, ["lfm3"]);
+
+    let parent = fixture
+        .home
+        .path()
+        .join("cookbooks/engines/vllm-metal.toml");
+    fs::write(
+        parent,
+        concat!(
+            include_str!("../cookbooks/engines/vllm-metal.toml"),
+            "\n# New comment\n"
+        ),
+    )
+    .unwrap();
+    let stale = fixture.up(&format!("lfm3@{short}")).await;
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("version mismatch"));
+    for verb in ["up", "pull"] {
+        let conflict = fixture.run(verb).await;
+        assert!(!conflict.status.success());
+        assert!(String::from_utf8_lossy(&conflict.stderr).contains("cook down lfm3"));
+    }
+    assert_eq!(fixture.catalog().await[0]["recipe_version"], version);
+    assert!(fixture.run("down").await.status.success());
+    let stale = fixture
+        .server_command("pull")
+        .arg(format!("lfm3@{version}"))
+        .output()
+        .await
+        .unwrap();
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("version mismatch"));
+    assert!(fixture.run("pull").await.status.success());
+    let updated = fixture.catalog().await;
+    assert_ne!(updated[0]["recipe_version"], version);
+    assert_eq!(updated[0]["revision"], catalog[0]["revision"]);
+    assert_eq!(fs::read(snapshot.join("complete.json")).unwrap(), manifest);
     fixture.finish().await;
 }
 

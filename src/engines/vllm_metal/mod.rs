@@ -10,6 +10,7 @@ use tokio::process::Command;
 
 use super::{Engine, Launch, Stage};
 use crate::{ModelName, artifacts, recipe::Role, runtime, security, uv};
+pub(super) use config::ENGINE;
 use config::{Dtype, ReasoningParser, Runtime, Server};
 
 pub(super) const NAME: &str = "vllm-metal";

@@ -11,7 +11,7 @@ use crate::{artifacts, preflight, recipe::Role, runtime, security, uv};
 
 pub(super) const NAME: &str = "mlx-vlm";
 pub(super) const FILE: &str = "mlx-vlm.toml";
-const ENGINE: &str = include_str!("../../../cookbooks/engines/mlx-vlm.toml");
+pub(super) const ENGINE: &str = include_str!("../../../cookbooks/engines/mlx-vlm.toml");
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]

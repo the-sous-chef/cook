@@ -11,12 +11,13 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     Config, ModelName, Request, connect_if_running, controller, exchange,
     history::{self, History, Quantization},
-    recipe::Source,
+    recipe::{SHORT_VERSION, Source},
 };
 
 #[derive(Deserialize)]
 struct TableModel {
     name: String,
+    recipe_version: Option<String>,
     source: Option<String>,
     revision: Option<String>,
     file: Option<String>,
@@ -125,9 +126,10 @@ fn table(models: &[TableModel], terminal_width: Option<usize>, links: bool) -> S
         return "No local models. Run 'cook pull lfm3' to download one\n".into();
     }
     let now = history::now();
-    const WEIGHTS: usize = 4;
+    const WEIGHTS: usize = 5;
     let header = [
         "NAME",
+        "VERSION",
         "PARAMS",
         "SIZE",
         "QUANT",
@@ -144,6 +146,14 @@ fn table(models: &[TableModel], terminal_width: Option<usize>, links: bool) -> S
         let (provider, url) = model.weights().unzip();
         let row = [
             model.name.clone(),
+            model
+                .recipe_version
+                .as_deref()
+                .and_then(|version| version.strip_prefix("sha256:"))
+                .filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|hex| &hex[..SHORT_VERSION])
+                .unwrap_or("-")
+                .to_owned(),
             model.parameter_size.clone().unwrap_or_else(|| "-".into()),
             model.size_bytes.map(size).unwrap_or_else(|| "-".into()),
             model
@@ -180,7 +190,7 @@ fn table(models: &[TableModel], terminal_width: Option<usize>, links: bool) -> S
         });
         (row, url)
     }));
-    let mut widths: [usize; 10] = std::array::from_fn(|i| {
+    let mut widths: [usize; 11] = std::array::from_fn(|i| {
         rows.iter()
             .map(|(row, _)| row[i].width())
             .max()
@@ -188,7 +198,7 @@ fn table(models: &[TableModel], terminal_width: Option<usize>, links: bool) -> S
     });
     let mut columns: Vec<usize> = (0..widths.len()).collect();
     if models.iter().all(|m| m.ready_at.is_none()) {
-        columns.remove(8);
+        columns.remove(9);
     }
     if let Some(limit) = terminal_width.filter(|&width| width > 0)
         && columns.iter().map(|&i| widths[i]).sum::<usize>() + (columns.len() - 1) * 2 > limit
@@ -201,7 +211,7 @@ fn table(models: &[TableModel], terminal_width: Option<usize>, links: bool) -> S
             *width = (*width).min(20);
         }
         // Keep name, parameters, size and status longest. At tiny widths only name remains.
-        for optional in [WEIGHTS, 5, 3, 9, 6, 8, 1, 2, 7] {
+        for optional in [WEIGHTS, 6, 4, 10, 7, 9, 1, 2, 3, 8] {
             let total = columns.iter().map(|&i| widths[i]).sum::<usize>() + (columns.len() - 1) * 2;
             if total <= limit {
                 break;
@@ -347,6 +357,7 @@ mod tests {
     fn resized_tables_fit_display_columns_and_preserve_essential_info() {
         let models = [TableModel {
             name: "org/a-very-long-model-name-with-a-specific-quantization-and-runtime".into(),
+            recipe_version: Some(format!("sha256:{}", "0123456789abcdef".repeat(4))),
             source: None,
             revision: None,
             file: None,
@@ -376,6 +387,8 @@ mod tests {
                 assert!(output.lines().nth(1).unwrap().contains("busy"));
             }
         }
+        let compact = table(&models, Some(80), false);
+        assert!(compact.contains("VERSION") && compact.contains("0123456789ab "));
         let full = table(&models, None, false);
         assert!(full.contains("PARAMS") && full.contains("1.7B"));
         let wide = full.lines().map(UnicodeWidthStr::width).max().unwrap();

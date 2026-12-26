@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::{
-    recipe::{self, Recipe, Role, Source},
+    recipe::{Recipe, Role, Source},
     runtime,
 };
 
@@ -23,8 +23,28 @@ pub(crate) fn reserved_name(name: &str) -> bool {
     )
 }
 
+// Select the reviewed file before opening a local override. Only these
+// filenames may be used as paths, even for an untrusted model recipe.
+pub(crate) fn definition(extends: &str) -> Result<&'static str> {
+    match extends {
+        basalt::FILE => Ok(basalt::ENGINE),
+        llama_cpp::FILE => Ok(llama_cpp::ENGINE),
+        mlx_vlm::FILE => Ok(mlx_vlm::ENGINE),
+        splash::FILE => Ok(splash::ENGINE),
+        vllm_metal::FILE => Ok(vllm_metal::ENGINE),
+        _ => bail!(
+            "Unsupported engine definition. Expected {}, {}, {}, {} or {}",
+            basalt::FILE,
+            mlx_vlm::FILE,
+            vllm_metal::FILE,
+            splash::FILE,
+            llama_cpp::FILE
+        ),
+    }
+}
+
 pub(crate) fn resolve(
-    home: &Path,
+    parent: Option<String>,
     extends: &str,
     runtime: toml::Table,
     server: toml::Table,
@@ -44,43 +64,31 @@ pub(crate) fn resolve(
                 draft.is_none(),
                 "Basalt packs do not accept a separate draft model"
             );
-            let parent = recipe::local_override(home, "cookbooks/engines", basalt::FILE)?;
             Ok(Box::new(basalt::Basalt::resolve(
                 parent, runtime, server, model,
             )?))
         }
         llama_cpp::FILE => {
             ensure!(draft.is_none(), "llama.cpp does not accept a draft model");
-            let parent = recipe::local_override(home, "cookbooks/engines", llama_cpp::FILE)?;
             Ok(Box::new(llama_cpp::LlamaCpp::resolve(
                 parent, runtime, server, model,
             )?))
         }
         mlx_vlm::FILE => {
             ensure!(draft.is_none(), "MLX-VLM does not accept a draft model");
-            let parent = recipe::local_override(home, "cookbooks/engines", mlx_vlm::FILE)?;
             Ok(Box::new(mlx_vlm::MlxVlm::resolve(parent, runtime, server)?))
         }
         splash::FILE => {
             ensure!(draft.is_some(), "Splash requires a pinned [draft] model");
-            let parent = recipe::local_override(home, "cookbooks/engines", splash::FILE)?;
             Ok(Box::new(splash::Splash::resolve(parent, runtime, server)?))
         }
         vllm_metal::FILE => {
             ensure!(draft.is_none(), "vLLM-Metal does not accept a draft model");
-            let parent = recipe::local_override(home, "cookbooks/engines", vllm_metal::FILE)?;
             Ok(Box::new(vllm_metal::VllmMetal::resolve(
                 parent, runtime, server,
             )?))
         }
-        _ => bail!(
-            "Unsupported engine definition. Expected {}, {}, {}, {} or {}",
-            basalt::FILE,
-            mlx_vlm::FILE,
-            vllm_metal::FILE,
-            splash::FILE,
-            llama_cpp::FILE
-        ),
+        _ => bail!("Unsupported engine definition"),
     }
 }
 

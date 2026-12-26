@@ -15,7 +15,7 @@ use crate::{
 
 pub(super) const NAME: &str = "llama.cpp";
 pub(super) const FILE: &str = "llama.cpp.toml";
-const ENGINE: &str = include_str!("../../cookbooks/engines/llama.cpp.toml");
+pub(super) const ENGINE: &str = include_str!("../../cookbooks/engines/llama.cpp.toml");
 const EXECUTABLE: &str = "llama-server";
 
 #[derive(Deserialize)]

@@ -83,6 +83,32 @@ version. There are no Python, vLLM, Metal, or PyTorch deployment pins in the
 parent. Security policy lives in the known engine handler and is enforced
 independently of the selected release versions.
 
+## Recipe versions
+
+Cook computes the version from the model TOML and the engine TOML named in
+`extends`. Local overrides count. A change to a shared engine updates every
+recipe that uses it. Restoring both files byte for byte restores the version.
+
+1. Hash the exact bytes of each file with SHA-256, including comments and line endings.
+2. Join the two 32-byte binary digests, model first and engine second.
+3. Hash those 64 bytes with SHA-256. Prefix the lowercase hex result with `sha256:`.
+
+Paths, aliases and Git commits are outside the hash. For example, `qwen4`
+and `qwen4-splash` have the same version when both select Splash.
+The weights have their own revision, so an edit to a server setting can
+change the recipe version while reusing the cached weights.
+
+`cook models` shows the first 12 hex digits under `VERSION`. To check a
+version, append `@` and those digits to the name in `cook pull` or `cook up`,
+for example `cook up qwen4-splash@6da974393566`. Cook accepts 12 to 64
+lowercase hex digits or the full `recipe_version` from `cook models --json`.
+Use the full value for reproducible scripts.
+
+The check applies to the recipe available locally. A mismatch stops the
+command before download. Cook cannot fetch older recipes. If the active
+model uses a different version, run `cook down <name>` before switching.
+Use the name alone for the API and `cook down`.
+
 ## Runtime pins
 
 The vLLM-Metal child declares its exact combination in `[runtime]`, `[runtime.vllm]`,
@@ -406,7 +432,7 @@ the new binary. Cook leaves any old `COOK_HOME/api-key` file untouched and
 ignores it.
 
 `cook models` lists local models in order of most recent use. The table
-shows name, parameter size, disk size, quantization, weights provider,
+shows name, recipe version, parameter size, disk size, quantization, weights provider,
 context length, engine, status and last use. For Qwen4, `PARAMS` shows the
 main model's total parameter count (`35B`). On Splash, `SIZE` includes the
 downloaded draft as well.
@@ -453,6 +479,8 @@ The native `GET /models` endpoint returns an array of model records in that same
 | Field | Meaning |
 | --- | --- |
 | `name` | Cook model name, such as `lfm3`. |
+| `recipe_id` | Resolved recipe filename stem, such as `qwen4-splash` for `qwen4`. |
+| `recipe_version` | Full [recipe version](#recipe-versions) recorded for this entry, or null if unknown. |
 | `created` | When this model was first cached locally, as Unix seconds. |
 | `updated` | When cached artifacts or selected model metadata last changed, as Unix seconds. |
 | `last_used` | Most recent successful load or accepted inference, as Unix seconds; null if unknown or unused. |

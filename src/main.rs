@@ -31,7 +31,7 @@ use tokio::{
 };
 
 use lifetime::Ttl;
-use recipe::{ModelName, Recipe};
+use recipe::{ModelName, Selection};
 
 #[derive(Parser)]
 #[command(color = clap::ColorChoice::Never, version, about = "Run models from cookbooks. Use them anywhere")]
@@ -45,7 +45,8 @@ enum Action {
     /// Load a model and optionally generate one response
     #[command(aliases = ["load", "serve", "run"])]
     Up {
-        model: ModelName,
+        /// Local model name, optionally followed by @version
+        model: Selection,
         /// Prompt text or - to read stdin. Omit to load without generating
         prompt: Option<String>,
         /// Enable or disable thinking for this request (default: model preference)
@@ -61,7 +62,10 @@ enum Action {
     /// Stop serving a model and cancel any pulls for it
     Down { model: ModelName },
     /// Download a model
-    Pull { model: ModelName },
+    Pull {
+        /// Local model name, optionally followed by @version
+        model: Selection,
+    },
     /// Stop a model and remove its log and unshared model files
     #[command(visible_alias = "rm")]
     Remove { model: ModelName },
@@ -164,6 +168,8 @@ pub(crate) enum Request {
     Model {
         model: ModelName,
         action: ModelAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recipe_version: Option<String>,
         #[serde(default)]
         progress: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -285,11 +291,11 @@ async fn run() -> Result<()> {
                 .record(&config.home);
         }),
         Action::Pull { model } => {
-            Recipe::load(&config.home, &model)?;
+            let (recipe, pin) = model.load(&config.home)?;
             // Dropping this request closes only our connection and clears
             // terminal progress. The controller owns the shared download.
             tokio::select! {
-                result = prepare_model(&config, model, ModelAction::Pull) => notice(&result?),
+                result = prepare_model(&config, recipe.name, ModelAction::Pull, pin) => notice(&result?),
                 interrupted = tokio::signal::ctrl_c() => {
                     interrupted?;
                     std::process::exit(130);
@@ -305,7 +311,8 @@ async fn run() -> Result<()> {
             ttl,
         } => {
             let prompt = prompt.map(inference::read_prompt).transpose()?;
-            let recipe = Recipe::load(&config.home, &model)?;
+            let (recipe, pin) = model.load(&config.home)?;
+            let model = recipe.name.clone();
             recipe.check_platform()?;
             if !quiet
                 && let Some(warning) = recipe
@@ -314,7 +321,7 @@ async fn run() -> Result<()> {
             {
                 eprintln!("Warning for {model}. {warning}");
             }
-            let ready = prepare_model(&config, model, ModelAction::Load { ttl }).await?;
+            let ready = prepare_model(&config, model, ModelAction::Load { ttl }, pin).await?;
             if let Some(prompt) = prompt {
                 inference::generate(&config, &recipe, &prompt, thinking, ttl).await
             } else {
@@ -356,6 +363,7 @@ async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
         Some(model) => Request::Model {
             model,
             action: ModelAction::StopModel,
+            recipe_version: None,
             progress: false,
             hf_token: None,
         },
@@ -375,7 +383,12 @@ async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
     Ok(())
 }
 
-async fn prepare_model(config: &Config, model: ModelName, action: ModelAction) -> Result<String> {
+async fn prepare_model(
+    config: &Config,
+    model: ModelName,
+    action: ModelAction,
+    recipe_version: Option<String>,
+) -> Result<String> {
     let (stream, _) = connect_or_launch(config).await?;
     exchange(
         config,
@@ -383,6 +396,7 @@ async fn prepare_model(config: &Config, model: ModelName, action: ModelAction) -
         Request::Model {
             model,
             action,
+            recipe_version,
             progress: progress::Line::enabled(),
             // The controller can outlive this shell, login, or account.
             hf_token: artifacts::auth::token(),
@@ -488,7 +502,12 @@ async fn exchange(config: &Config, stream: UnixStream, request: Request) -> Resu
         && response
             .message
             .starts_with("Invalid control request: unknown variant `model`")
-        && let Request::Model { model, action, .. } = &request
+        && let Request::Model {
+            model,
+            action,
+            recipe_version: None,
+            ..
+        } = &request
     {
         if model.as_str() != ModelName::LFM3 {
             bail!("The running Cook server only supports LFM3. Run `cook stop`, then retry");

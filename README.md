@@ -173,7 +173,12 @@ cook rm lfm3        # Stop the model and delete its local files
 cook stop           # Stop Cook and all model work
 ```
 
-`cook models` shows the main model's parameter size under `PARAMS` (for
+`cook models` shows the first 12 digits of the [recipe version](docs/cookbook.md#recipe-versions)
+under `VERSION`. Use `cook up <name>@<version>` or `cook pull <name>@<version>`
+to check a local recipe before running it. The JSON output includes the
+full `recipe_version` and resolved `recipe_id`.
+
+The table shows the main model's parameter size under `PARAMS` (for
 example, `1.7B`) and the total size of its downloaded files under `SIZE`.
 The `WEIGHTS` column shows the provider. In terminals that support
 hyperlinks, click `huggingface` to open the downloaded revision.

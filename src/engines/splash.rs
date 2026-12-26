@@ -11,7 +11,7 @@ use crate::{native::Release, recipe::Role, runtime, security};
 
 pub(super) const NAME: &str = "splash";
 pub(super) const FILE: &str = "splash.toml";
-const ENGINE: &str = include_str!("../../cookbooks/engines/splash.toml");
+pub(super) const ENGINE: &str = include_str!("../../cookbooks/engines/splash.toml");
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
