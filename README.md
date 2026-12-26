@@ -19,7 +19,7 @@ NVIDIA Blackwell on Linux. Build it with Rust and Cargo using `cargo build --loc
 Cook estimates minimum RAM for the Mac recipes from the weights and a
 [buffer for the configured context](docs/cookbook-fields.md#hardware-requirements).
 If the machine has less RAM, `cook up` warns and continues. Use
-`cook up qwen4 --ignore-memory-warning` to silence the warning.
+`cook up qwen4 --quiet` or `cook up qwen4 -q` to silence the warning.
 `cook models --json` shows the estimates for downloaded models.
 
 The [Qwen4 recipes](cookbooks/models/qwen4/) share a directory. `cook up qwen4`

@@ -128,7 +128,7 @@ Actual usage depends on resident weights, runtime allocations, other application
 and workload. The estimates cannot guarantee a successful load.
 
 When installed RAM falls below the estimate, `cook up` prints a warning to
-stderr and continues automatically. Pass `--ignore-memory-warning` to silence it.
+stderr and continues automatically. Pass `--quiet` or `-q` to silence it.
 Platform and dedicated GPU requirements still apply. `cook pull` can fetch
 files for another machine. Both commands check storage for a cold cache
 and the remaining bytes of each weight during transfer.

@@ -834,14 +834,11 @@ async fn low_ram_warns_on_stderr_and_does_not_block_the_controller() {
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Estimated minimum RAM"));
     assert!(!String::from_utf8_lossy(&output.stdout).contains("Warning"));
-    let quiet = fixture
-        .command("up")
-        .arg("--ignore-memory-warning")
-        .output()
-        .await
-        .unwrap();
-    assert!(quiet.status.success(), "{quiet:?}");
-    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("Estimated minimum RAM"));
+    for flag in ["--quiet", "-q"] {
+        let quiet = fixture.command("up").arg(flag).output().await.unwrap();
+        assert!(quiet.status.success(), "{quiet:?}");
+        assert!(!String::from_utf8_lossy(&quiet.stderr).contains("Estimated minimum RAM"));
+    }
     fixture.finish().await;
 }
 
