@@ -5,8 +5,9 @@ extends = "llama.cpp.toml"
 [requirements]
 # Pinned model snapshot, excluding the runtime.
 disk-bytes = 35_184_587_040
-# Tested on a 64 GiB M5 Pro with short prompts. Minimum and full-context use are unknown.
-recommended-ram-bytes = 68_719_476_736
+# Model weights plus a rough context buffer for one request.
+weight-bytes = 35_184_587_040
+context-bytes-per-token = 65_536
 
 [runtime]
 llama-cpp = "b13468"

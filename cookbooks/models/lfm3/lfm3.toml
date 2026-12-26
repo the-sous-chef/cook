@@ -5,6 +5,9 @@ extends = "vllm-metal.toml"
 [requirements]
 # Pinned model snapshot, excluding the runtime.
 disk-bytes = 991_059_565
+# Model weights plus a rough context buffer for one request.
+weight-bytes = 973_083_386
+context-bytes-per-token = 65_536
 
 [runtime]
 python = "3.12"

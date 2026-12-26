@@ -51,6 +51,9 @@ enum Action {
         /// Enable or disable thinking for this request (default: model preference)
         #[arg(long, requires = "prompt")]
         thinking: Option<bool>,
+        /// Suppress the advisory RAM estimate when starting a model
+        #[arg(long)]
+        ignore_memory_warning: bool,
         /// Idle timeout (default: 5m); seconds, or s/m/h suffix; 0 disables it
         #[arg(long)]
         ttl: Option<Ttl>,
@@ -298,11 +301,19 @@ async fn run() -> Result<()> {
             model,
             prompt,
             thinking,
+            ignore_memory_warning,
             ttl,
         } => {
             let prompt = prompt.map(inference::read_prompt).transpose()?;
             let recipe = Recipe::load(&config.home, &model)?;
             recipe.check_platform()?;
+            if !ignore_memory_warning
+                && let Some(warning) = recipe
+                    .requirements
+                    .ram_warning(requirements::physical_memory())
+            {
+                eprintln!("Warning for {model}. {warning}");
+            }
             let ready = prepare_model(&config, model, ModelAction::Load { ttl }).await?;
             if let Some(prompt) = prompt {
                 inference::generate(&config, &recipe, &prompt, thinking, ttl).await

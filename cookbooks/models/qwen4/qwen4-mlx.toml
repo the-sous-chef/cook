@@ -4,8 +4,9 @@ extends = "mlx-vlm.toml"
 [requirements]
 # Pinned model snapshot, excluding the runtime.
 disk-bytes = 32_179_111_541
-# Tested on a 64 GiB M5 Pro with short prompts. Minimum and full-context use are unknown.
-recommended-ram-bytes = 68_719_476_736
+# Model weights plus a rough context buffer for one request.
+weight-bytes = 32_154_957_785
+context-bytes-per-token = 65_536
 
 [runtime]
 mlx-vlm = "0.8.6"

@@ -92,28 +92,46 @@ executes strings from the list.
 # Model
 [requirements]
 disk-bytes = 32_969_439_941
-recommended-ram-bytes = 68_719_476_736
+weight-bytes = 32_945_284_113
+context-bytes-per-token = 65_536
 ```
 
 | Recipe field | Meaning |
 | --- | --- |
 | `disk-bytes` | Total bytes for the selected model files, metadata and optional draft on an empty cache. Budget additional space for runtime installation. |
-| `minimum-ram-bytes`, `minimum-vram-bytes` | Hard capacity requirements for host memory and dedicated GPU memory. |
+| `weight-bytes` | Size of the selected weights including any draft weights. Exclude tokenizer files and other metadata. |
+| `context-bytes-per-token` | Approximate extra RAM per token of serving context. Set both this and `weight-bytes` to calculate the minimum RAM estimate. |
+| `minimum-ram-bytes` | Advisory RAM estimate. Set a fixed value only when omitting the two calculation inputs. |
+| `minimum-vram-bytes` | Required capacity of a dedicated GPU. Omit on Apple Silicon. |
 | `recommended-ram-bytes`, `recommended-vram-bytes` | Guidance for choosing a machine. Each recommendation must be at least the corresponding minimum. |
 | `requires-ssd` | The serving profile needs SSD storage even with cached weights. Check the model volume manually. Cook does not probe its storage medium. |
 | `[[requirements.memory-estimates]]` | One estimate per token `context` with `ram-bytes`, `vram-bytes` or both. List contexts in increasing order up to the model limit. These estimates are advisory. |
 
 Use positive integer bytes. Omit unknown values. Apple Silicon shares
-memory between the CPU and GPU, so only declare RAM. The 64 GiB guidance
-for the three Mac Qwen4 recipes comes from short prompts on an M5 Pro.
-The minimum and the peak at full context remain unknown. A download size
-alone says little about peak memory. When changing weights, quantization
-or context, review the measurements again.
+memory between the CPU and GPU, so only declare RAM.
 
-`cook up` checks the engine target and known memory minimums before
-runtime setup. `cook pull` can fetch files for another machine. Both
-commands check storage for a cold cache and check the remaining bytes
-of each weight during a transfer. A cached snapshot incurs no download.
+### Estimating minimum RAM
+
+For one request, Cook uses `weight-bytes + context-bytes-per-token × serving context`.
+The Mac recipes use 64 KiB per token as a rough allowance. Cook uses
+`server.max-context` or vLLM-Metal's `server.max-model-len`, including
+local overrides. If the context is unknown the estimate stays unset.
+
+| Recipe | Weight files | Context | Buffer | Estimated minimum RAM |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 Splash including DFlash2 | 32,945,284,113 bytes | 32,768 | 2 GiB | 32.7 GiB |
+| Qwen4 MLX-VLM | 32,154,957,785 bytes | 32,768 | 2 GiB | 31.9 GiB |
+| Qwen4 Unsloth | 35,184,587,040 bytes | 8,192 | 0.5 GiB | 33.3 GiB |
+
+`cook models --json` reports the calculated value as `requirements.minimum-ram-bytes`.
+Actual usage depends on resident weights, runtime allocations, other applications
+and workload. The estimates cannot guarantee a successful load.
+
+When installed RAM falls below the estimate, `cook up` prints a warning to
+stderr and continues automatically. Pass `--ignore-memory-warning` to silence it.
+Platform and dedicated GPU requirements still apply. `cook pull` can fetch
+files for another machine. Both commands check storage for a cold cache
+and the remaining bytes of each weight during transfer.
 
 ## Model files
 

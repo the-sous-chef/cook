@@ -365,11 +365,13 @@ impl Recipe {
             &child.model.source,
             child.draft.as_ref(),
         )?;
-        child
-            .requirements
-            .validate(engine.target(), child.model.metadata.limits.context)?;
+        let requirements = child.requirements.resolve(
+            engine.target(),
+            child.model.metadata.limits.context,
+            engine.context_length(),
+        )?;
         Ok(Self {
-            requirements: child.requirements,
+            requirements,
             name: name.clone(),
             model: child.model,
             draft: child.draft,

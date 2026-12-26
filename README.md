@@ -16,10 +16,11 @@ NVIDIA Blackwell on Linux. Build it with Rust and Cargo using `cargo build --loc
 | [`qwen4-mlx`](cookbooks/models/qwen4/qwen4-mlx.toml) | [MLX-VLM 0.8.6](https://pypi.org/project/mlx-vlm/0.8.6/) | Apple Silicon, macOS 15 or later and `uv` on your `PATH` | 32.2 GB |
 | [`qwen4-basalt`](cookbooks/models/qwen4/qwen4-basalt.toml) | [Basalt 0.10.0](https://github.com/jesdga95/basalt/releases/tag/v0.10.0) | [Linux with Blackwell SM 120 or 121](docs/cookbook-fields.md#basalt-settings), cuBLAS 13, SSD and `uv` | 34.4 GB |
 
-The [hardware requirements](docs/cookbook-fields.md#hardware-requirements) live in
-the engine and model files. The Mac Qwen4 recipes recommend the 64 GiB
-configuration tested with short prompts. Their minimum RAM is unknown.
-`cook models --json` shows the requirements for downloaded models.
+Cook estimates minimum RAM for the Mac recipes from the weights and a
+[buffer for the configured context](docs/cookbook-fields.md#hardware-requirements).
+If the machine has less RAM, `cook up` warns and continues. Use
+`cook up qwen4 --ignore-memory-warning` to silence the warning.
+`cook models --json` shows the estimates for downloaded models.
 
 The [Qwen4 recipes](cookbooks/models/qwen4/) share a directory. `cook up qwen4`
 selects `qwen4-splash` by default. You can use the full recipe name to

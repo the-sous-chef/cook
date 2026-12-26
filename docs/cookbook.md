@@ -163,8 +163,10 @@ for the engine to become ready. It also applies to a standalone `cook pull`.
 ## Hardware requirements
 
 The parent sets platform requirements in `[tool.cook.target]`. Model
-recipes set disk space, memory minimums, recommendations and context
-estimates in `[requirements]`. See the [field reference](cookbook-fields.md#hardware-requirements).
+recipes set disk space and memory guidance in `[requirements]`. On a Mac,
+Cook [estimates minimum RAM](cookbook-fields.md#estimating-minimum-ram)
+from the selected weights and serving context. If RAM falls short, Cook
+warns and continues.
 For existing vLLM-Metal overrides, remove `runtime.minimum-macos` from
 the model and use the current parent. Its `minimum-os` includes the minor version.
 

@@ -4,8 +4,9 @@ extends = "splash.toml"
 [requirements]
 # Pinned model snapshot and DFlash2, excluding the runtime.
 disk-bytes = 32_969_439_941
-# Tested on a 64 GiB M5 Pro with short prompts. Minimum and full-context use are unknown.
-recommended-ram-bytes = 68_719_476_736
+# Main and DFlash2 weights plus a rough context buffer for one request.
+weight-bytes = 32_945_284_113
+context-bytes-per-token = 65_536
 
 [runtime]
 splash = "1.8.2"

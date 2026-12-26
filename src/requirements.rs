@@ -42,6 +42,8 @@ pub(crate) struct Accelerator {
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct Requirements {
     pub disk_bytes: Option<u64>,
+    weight_bytes: Option<u64>,
+    context_bytes_per_token: Option<u64>,
     minimum_ram_bytes: Option<u64>,
     recommended_ram_bytes: Option<u64>,
     minimum_vram_bytes: Option<u64>,
@@ -59,7 +61,54 @@ struct Estimate {
 }
 
 impl Requirements {
-    pub fn validate(&self, target: &Target, max_context: Option<u32>) -> Result<()> {
+    // The context buffer is a sizing hint for one request, not a measured peak.
+    // Derive it again after resolving local server settings.
+    pub fn resolve(
+        mut self,
+        target: &Target,
+        max_context: Option<u32>,
+        serving: Option<u32>,
+    ) -> Result<Self> {
+        match (self.weight_bytes, self.context_bytes_per_token) {
+            (None, None) => {}
+            (Some(weights), Some(buffer)) if weights > 0 && buffer > 0 => {
+                ensure!(
+                    self.minimum_ram_bytes.is_none(),
+                    "Choose either minimum-ram-bytes or a weight and context estimate"
+                );
+                ensure!(
+                    self.disk_bytes.is_none_or(|size| weights <= size),
+                    "weight-bytes exceeds disk-bytes"
+                );
+                if let Some(tokens) = serving {
+                    self.minimum_ram_bytes = Some(
+                        buffer
+                            .checked_mul(u64::from(tokens))
+                            .and_then(|bytes| weights.checked_add(bytes))
+                            .context("RAM estimate overflow")?,
+                    );
+                }
+            }
+            _ => bail!("weight-bytes and context-bytes-per-token must both be positive"),
+        }
+        self.validate(target, max_context)?;
+        Ok(self)
+    }
+
+    pub fn ram_warning(&self, installed: Option<u64>) -> Option<String> {
+        let (estimate, installed) = (self.minimum_ram_bytes?, installed?);
+        if installed >= estimate {
+            return None;
+        }
+        let gib = |bytes: u64| bytes as f64 / (1_u64 << 30) as f64;
+        Some(format!(
+            "Estimated minimum RAM is {:.1} GiB. This machine has {:.1} GiB. Continuing anyway.",
+            gib(estimate),
+            gib(installed)
+        ))
+    }
+
+    fn validate(&self, target: &Target, max_context: Option<u32>) -> Result<()> {
         ensure!(self.disk_bytes != Some(0), "disk-bytes must be positive");
         for (kind, min, recommended) in [
             ("RAM", self.minimum_ram_bytes, self.recommended_ram_bytes),
@@ -244,13 +293,6 @@ impl Target {
                 )?;
             }
         }
-        if let Some(minimum) = requirements.minimum_ram_bytes {
-            let ram = physical_memory().context("Cannot determine installed RAM")?;
-            ensure!(
-                ram >= minimum,
-                "Recipe requires {minimum} bytes RAM, detected {ram}"
-            );
-        }
         Ok(())
     }
 
@@ -368,19 +410,47 @@ mod tests {
     }
 
     #[test]
+    fn ram_estimate_uses_the_configured_context_and_only_warns_below_it() {
+        let mac = target(include_str!("../cookbooks/engines/splash.toml"));
+        let resolve = |text: &str, tokens| -> Result<Requirements> {
+            toml::from_str::<Requirements>(text)?.resolve(&mac, Some(1048576), tokens)
+        };
+        let input = "weight-bytes=32154957785\ncontext-bytes-per-token=65536";
+        let normal = resolve(input, Some(32768)).unwrap();
+        assert_eq!(normal.minimum_ram_bytes, Some(34_302_441_433));
+        let smaller = resolve(input, Some(8192)).unwrap();
+        assert_eq!(smaller.minimum_ram_bytes, Some(32_691_828_697));
+        assert!(normal.ram_warning(Some(32_691_828_697)).is_some());
+        assert!(smaller.ram_warning(Some(32_691_828_697)).is_none());
+        assert!(normal.ram_warning(None).is_none());
+        assert!(resolve(input, None).unwrap().minimum_ram_bytes.is_none());
+        for fields in [
+            "weight-bytes=1",
+            "weight-bytes=0\ncontext-bytes-per-token=1",
+            "context-bytes-per-token=0",
+            "weight-bytes=2\ncontext-bytes-per-token=1\ndisk-bytes=1",
+            "weight-bytes=2\ncontext-bytes-per-token=1\nminimum-ram-bytes=4",
+            "weight-bytes=2\ncontext-bytes-per-token=9223372036854775807",
+        ] {
+            assert!(resolve(fields, Some(32768)).is_err(), "{fields}");
+        }
+    }
+
+    #[test]
     fn catalog_has_protected_platforms_and_snapshot_sizes() {
         use crate::recipe::Recipe;
         let home = tempfile::tempdir().unwrap();
-        for (id, size, floor) in [
-            ("lfm3", 991_059_565, (15, 0, 0)),
-            ("qwen3", 639_446_688, (13, 3, 0)),
-            ("qwen4", 32_969_439_941, (26, 4, 0)),
-            ("qwen4-mlx", 32_179_111_541, (15, 0, 0)),
+        for (id, size, floor, ram) in [
+            ("lfm3", 991_059_565, (15, 0, 0), 1_509_954_298),
+            ("qwen3", 639_446_688, (13, 3, 0), 1_176_317_600),
+            ("qwen4", 32_969_439_941, (26, 4, 0), 35_092_767_761),
+            ("qwen4-mlx", 32_179_111_541, (15, 0, 0), 34_302_441_433),
         ] {
             let recipe = Recipe::load(home.path(), &id.parse().unwrap()).unwrap();
             assert_eq!(recipe.requirements.disk_bytes, Some(size));
             assert_eq!(recipe.engine.target().macos_floor().unwrap(), floor);
-            assert!(recipe.requirements.minimum_ram_bytes.is_none());
+            assert_eq!(recipe.requirements.minimum_ram_bytes, Some(ram));
+            assert!(recipe.requirements.recommended_ram_bytes.is_none());
         }
         let basalt = Recipe::load(home.path(), &"qwen4-basalt".parse().unwrap()).unwrap();
         assert!(basalt.requirements.requires_ssd);

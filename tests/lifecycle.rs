@@ -822,29 +822,26 @@ async fn selected_recipe_controls_the_engine_request_logs_and_catalog() {
 }
 
 #[tokio::test]
-async fn minimum_ram_blocks_startup_before_installation() {
-    let fixture = Fixture::empty().await;
-    fixture.alias("oversized");
-    let path = fixture
-        .home
-        .path()
-        .join("cookbooks/models/oversized/oversized.toml");
+async fn low_ram_warns_on_stderr_and_does_not_block_the_controller() {
+    let fixture = Fixture::new().await;
+    let path = fixture.home.path().join("cookbooks/models/lfm3/lfm3.toml");
     let text = fs::read_to_string(&path).unwrap().replace(
-        "[requirements]",
-        "[requirements]\nminimum-ram-bytes = 9_000_000_000_000_000",
+        "context-bytes-per-token = 65_536",
+        "context-bytes-per-token = 1_000_000_000_000",
     );
     fs::write(path, text).unwrap();
-    let output = fixture
-        .server_command("up")
-        .arg("oversized")
+    let output = fixture.run("up").await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Estimated minimum RAM"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Warning"));
+    let quiet = fixture
+        .command("up")
+        .arg("--ignore-memory-warning")
         .output()
         .await
         .unwrap();
-    assert!(!output.status.success());
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("9000000000000000 bytes RAM"), "{error}");
-    assert!(!fixture.home.path().join("runtime-path").exists());
-    assert!(!fixture.cached_snapshot().exists());
+    assert!(quiet.status.success(), "{quiet:?}");
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("Estimated minimum RAM"));
     fixture.finish().await;
 }
 
@@ -1188,7 +1185,11 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     assert_eq!(catalog[0]["recipe_quantization"], "4bit");
     assert_eq!(catalog[0]["target"]["minimum-os"], "15.0");
     assert_eq!(catalog[0]["requirements"]["disk-bytes"], 991_059_565);
-    assert!(catalog[0]["requirements"]["minimum-ram-bytes"].is_null());
+    assert_eq!(
+        catalog[0]["requirements"]["minimum-ram-bytes"],
+        1_509_954_298
+    );
+    assert_eq!(catalog[0]["requirements"]["weight-bytes"], 973_083_386);
     assert_eq!(catalog[0]["family"], "lfm");
     assert_eq!(catalog[0]["lab"], "Liquid AI");
     assert_eq!(catalog[0]["license"], "LFM Open License v1.0");
