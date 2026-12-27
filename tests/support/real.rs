@@ -16,10 +16,14 @@ pub struct Cook {
 
 impl Cook {
     pub fn new() -> Result<Self> {
+        Self::new_in("/tmp")
+    }
+
+    pub fn new_in(root: impl AsRef<std::path::Path>) -> Result<Self> {
         let home = tempfile::Builder::new()
             .prefix("cook-live-")
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")?;
+            .tempdir_in(root)?;
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         eprintln!("Testing {} on port {port}", home.path().display());
         Ok(Self { home, port })

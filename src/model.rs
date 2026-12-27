@@ -88,7 +88,7 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
             return Ok(());
         }
         anyhow::ensure!(Instant::now() < deadline, "Model startup timed out");
-        let socket = EngineSocket::new(&config.engine_socket(slot))?;
+        let socket = EngineSocket::new(&config.engine_socket(slot), engine.project())?;
         let launch = Launch {
             recipe,
             runtime: &runtime,
@@ -280,22 +280,33 @@ fn could_fit(bytes: u64, total: Option<u64>) -> bool {
     total.is_some_and(|total| bytes > 0 && bytes < total)
 }
 
-struct EngineSocket(std::path::PathBuf);
+struct EngineSocket(std::path::PathBuf, Option<tempfile::TempDir>);
 
 impl EngineSocket {
-    fn new(path: &Path) -> Result<Self> {
+    fn new(path: &Path, project: crate::runtime::Project<'_>) -> Result<Self> {
+        // A container needs a writable mount for its socket. Never mount the
+        // controller's directory, which contains keys and other engine sockets.
+        if matches!(project, crate::runtime::Project::Podman(_)) {
+            let dir = tempfile::Builder::new()
+                .prefix("e-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(path.parent().context("Missing socket directory")?)?;
+            return Ok(Self(dir.path().join("s"), Some(dir)));
+        }
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("Cannot remove stale engine socket"),
         }
-        Ok(Self(path.to_path_buf()))
+        Ok(Self(path.to_path_buf(), None))
     }
 }
 
 impl Drop for EngineSocket {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if self.1.is_none() {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 }
 

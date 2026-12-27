@@ -126,7 +126,13 @@ impl Fetch<'_> {
         required: bool,
         transfer: &mut Transfer,
     ) -> Result<Option<u64>> {
-        let weight = if self.selected_files.is_some() || name.ends_with(".safetensors") {
+        let weight = if self.source.is_halogen() {
+            let (size, sha256) = crate::engines::halogen::digest(name)?;
+            Some(Weight {
+                size,
+                sha256: sha256.to_owned(),
+            })
+        } else if self.selected_files.is_some() || name.ends_with(".safetensors") {
             let response = self
                 .request(self.hub.head(url))
                 .await?

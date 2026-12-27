@@ -22,7 +22,18 @@ pub(crate) enum Target {
         #[serde(default)]
         prerequisites: Vec<String>,
     },
-    Linux {
+    Linux(LinuxTarget),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(untagged, rename_all_fields = "kebab-case", deny_unknown_fields)]
+pub(crate) enum LinuxTarget {
+    StrixHalo {
+        arch: String,
+        gfx: String,
+        prerequisites: Vec<String>,
+    },
+    Nvidia {
         arch: BTreeMap<String, Accelerator>,
         minimum_nvidia_driver: String,
         #[serde(default)]
@@ -194,12 +205,18 @@ impl Target {
                 );
                 version(minimum_os)?;
             }
-            Self::Linux {
+            Self::Linux(LinuxTarget::StrixHalo { arch, gfx, .. }) => {
+                ensure!(
+                    arch == "x86_64" && gfx == "gfx1151",
+                    "Invalid Strix Halo target"
+                );
+            }
+            Self::Linux(LinuxTarget::Nvidia {
                 arch,
                 minimum_nvidia_driver,
                 driver_branch_minimum,
                 ..
-            } => {
+            }) => {
                 ensure!(!arch.is_empty(), "Missing Linux architecture targets");
                 version(minimum_nvidia_driver)?;
                 for (branch, floor) in driver_branch_minimum {
@@ -255,7 +272,14 @@ impl Target {
                     );
                 }
             }
-            Self::Linux { arch, .. } => {
+            Self::Linux(LinuxTarget::StrixHalo { arch, gfx, .. }) => {
+                ensure!(
+                    cfg!(target_os = "linux") && cpu == arch,
+                    "{engine} requires native Linux on AMD Strix Halo ({gfx})"
+                );
+                crate::engines::halogen::render_device()?;
+            }
+            Self::Linux(LinuxTarget::Nvidia { arch, .. }) => {
                 ensure!(
                     cfg!(target_os = "linux"),
                     "{engine} requires Linux with an NVIDIA Blackwell GPU"
@@ -297,12 +321,12 @@ impl Target {
     }
 
     fn check_gpu(&self, cpu: &str, gpu: &str, vram: Option<u64>) -> Result<()> {
-        let Self::Linux {
+        let Self::Linux(LinuxTarget::Nvidia {
             arch,
             minimum_nvidia_driver,
             driver_branch_minimum,
             ..
-        } = self
+        }) = self
         else {
             bail!("Expected a Linux target")
         };

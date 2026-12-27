@@ -6,7 +6,7 @@ a prompt to `cook up` and capture the answer. Cook prepares missing dependencies
 and reuses model files and inference runtimes.
 
 Cook runs local text models on Apple Silicon and has experimental support for
-NVIDIA Blackwell on Linux. Build it with Rust and Cargo using `cargo build --locked`.
+NVIDIA Blackwell and AMD Strix Halo on Linux. Build it with Rust and Cargo using `cargo build --locked`.
 
 | Model | Engine | Requirements | Model download |
 | --- | --- | --- | --- |
@@ -17,8 +17,9 @@ NVIDIA Blackwell on Linux. Build it with Rust and Cargo using `cargo build --loc
 | [`qwen4-litert-q2`](cookbooks/models/qwen4/qwen4-litert-q2.toml) | [LiteRT-LM](docs/cookbook-fields.md#litert-lm-settings) Q2, experimental | Apple Silicon, macOS 12 or later and `uv` | 22 GB |
 | [`qwen4-litert-q3`](cookbooks/models/qwen4/qwen4-litert-q3.toml) | [LiteRT-LM](docs/cookbook-fields.md#litert-lm-settings) Q3, experimental | Apple Silicon, macOS 12 or later and `uv` | 26.8 GB |
 | [`qwen4-basalt`](cookbooks/models/qwen4/qwen4-basalt.toml) | [Basalt 0.10.0](https://github.com/jesdga95/basalt/releases/tag/v0.10.0) | [Linux with Blackwell SM 120 or 121](docs/cookbook-fields.md#basalt-settings), cuBLAS 13, SSD and `uv` | 34.4 GB |
+| [`qwen4-halogen`](cookbooks/models/qwen4/qwen4-halogen.toml) | [Halogen 0.25.0](docs/halogen.md), experimental | Native Linux on AMD Strix Halo, rootless Podman and crun | 39.4 GB |
 
-Cook estimates minimum RAM for the Mac recipes from the weights and a
+Cook estimates minimum RAM for the Mac and Strix Halo recipes from the weights and a
 [buffer for the configured context](docs/cookbook-fields.md#hardware-requirements).
 If the machine has less RAM, `cook up` warns and continues. Use
 `cook up qwen4 --quiet` or `cook up qwen4 -q` to silence the warning.
@@ -96,6 +97,10 @@ table from disk as needed. Each recipe downloads its own file.
 On a Linux RTX 5090 or DGX Spark, try `cook up qwen4-basalt "Say hello"`.
 This loads the [NVFP4 pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)
 with an 8,192-token context. Hardware validation is pending.
+
+On AMD Strix Halo running Linux, follow the [Halogen hardware test](docs/halogen.md).
+The experimental `qwen4-halogen` recipe uses HT4 weights and a 32,768-token
+context. Hardware validation is pending.
 
 Use `-` as the prompt to read UTF-8 text from stdin until EOF.
 

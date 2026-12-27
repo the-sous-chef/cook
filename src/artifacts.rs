@@ -352,6 +352,8 @@ impl Download<'_> {
                 let path = snapshot.join(basename(name));
                 let check = if name.ends_with(".gguf") {
                     inspection.check(&path, index, names.len())
+                } else if source.is_halogen() {
+                    crate::engines::halogen::check_file(&snapshot, name)
                 } else {
                     engine.check_model(role, &snapshot)
                 };

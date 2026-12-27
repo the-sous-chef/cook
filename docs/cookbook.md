@@ -19,6 +19,7 @@ with `extends = "vllm-metal.toml"`. Cook looks up that filename in `engines/`.
 cookbooks/
 ├── engines/
 │   ├── basalt.toml
+│   ├── halogen.toml
 │   ├── litert-lm.toml
 │   ├── llama.cpp.toml
 │   ├── mlx-vlm.toml
@@ -31,6 +32,7 @@ cookbooks/
     │   └── qwen3.toml
     └── qwen4/
         ├── qwen4-basalt.toml
+        ├── qwen4-halogen.toml
         ├── qwen4-litert-q2.toml
         ├── qwen4-litert-q3.toml
         ├── qwen4-mlx.toml
@@ -74,6 +76,10 @@ The experimental [Q2](../cookbooks/models/qwen4/qwen4-litert-q2.toml) and
 The experimental [Qwen4 Blackwell recipe](../cookbooks/models/qwen4/qwen4-basalt.toml)
 extends [`basalt.toml`](../cookbooks/engines/basalt.toml). Use
 `cook up qwen4-basalt` on a [supported Linux system](cookbook-fields.md#basalt-settings).
+
+The experimental [Qwen4 Strix Halo recipe](../cookbooks/models/qwen4/qwen4-halogen.toml)
+extends [`halogen.toml`](../cookbooks/engines/halogen.toml). See the
+[Linux hardware test](halogen.md) before running `cook up qwen4-halogen`.
 
 The vLLM-Metal files divide responsibilities as follows.
 
@@ -184,7 +190,7 @@ Cook uses the same layout under `COOK_HOME`, which defaults to
 Cook looks up each file independently. If a file is missing from its new
 directory, Cook checks the old `COOK_HOME/cookbook/` directory, then uses
 the bundled file if available. Cook bundles `lfm3`, `qwen3`, `qwen4-splash`,
-`qwen4-mlx`, `qwen4-litert-q2`, `qwen4-litert-q3` and `qwen4-basalt`.
+`qwen4-mlx`, `qwen4-litert-q2`, `qwen4-litert-q3`, `qwen4-basalt` and `qwen4-halogen`.
 A local `qwen4/qwen4.toml` takes precedence
 for the short name. Otherwise both `qwen4` and `qwen4-splash` pick up a
 local `qwen4/qwen4-splash.toml` override.
@@ -617,7 +623,7 @@ chooses its own default and MLX-VLM uses `high`. The MLX-VLM adapter also
 accepts `low` and `xhigh`. It separates `reasoning_content` from the answer
 in `content` for both regular and streamed chat completions.
 
-LiteRT-LM uses the same CLI mapping. It treats `none` as off and `low`,
+Halogen and LiteRT-LM use the same CLI mapping. LiteRT-LM treats `none` as off and `low`,
 `high` and `xhigh` as on. Thinking is on by default.
 
 For LFM3, Qwen3 and `qwen4-basalt`, use `--thinking false` to disable thinking for one

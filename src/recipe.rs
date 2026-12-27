@@ -37,6 +37,10 @@ const BUNDLED: &[(&str, &str)] = &[
         "qwen4-basalt",
         include_str!("../cookbooks/models/qwen4/qwen4-basalt.toml"),
     ),
+    (
+        "qwen4-halogen",
+        include_str!("../cookbooks/models/qwen4/qwen4-halogen.toml"),
+    ),
 ];
 const MODEL_DIR: &str = "cookbooks/models";
 
@@ -238,9 +242,14 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    pub fn is_halogen(&self) -> bool {
+        self.file.as_deref().is_some_and(|f| f.ends_with(".hgn"))
+    }
+
     pub fn selected_files(&self) -> Result<Option<Vec<String>>> {
         match self.file.as_deref() {
             None => Ok(None),
+            Some(_) if self.is_halogen() => Ok(Some(engines::halogen::files(self)?)),
             Some(file) if file.ends_with(".basalt") || file.ends_with(".litertlm") => {
                 ensure!(
                     crate::artifacts::safe_name(file)
@@ -886,6 +895,7 @@ mod tests {
             ("qwen4-litert-q2", "Q2"),
             ("qwen4-litert-q3", "Q3"),
             ("qwen4-basalt", "NVFP4"),
+            ("qwen4-halogen", "HT4"),
         ] {
             let recipe = Recipe::load(home.path(), &name.parse().unwrap()).unwrap();
             assert_eq!(

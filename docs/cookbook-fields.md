@@ -18,6 +18,7 @@ Each model pairs a recipe with an engine definition.
 | [LiteRT-LM Q2](../cookbooks/models/qwen4/qwen4-litert-q2.toml) and [Q3](../cookbooks/models/qwen4/qwen4-litert-q3.toml) | Two quantizations of Qwen4 share the [LiteRT-LM runtime](../cookbooks/engines/litert-lm.toml). |
 | [`cookbooks/models/qwen4/qwen4-basalt.toml`](../cookbooks/models/qwen4/qwen4-basalt.toml) | The Linux recipe selects the Qwen4 NVFP4 pack, context and cache precision. |
 | [`cookbooks/engines/basalt.toml`](../cookbooks/engines/basalt.toml) | The parent pins the Linux x86-64 and Arm64 releases and checksums. |
+| [Qwen4 HT4](../cookbooks/models/qwen4/qwen4-halogen.toml) | The [Halogen parent](../cookbooks/engines/halogen.toml) pins the Linux amd64 image digest and Strix Halo target. |
 
 In TOML, a heading such as `[server]` starts a section. Each field has a name
 and a value. Cook rejects unknown fields.
@@ -33,6 +34,7 @@ and a value. Cook rejects unknown fields.
 | Run Qwen4 directly with MLX | [MLX-VLM settings](#mlx-vlm-settings) |
 | Run a LiteRT-LM package on Metal | [LiteRT-LM settings](#litert-lm-settings) |
 | Serve a Basalt pack on Blackwell | [Basalt settings](#basalt-settings) |
+| Serve HT4 on AMD Strix Halo | [Halogen settings](#halogen-settings) |
 | Change the context, memory use, or startup timeout | [`[server]`](#server-settings) |
 | Select Python and the engine packages | [`[runtime]`](#runtime) |
 | Describe the model in the catalog | [`[model.metadata]`](#model-metadata) |
@@ -40,7 +42,7 @@ and a value. Cook rejects unknown fields.
 ## Parent file
 
 The required field `extends` names a file in `cookbooks/engines/`. Cook
-accepts `"vllm-metal.toml"`, `"llama.cpp.toml"`, `"mlx-vlm.toml"`, `"litert-lm.toml"`, `"splash.toml"` and `"basalt.toml"`.
+accepts `"vllm-metal.toml"`, `"llama.cpp.toml"`, `"mlx-vlm.toml"`, `"litert-lm.toml"`, `"splash.toml"`, `"basalt.toml"` and `"halogen.toml"`.
 Use the filename alone.
 
 ```toml
@@ -140,7 +142,7 @@ and the remaining bytes of each weight during transfer.
 ## Model files
 
 Every `[model]` section requires both fields below. [llama.cpp](#llamacpp-settings),
-[LiteRT-LM](#litert-lm-settings) and [Basalt](#basalt-settings) also require `file`.
+[LiteRT-LM](#litert-lm-settings), [Basalt](#basalt-settings) and [Halogen](#halogen-settings) also require `file`.
 
 | Field | Meaning | Required format |
 | --- | --- | --- |
@@ -231,6 +233,26 @@ Use `/v1/chat/completions` for one text request at a time. The adapter
 supports streaming, usage, `temperature`, `top_p`, positive `top_k` and
 either `max_tokens` or `max_completion_tokens`. End with a user message.
 Images, tool calls and structured output are unsupported.
+
+## Halogen settings
+
+The experimental [Halogen recipe](../cookbooks/models/qwen4/qwen4-halogen.toml)
+serves text on [AMD Strix Halo running Linux](halogen.md). It uses the exact
+repository, revision and filenames in the bundled HT4 package. Cook verifies
+each download against its SHA-256 digest. The package includes the MTP draft
+head, so omit `[draft]`.
+
+| Required field | Accepted value |
+| --- | --- |
+| `extends` | `"halogen.toml"` |
+| `runtime.halogen` | `"0.25.0"` |
+| `model.file` | `"qwen4-35b-a3b-ht4.hgn"` |
+| `server.max-context` | 1 to 262,144 tokens. Cook starts with 32,768 and one generation slot. |
+
+The model's 1,048,576-token limit includes extended context. Cook uses the
+native range and leaves YaRN disabled. Disk usage includes the 20.5 GB
+file-backed n-gram table. The RAM estimate counts the checkpoint, draft
+head and context buffer. Leave room for the file cache and runtime too.
 
 ## Basalt settings
 

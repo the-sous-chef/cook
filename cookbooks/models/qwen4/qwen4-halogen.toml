@@ -1,0 +1,42 @@
+# Experimental text-only Strix Halo build. Hardware validation is pending.
+extends = "halogen.toml"
+
+[requirements]
+# Disk includes the file-backed n-gram table. The Podman image is separate.
+disk-bytes = 39_410_381_955
+# The text checkpoint and MTP head stay resident.
+weight-bytes = 18_906_025_152
+context-bytes-per-token = 65_536
+
+[runtime]
+halogen = "0.25.0"
+
+[model]
+id = "peonist-ai/halogen-qwen4-35b-a3b-ht4"
+revision = "7f2bb081a66371ef5704935ff3b52880bd935895"
+file = "qwen4-35b-a3b-ht4.hgn"
+
+[model.metadata]
+display-name = "Qwen4-35B-A3B"
+parameter-size = "35B"
+quantization = "HT4"
+family = "qwen"
+lab = "Alibaba"
+license = "Apache-2.0"
+supported-apis = ["completions", "chat-completions", "responses", "messages"]
+
+[model.metadata.modalities]
+input = ["text"]
+output = ["text"]
+
+[model.metadata.capabilities]
+reasoning = true
+temperature = true
+top-p = true
+top-k = true
+
+[model.metadata.limits]
+context = 1048576
+
+[server]
+max-context = 32768

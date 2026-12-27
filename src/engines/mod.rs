@@ -1,5 +1,6 @@
 //! Only reviewed, built-in engines may turn recipe data into a command.
 pub(crate) mod basalt;
+pub(crate) mod halogen;
 mod litert_lm;
 mod llama_cpp;
 mod mlx_vlm;
@@ -24,6 +25,7 @@ pub(crate) fn reserved_name(name: &str) -> bool {
             | splash::NAME
             | llama_cpp::NAME
             | basalt::NAME
+            | halogen::NAME
             | mlx_vlm::NAME
             | litert_lm::NAME
     )
@@ -34,14 +36,16 @@ pub(crate) fn reserved_name(name: &str) -> bool {
 pub(crate) fn definition(extends: &str) -> Result<&'static str> {
     match extends {
         basalt::FILE => Ok(basalt::ENGINE),
+        halogen::FILE => Ok(halogen::ENGINE),
         litert_lm::FILE => Ok(litert_lm::ENGINE),
         llama_cpp::FILE => Ok(llama_cpp::ENGINE),
         mlx_vlm::FILE => Ok(mlx_vlm::ENGINE),
         splash::FILE => Ok(splash::ENGINE),
         vllm_metal::FILE => Ok(vllm_metal::ENGINE),
         _ => bail!(
-            "Unsupported engine definition. Expected {}, {}, {}, {}, {} or {}",
+            "Unsupported engine definition. Expected {}, {}, {}, {}, {}, {} or {}",
             basalt::FILE,
+            halogen::FILE,
             litert_lm::FILE,
             mlx_vlm::FILE,
             vllm_metal::FILE,
@@ -63,8 +67,9 @@ pub(crate) fn resolve(
         ensure!(
             (extends == llama_cpp::FILE && file.ends_with(".gguf"))
                 || (extends == litert_lm::FILE && file.ends_with(".litertlm"))
+                || (extends == halogen::FILE && model.is_halogen())
                 || (extends == basalt::FILE && file.ends_with(".basalt")),
-            "model.file requires a .gguf for llama.cpp, a .litertlm for LiteRT-LM or a .basalt pack for Basalt"
+            "model.file requires a .gguf for llama.cpp, a .litertlm for LiteRT-LM, a .hgn for Halogen or a .basalt pack for Basalt"
         );
     }
     match extends {
@@ -74,6 +79,12 @@ pub(crate) fn resolve(
                 "Basalt packs do not accept a separate draft model"
             );
             Ok(Box::new(basalt::Basalt::resolve(
+                parent, runtime, server, model,
+            )?))
+        }
+        halogen::FILE => {
+            ensure!(draft.is_none(), "Halogen uses its own draft head");
+            Ok(Box::new(halogen::Halogen::resolve(
                 parent, runtime, server, model,
             )?))
         }

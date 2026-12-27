@@ -426,6 +426,10 @@ async fn connect_or_launch(config: &Config) -> Result<(UnixStream, bool)> {
     let log_path = logs::output_path(&config.home, None);
     let cursor = logs::Cursor::end(&log_path)?;
     let mut command = security::command(env::current_exe()?);
+    // Rootless Podman stores its session state here.
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
+        command.env("XDG_RUNTIME_DIR", dir);
+    }
     command
         .args(["start", "--foreground"])
         .current_dir(&config.home)
