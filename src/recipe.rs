@@ -26,6 +26,14 @@ const BUNDLED: &[(&str, &str)] = &[
         include_str!("../cookbooks/models/qwen4/qwen4-mlx.toml"),
     ),
     (
+        "qwen4-litert-q2",
+        include_str!("../cookbooks/models/qwen4/qwen4-litert-q2.toml"),
+    ),
+    (
+        "qwen4-litert-q3",
+        include_str!("../cookbooks/models/qwen4/qwen4-litert-q3.toml"),
+    ),
+    (
         "qwen4-basalt",
         include_str!("../cookbooks/models/qwen4/qwen4-basalt.toml"),
     ),
@@ -233,12 +241,12 @@ impl Source {
     pub fn selected_files(&self) -> Result<Option<Vec<String>>> {
         match self.file.as_deref() {
             None => Ok(None),
-            Some(file) if file.ends_with(".basalt") => {
+            Some(file) if file.ends_with(".basalt") || file.ends_with(".litertlm") => {
                 ensure!(
                     crate::artifacts::safe_name(file)
                         && file.as_bytes()[0].is_ascii_alphanumeric()
                         && !file.contains(".."),
-                    "Expected a .basalt filename in the repository root"
+                    "Expected a single model filename in the repository root"
                 );
                 Ok(Some(vec![file.to_owned()]))
             }
@@ -875,6 +883,8 @@ mod tests {
             ("qwen4", "4bit"),
             ("qwen4-splash", "4bit"),
             ("qwen4-mlx", "4bit"),
+            ("qwen4-litert-q2", "Q2"),
+            ("qwen4-litert-q3", "Q3"),
             ("qwen4-basalt", "NVFP4"),
         ] {
             let recipe = Recipe::load(home.path(), &name.parse().unwrap()).unwrap();

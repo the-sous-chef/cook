@@ -15,6 +15,7 @@ Each model pairs a recipe with an engine definition.
 | [`cookbooks/engines/splash.toml`](../cookbooks/engines/splash.toml) | The parent fixes the platform and the reviewed release archive. |
 | [`cookbooks/models/qwen4/qwen4-mlx.toml`](../cookbooks/models/qwen4/qwen4-mlx.toml) | The text chat recipe selects a single Qwen4 snapshot and a context limit. |
 | [`cookbooks/engines/mlx-vlm.toml`](../cookbooks/engines/mlx-vlm.toml) | The parent pins the MLX-VLM wheel, checksum and Python dependencies. |
+| [LiteRT-LM Q2](../cookbooks/models/qwen4/qwen4-litert-q2.toml) and [Q3](../cookbooks/models/qwen4/qwen4-litert-q3.toml) | Two quantizations of Qwen4 share the [LiteRT-LM runtime](../cookbooks/engines/litert-lm.toml). |
 | [`cookbooks/models/qwen4/qwen4-basalt.toml`](../cookbooks/models/qwen4/qwen4-basalt.toml) | The Linux recipe selects the Qwen4 NVFP4 pack, context and cache precision. |
 | [`cookbooks/engines/basalt.toml`](../cookbooks/engines/basalt.toml) | The parent pins the Linux x86-64 and Arm64 releases and checksums. |
 
@@ -30,6 +31,7 @@ and a value. Cook rejects unknown fields.
 | Select the model files | [`[model]`](#model-files) |
 | Serve a GGUF with llama.cpp | [llama.cpp settings](#llamacpp-settings) |
 | Run Qwen4 directly with MLX | [MLX-VLM settings](#mlx-vlm-settings) |
+| Run a LiteRT-LM package on Metal | [LiteRT-LM settings](#litert-lm-settings) |
 | Serve a Basalt pack on Blackwell | [Basalt settings](#basalt-settings) |
 | Change the context, memory use, or startup timeout | [`[server]`](#server-settings) |
 | Select Python and the engine packages | [`[runtime]`](#runtime) |
@@ -38,7 +40,7 @@ and a value. Cook rejects unknown fields.
 ## Parent file
 
 The required field `extends` names a file in `cookbooks/engines/`. Cook
-accepts `"vllm-metal.toml"`, `"llama.cpp.toml"`, `"mlx-vlm.toml"`, `"splash.toml"` and `"basalt.toml"`.
+accepts `"vllm-metal.toml"`, `"llama.cpp.toml"`, `"mlx-vlm.toml"`, `"litert-lm.toml"`, `"splash.toml"` and `"basalt.toml"`.
 Use the filename alone.
 
 ```toml
@@ -121,6 +123,8 @@ local overrides. If the context is unknown the estimate stays unset.
 | --- | ---: | ---: | ---: | ---: |
 | Qwen4 Splash including DFlash2 | 32,945,284,113 bytes | 32,768 | 2 GiB | 32.7 GiB |
 | Qwen4 MLX-VLM | 32,154,957,785 bytes | 32,768 | 2 GiB | 31.9 GiB |
+| Qwen4 LiteRT-LM Q2 | 11,296,970,959 bytes | 32,768 | 2 GiB | 12.5 GiB |
+| Qwen4 LiteRT-LM Q3 | 16,061,710,503 bytes | 32,768 | 2 GiB | 17.0 GiB |
 | Qwen4 Unsloth | 35,184,587,040 bytes | 8,192 | 0.5 GiB | 33.3 GiB |
 
 `cook models --json` reports the calculated value as `requirements.minimum-ram-bytes`.
@@ -135,8 +139,8 @@ and the remaining bytes of each weight during transfer.
 
 ## Model files
 
-Every `[model]` section requires both fields below. [llama.cpp](#llamacpp-settings)
-and [Basalt](#basalt-settings) also require `file`.
+Every `[model]` section requires both fields below. [llama.cpp](#llamacpp-settings),
+[LiteRT-LM](#litert-lm-settings) and [Basalt](#basalt-settings) also require `file`.
 
 | Field | Meaning | Required format |
 | --- | --- | --- |
@@ -202,6 +206,31 @@ M5 Pro. The bundled `qwen4` recipe still uses Splash.
 Cook allows four hours for a pull or startup. It runs one server slot per
 model. The llama.cpp engine does not support draft models or multimodal
 projectors. Local engine definitions must match the bundled parent.
+
+## LiteRT-LM settings
+
+The experimental LiteRT-LM worker uses Metal on Apple Silicon. The
+[pinned API wheel](../cookbooks/engines/litert-lm.toml) targets macOS 12
+or later. Install `uv` for Cook's private Python 3.12 environment.
+
+| Required field | Accepted value |
+| --- | --- |
+| `extends` | `"litert-lm.toml"` |
+| `runtime.litert-lm` | `"0.22.0.dev20261225"` |
+| `model.file` | One `.litertlm` filename in the repository root. Use up to 200 ASCII letters, digits, underscores, hyphens and periods. Start with a letter or digit and avoid consecutive periods. |
+| `server.max-context` | 1 to 1,048,576 tokens, subject to the model's context capacity. Both Qwen4 recipes use 32,768. |
+
+Select the [Q2 or Q3 file](https://huggingface.co/litert-community/Qwen4-35B-A3B/tree/ea07e48a981f3ae0cc70a1e9117094fe9583276a)
+and set `model.metadata.quantization` to match. The file contains its own
+tokenizer. Omit `[draft]`. Count the entire package for `disk-bytes`.
+For `weight-bytes`, the Qwen4 recipes count the text model, embedder
+and their resident weights. They exclude vision and the 10.24 GB n-gram
+table that LiteRT-LM pages in on demand.
+
+Use `/v1/chat/completions` for one text request at a time. The adapter
+supports streaming, usage, `temperature`, `top_p`, positive `top_k` and
+either `max_tokens` or `max_completion_tokens`. End with a user message.
+Images, tool calls and structured output are unsupported.
 
 ## Basalt settings
 

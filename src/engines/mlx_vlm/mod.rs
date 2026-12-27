@@ -12,6 +12,11 @@ use crate::{artifacts, preflight, recipe::Role, runtime, security, uv};
 pub(super) const NAME: &str = "mlx-vlm";
 pub(super) const FILE: &str = "mlx-vlm.toml";
 pub(super) const ENGINE: &str = include_str!("../../../cookbooks/engines/mlx-vlm.toml");
+const SERVER: &str = concat!(
+    include_str!("../text_chat.py"),
+    "\n",
+    include_str!("server.py")
+);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -38,21 +43,10 @@ impl MlxVlm {
         runtime: toml::Table,
         server: toml::Table,
     ) -> Result<Self> {
-        let mut project: toml::Value = toml::from_str(ENGINE)?;
-        if let Some(local) = parent {
-            ensure!(
-                toml::from_str::<toml::Value>(&local)? == project,
-                "MLX-VLM engine sources and security settings are protected"
-            );
-        }
         let runtime: Runtime = runtime
             .try_into()
             .context("Invalid MLX-VLM runtime settings")?;
-        let version = project["tool"]["cook"]["version"].as_str().unwrap();
-        ensure!(
-            runtime.mlx_vlm == version,
-            "Unsupported MLX-VLM version. Expected {version}"
-        );
+        let (project, target) = uv::Project::reviewed(NAME, ENGINE, parent, &runtime.mlx_vlm)?;
         let server: Server = server
             .try_into()
             .context("Invalid MLX-VLM server settings")?;
@@ -60,11 +54,9 @@ impl MlxVlm {
             (1..=1048576).contains(&server.max_context),
             "max-context must be between 1 and 1048576"
         );
-        let target = crate::requirements::Target::read(&project)?;
-        project["tool"].as_table_mut().unwrap().remove("cook");
         Ok(Self {
             target,
-            project: uv::Project::new(NAME, &runtime.mlx_vlm, &project)?,
+            project,
             version: runtime.mlx_vlm,
             max_context: server.max_context,
         })
@@ -129,7 +121,7 @@ impl Engine for MlxVlm {
         let mut command = security::command(&launch.runtime.executable);
         command
             .current_dir(&launch.runtime.directory)
-            .args(["-I", "-u", "-c", include_str!("server.py")])
+            .args(["-I", "-u", "-c", SERVER])
             .arg(launch.socket)
             .arg(launch.snapshot)
             .arg(launch.recipe.name.as_str())

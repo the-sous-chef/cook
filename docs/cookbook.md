@@ -19,6 +19,7 @@ with `extends = "vllm-metal.toml"`. Cook looks up that filename in `engines/`.
 cookbooks/
 ├── engines/
 │   ├── basalt.toml
+│   ├── litert-lm.toml
 │   ├── llama.cpp.toml
 │   ├── mlx-vlm.toml
 │   ├── splash.toml
@@ -30,6 +31,8 @@ cookbooks/
     │   └── qwen3.toml
     └── qwen4/
         ├── qwen4-basalt.toml
+        ├── qwen4-litert-q2.toml
+        ├── qwen4-litert-q3.toml
         ├── qwen4-mlx.toml
         ├── qwen4-splash.toml
         └── qwen4-unsloth.toml
@@ -62,6 +65,11 @@ The [`qwen4-mlx` recipe](../cookbooks/models/qwen4/qwen4-mlx.toml) extends
 [`mlx-vlm.toml`](../cookbooks/engines/mlx-vlm.toml). It shares the main
 Qwen4 snapshot with Splash. It runs without a draft and supports
 [text chat and streaming](cookbook-fields.md#mlx-vlm-settings).
+
+The experimental [Q2](../cookbooks/models/qwen4/qwen4-litert-q2.toml) and
+[Q3](../cookbooks/models/qwen4/qwen4-litert-q3.toml) recipes use
+[LiteRT-LM on Metal](cookbook-fields.md#litert-lm-settings). Run
+`cook up qwen4-litert-q2` or `cook up qwen4-litert-q3` to select one.
 
 The experimental [Qwen4 Blackwell recipe](../cookbooks/models/qwen4/qwen4-basalt.toml)
 extends [`basalt.toml`](../cookbooks/engines/basalt.toml). Use
@@ -176,7 +184,8 @@ Cook uses the same layout under `COOK_HOME`, which defaults to
 Cook looks up each file independently. If a file is missing from its new
 directory, Cook checks the old `COOK_HOME/cookbook/` directory, then uses
 the bundled file if available. Cook bundles `lfm3`, `qwen3`, `qwen4-splash`,
-`qwen4-mlx` and `qwen4-basalt`. A local `qwen4/qwen4.toml` takes precedence
+`qwen4-mlx`, `qwen4-litert-q2`, `qwen4-litert-q3` and `qwen4-basalt`.
+A local `qwen4/qwen4.toml` takes precedence
 for the short name. Otherwise both `qwen4` and `qwen4-splash` pick up a
 local `qwen4/qwen4-splash.toml` override.
 
@@ -199,7 +208,8 @@ name, even when two recipes share the same weights and runtime.
 
 Names start with a lowercase ASCII letter or digit and can contain up to 128
 lowercase letters, digits, periods, hyphens, and underscores. Cook reserves
-`controller` for its log and `vllm-metal`, `llama.cpp`, `mlx-vlm`, `splash` and `basalt` for the engine definitions.
+`controller` for its log and `vllm-metal`, `llama.cpp`, `mlx-vlm`, `litert-lm`,
+`splash` and `basalt` for the engine definitions.
 
 For vLLM-Metal, all server fields are optional. Cook uses the value in the model recipe
 first. If the recipe omits the field, Cook checks `[tool.cook.server]`
@@ -291,6 +301,12 @@ It checks the installed package version and Qwen4 loader before starting the
 worker. The worker loads the local snapshot offline with remote code disabled
 and binds a private socket once the model is ready.
 
+For LiteRT-LM, Cook uses `uv` to install a pinned Python API wheel that
+includes the native library. Cook opens one local package on Metal and
+serves chat requests through a private Unix socket. Each request gets a
+fresh conversation. The worker disables automatic tool execution and
+file inputs.
+
 For Basalt, Cook checks the CPU, GPU and driver, verifies the release
 archive for the host architecture and installs its locked dependencies
 with `uv` and managed Python 3.12. Cook runs `basalt doctor` before loading
@@ -333,6 +349,11 @@ For Basalt, `model.file` selects one `.basalt` pack. Cook downloads that file
 into its own snapshot and checks the section bounds and embedded metadata
 checksum on download and reuse.
 
+For LiteRT-LM, Cook downloads only the `.litertlm` package selected by
+`model.file`. It checks the header, section bounds, model, tokenizer and
+metadata entries on download and reuse. Each quantization has its own
+snapshot. Removing one leaves the others intact.
+
 For vLLM-Metal, MLX-VLM and Splash, Cook prepares a local snapshot at
 `COOK_HOME/models/<owner>/<repository>/<commit>`. It downloads the model config,
 tokenizer assets, and safetensors weights from the recipe's exact Hugging Face
@@ -349,7 +370,7 @@ still used by another catalog entry or active worker.
 Cook downloads missing files directly into its own snapshot. It ignores
 the shared Hugging Face cache, even if another app has already downloaded
 the same revision. Two Cook recipes that use the same repository,
-revision, and file selection share one snapshot. Different GGUF or Basalt files have
+revision, and file selection share one snapshot. Different GGUF, LiteRT-LM or Basalt files have
 separate snapshots. Cook logs progress in `<model>.log`.
 
 Each `cook pull` or `cook up` checks the current shell for `HF_TOKEN`, then
@@ -387,7 +408,7 @@ When the last one disconnects, Cook stops the pull. A separate `cook up`
 continues independently. Use `cook down <model>` to stop both operations
 for everyone.
 
-Run the same `cook pull` or `cook up` to resume a GGUF, Safetensors or
+Run the same `cook pull` or `cook up` to resume a GGUF, Safetensors, LiteRT-LM or
 Basalt weight file, even after restarting Cook. For a dropped connection,
 timeout, HTTP 408, 429 or 5xx response, Cook retries each file up to three
 times, waiting 1, 2 and 4 seconds within the recipe’s startup deadline.
@@ -470,13 +491,14 @@ ignores it.
 shows name, recipe version, parameter size, disk size, quantization, weights provider,
 context length, engine, status and last use. For Qwen4, `PARAMS` shows the
 main model's total parameter count (`35B`). On Splash, `SIZE` includes the
-downloaded draft as well.
+downloaded draft as well. When the model has no single reported precision,
+`QUANT` uses the recipe label, such as `Q2` or `Q3` for LiteRT-LM.
 When a model is ready, Cook also shows uptime since readiness and prints
 the shared API address once below the table.
 
 In terminals that support hyperlinks, click `huggingface` in the `WEIGHTS`
 column to open the main model's downloaded revision on Hugging Face.
-For GGUF and Basalt models, the link opens the selected file or first shard. Piped output shows
+For GGUF, LiteRT-LM and Basalt models, the link opens the selected file or first shard. Piped output shows
 the provider as plain text. Use `cook models --json` to read `source`,
 `revision`, and the optional `file` and `draft` fields in scripts.
 
@@ -527,7 +549,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `requirements` | Recipe resource guidance. Nested keys follow the TOML spelling. Unknown sizes are null. |
 | `recipe_quantization` | The label declared in `model.metadata.quantization`, or null if omitted. |
 | `quantization` | Bits, group size and method read from the downloaded checkpoint, or null when unavailable. |
-| `engine` | Engine identifier, such as `vllm-metal`, `llama.cpp`, `mlx-vlm`, `splash` or `basalt`. |
+| `engine` | Engine identifier, such as `vllm-metal`, `llama.cpp`, `mlx-vlm`, `litert-lm`, `splash` or `basalt`. |
 | `display_name`, `family`, `lab` | Model identity declared in the cookbook. |
 | `license` | Declared model license. |
 | `release_date`, `knowledge_cutoff` | Upstream model dates, separate from local cache timestamps. |
@@ -537,7 +559,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `supported_apis` | Declared inference protocols exposed through Cook. |
 | `source` | Hugging Face repository ID. |
 | `revision` | Pinned model commit. |
-| `file` | Repository path to the selected GGUF, first shard or Basalt pack. Omitted for safetensors snapshots. |
+| `file` | Repository path to the selected GGUF, first shard, LiteRT-LM package or Basalt pack. Omitted for safetensors snapshots. |
 | `status` | Live state, one of `starting`, `idle`, `busy`, or `stopped`. |
 | `loaded` | True for `idle` and `busy`. |
 | `ready_at` | Unix seconds when the current engine became ready, or null while starting or stopped. |
@@ -580,9 +602,9 @@ The gateway forwards inference response JSON, error bodies and SSE events
 unchanged from each worker. Cook does not remove
 fields, nulls, tool calls, usage, or other protocol data from inference responses.
 
-Cook validates recipes and snapshots in Rust. The embedded MLX-VLM adapter
-serves only `POST /v1/chat/completions` for text generation. Use
-`"model": "qwen4-mlx"` in requests to the bundled recipe.
+Cook validates recipes and snapshots in Rust. The embedded MLX-VLM and
+LiteRT-LM adapters serve only `POST /v1/chat/completions` for text generation.
+Use the selected recipe name, for example `"model": "qwen4-litert-q2"`.
 
 The default Cook port is 3500. Set `COOK_PORT` when starting the Cook server to
 use a different port. Changing it requires restarting the server.
@@ -594,6 +616,9 @@ For Qwen4 on Splash or MLX-VLM, `--thinking false` sends `"reasoning_effort": "n
 chooses its own default and MLX-VLM uses `high`. The MLX-VLM adapter also
 accepts `low` and `xhigh`. It separates `reasoning_content` from the answer
 in `content` for both regular and streamed chat completions.
+
+LiteRT-LM uses the same CLI mapping. It treats `none` as off and `low`,
+`high` and `xhigh` as on. Thinking is on by default.
 
 For LFM3, Qwen3 and `qwen4-basalt`, use `--thinking false` to disable thinking for one
 request or `--thinking true` to enable it. For example, run

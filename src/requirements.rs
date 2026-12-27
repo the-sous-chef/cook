@@ -445,6 +445,18 @@ mod tests {
             ("qwen3", 639_446_688, (13, 3, 0), 1_176_317_600),
             ("qwen4", 32_969_439_941, (26, 4, 0), 35_092_767_761),
             ("qwen4-mlx", 32_179_111_541, (15, 0, 0), 34_302_441_433),
+            (
+                "qwen4-litert-q2",
+                21_993_537_536,
+                (12, 0, 0),
+                13_444_454_607,
+            ),
+            (
+                "qwen4-litert-q3",
+                26_758_283_264,
+                (12, 0, 0),
+                18_209_194_151,
+            ),
         ] {
             let recipe = Recipe::load(home.path(), &id.parse().unwrap()).unwrap();
             assert_eq!(recipe.requirements.disk_bytes, Some(size));

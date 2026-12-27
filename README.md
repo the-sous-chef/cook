@@ -14,6 +14,8 @@ NVIDIA Blackwell on Linux. Build it with Rust and Cargo using `cargo build --loc
 | [`qwen3`](cookbooks/models/qwen3/qwen3.toml) | [llama.cpp b13468](https://github.com/ggml-org/llama.cpp/releases/tag/b13468) | macOS 13.3 or later | 639 MB |
 | [`qwen4`](cookbooks/models/qwen4/qwen4-splash.toml) | [Splash 1.8.2](https://github.com/incoai/splash/releases/tag/1.8.2) | Apple M3 or newer and macOS 26.4 or later | About 33 GB including the DFlash2 draft |
 | [`qwen4-mlx`](cookbooks/models/qwen4/qwen4-mlx.toml) | [MLX-VLM 0.8.6](https://pypi.org/project/mlx-vlm/0.8.6/) | Apple Silicon, macOS 15 or later and `uv` on your `PATH` | 32.2 GB |
+| [`qwen4-litert-q2`](cookbooks/models/qwen4/qwen4-litert-q2.toml) | [LiteRT-LM](docs/cookbook-fields.md#litert-lm-settings) Q2, experimental | Apple Silicon, macOS 12 or later and `uv` | 22 GB |
+| [`qwen4-litert-q3`](cookbooks/models/qwen4/qwen4-litert-q3.toml) | [LiteRT-LM](docs/cookbook-fields.md#litert-lm-settings) Q3, experimental | Apple Silicon, macOS 12 or later and `uv` | 26.8 GB |
 | [`qwen4-basalt`](cookbooks/models/qwen4/qwen4-basalt.toml) | [Basalt 0.10.0](https://github.com/jesdga95/basalt/releases/tag/v0.10.0) | [Linux with Blackwell SM 120 or 121](docs/cookbook-fields.md#basalt-settings), cuBLAS 13, SSD and `uv` | 34.4 GB |
 
 Cook estimates minimum RAM for the Mac recipes from the weights and a
@@ -83,6 +85,13 @@ If Splash is already serving Qwen4, run `cook down qwen4` first to free memory.
 The [MLX-VLM recipe](docs/cookbook-fields.md#mlx-vlm-settings) reuses the
 same cached 4-bit weights and skips the draft. It serves text chat through
 `/v1/chat/completions`, including streaming, with a 32,768-token context.
+
+For a smaller memory footprint on Apple Silicon, try
+`cook up qwen4-litert-q2 "Say hello" --thinking false` on a 16 GB Mac
+or `cook up qwen4-litert-q3 "Say hello" --thinking false` on a 24 GB Mac.
+These are [upstream sizing suggestions](https://huggingface.co/blog/litert-community/qwen4-16gb-24gb-litertlm).
+The 24 GB test used a simulated memory budget. LiteRT-LM reads a lookup
+table from disk as needed. Each recipe downloads its own file.
 
 On a Linux RTX 5090 or DGX Spark, try `cook up qwen4-basalt "Say hello"`.
 This loads the [NVFP4 pack](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)

@@ -19,6 +19,30 @@ pub(crate) struct Project {
 }
 
 impl Project {
+    /// These engines accept only the reviewed project and one fixed version.
+    pub fn reviewed(
+        engine: &str,
+        bundled: &str,
+        parent: Option<String>,
+        version: &str,
+    ) -> Result<(Self, crate::requirements::Target)> {
+        let mut project: toml::Value = toml::from_str(bundled)?;
+        if let Some(local) = parent {
+            ensure!(
+                toml::from_str::<toml::Value>(&local)? == project,
+                "{engine} engine sources and security settings are protected"
+            );
+        }
+        let expected = project["tool"]["cook"]["version"].as_str().unwrap();
+        ensure!(
+            version == expected,
+            "Unsupported {engine} version. Expected {expected}"
+        );
+        let target = crate::requirements::Target::read(&project)?;
+        project["tool"].as_table_mut().unwrap().remove("cook");
+        Ok((Self::new(engine, version, &project)?, target))
+    }
+
     pub fn new(engine: &str, version: &str, project: &toml::Value) -> Result<Self> {
         let mut config = toml::Table::new();
         let indexes = project

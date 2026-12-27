@@ -409,13 +409,12 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
     let updated = seconds(modified).max(created);
     let declared = &recipe.model.metadata;
     let mut parameter_size = declared.parameter_size.clone();
-    let (context, quantization) = if let Some(file) = recipe
-        .model
-        .source
-        .file
-        .as_deref()
-        .filter(|file| file.ends_with(".basalt"))
-    {
+    let file = recipe.model.source.file.as_deref();
+    let (context, quantization) = if file.is_some_and(|f| f.ends_with(".litertlm")) {
+        // LiteRT-LM mixes precisions. Keep the recipe's Q2/Q3 label separate
+        // from quantization metadata inspected in other formats.
+        (recipe.engine.context_length(), None)
+    } else if let Some(file) = file.filter(|f| f.ends_with(".basalt")) {
         let quantization = crate::engines::basalt::inspect(&snapshot.join(file))?;
         (recipe.engine.context_length(), quantization)
     } else if let Some(files) = recipe.model.source.selected_files()? {

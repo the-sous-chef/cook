@@ -24,6 +24,7 @@ struct TableModel {
     parameter_size: Option<String>,
     size_bytes: Option<u64>,
     quantization: Option<Quantization>,
+    recipe_quantization: Option<String>,
     context_length: Option<u32>,
     engine: Option<String>,
     status: String,
@@ -165,6 +166,7 @@ fn table(models: &[TableModel], terminal_width: Option<usize>, links: bool) -> S
                         .map(|bits| format!("{bits}-bit"))
                         .or_else(|| quantization.method.clone())
                 })
+                .or_else(|| model.recipe_quantization.clone())
                 .unwrap_or_else(|| "-".into()),
             provider.unwrap_or("-").into(),
             model
@@ -304,6 +306,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quantization_column_uses_the_recipe_when_the_package_has_no_single_precision() {
+        let model: TableModel = serde_json::from_value(serde_json::json!({
+            "name": "small", "status": "stopped", "recipe_quantization": "Q2"
+        }))
+        .unwrap();
+        assert!(table(&[model], None, false).contains("Q2"));
+    }
+
+    #[test]
     fn weights_column_links_only_the_provider_to_the_pinned_weights() {
         let revision = "a".repeat(40);
         let mut model: TableModel = serde_json::from_value(serde_json::json!({
@@ -363,6 +374,7 @@ mod tests {
             file: None,
             parameter_size: Some("1.7B".into()),
             size_bytes: Some(991059565),
+            recipe_quantization: None,
             quantization: Some(Quantization {
                 bits: None,
                 group_size: None,

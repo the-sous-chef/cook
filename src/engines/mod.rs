@@ -1,5 +1,6 @@
 //! Only reviewed, built-in engines may turn recipe data into a command.
 pub(crate) mod basalt;
+mod litert_lm;
 mod llama_cpp;
 mod mlx_vlm;
 mod splash;
@@ -19,7 +20,12 @@ use crate::{
 pub(crate) fn reserved_name(name: &str) -> bool {
     matches!(
         name,
-        vllm_metal::NAME | splash::NAME | llama_cpp::NAME | basalt::NAME | mlx_vlm::NAME
+        vllm_metal::NAME
+            | splash::NAME
+            | llama_cpp::NAME
+            | basalt::NAME
+            | mlx_vlm::NAME
+            | litert_lm::NAME
     )
 }
 
@@ -28,13 +34,15 @@ pub(crate) fn reserved_name(name: &str) -> bool {
 pub(crate) fn definition(extends: &str) -> Result<&'static str> {
     match extends {
         basalt::FILE => Ok(basalt::ENGINE),
+        litert_lm::FILE => Ok(litert_lm::ENGINE),
         llama_cpp::FILE => Ok(llama_cpp::ENGINE),
         mlx_vlm::FILE => Ok(mlx_vlm::ENGINE),
         splash::FILE => Ok(splash::ENGINE),
         vllm_metal::FILE => Ok(vllm_metal::ENGINE),
         _ => bail!(
-            "Unsupported engine definition. Expected {}, {}, {}, {} or {}",
+            "Unsupported engine definition. Expected {}, {}, {}, {}, {} or {}",
             basalt::FILE,
+            litert_lm::FILE,
             mlx_vlm::FILE,
             vllm_metal::FILE,
             splash::FILE,
@@ -54,8 +62,9 @@ pub(crate) fn resolve(
     if let Some(file) = &model.file {
         ensure!(
             (extends == llama_cpp::FILE && file.ends_with(".gguf"))
+                || (extends == litert_lm::FILE && file.ends_with(".litertlm"))
                 || (extends == basalt::FILE && file.ends_with(".basalt")),
-            "model.file requires a .gguf for llama.cpp or a .basalt pack for Basalt"
+            "model.file requires a .gguf for llama.cpp, a .litertlm for LiteRT-LM or a .basalt pack for Basalt"
         );
     }
     match extends {
@@ -65,6 +74,12 @@ pub(crate) fn resolve(
                 "Basalt packs do not accept a separate draft model"
             );
             Ok(Box::new(basalt::Basalt::resolve(
+                parent, runtime, server, model,
+            )?))
+        }
+        litert_lm::FILE => {
+            ensure!(draft.is_none(), "LiteRT-LM does not accept a draft model");
+            Ok(Box::new(litert_lm::LiteRtLm::resolve(
                 parent, runtime, server, model,
             )?))
         }

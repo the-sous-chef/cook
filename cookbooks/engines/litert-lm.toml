@@ -1,0 +1,28 @@
+# LiteRT-LM's Python API includes the native Metal runtime.
+[project]
+name = "cook-litert-lm"
+version = "0.0.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "litert-lm-api-nightly @ https://files.pythonhosted.org/packages/61/87/0c9fd7539b6d4a8bfe6524ff2ecc671ae2366eb38e458da23d727e96b893/litert_lm_api_nightly-0.22.0.dev20261225-py3-none-macosx_12_0_arm64.whl#sha256=72bcf01650cecc013e2417c2b999bcf53b1ade7b62ba8f65528fc37bb0c08b21",
+    "pydantic==2.14.4",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+
+[tool.cook]
+engine = "litert-lm"
+version = "0.22.0.dev20261225"
+
+[tool.cook.target]
+os = "macos"
+arch = "aarch64"
+minimum-os = "12.0"
+prerequisites = ["uv"]

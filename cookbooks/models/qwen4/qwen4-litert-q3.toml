@@ -1,0 +1,43 @@
+# Experimental text chat with LiteRT-LM on Apple Silicon.
+extends = "litert-lm.toml"
+
+[requirements]
+disk-bytes = 26_758_283_264
+# Text sections only. The large n-gram table is paged from disk.
+weight-bytes = 16_061_710_503
+context-bytes-per-token = 65_536
+
+[runtime]
+litert-lm = "0.22.0.dev20261225"
+
+[model]
+id = "litert-community/Qwen4-35B-A3B"
+revision = "ea07e48a981f3ae0cc70a1e9117094fe9583276a"
+file = "qwen4-35b-a3b-q3.litertlm"
+
+[model.metadata]
+display-name = "Qwen4-35B-A3B"
+parameter-size = "35B"
+quantization = "Q3"
+family = "qwen"
+lab = "Alibaba"
+license = "Apache-2.0"
+supported-apis = ["chat-completions"]
+
+[model.metadata.modalities]
+input = ["text"]
+output = ["text"]
+
+[model.metadata.capabilities]
+reasoning = true
+temperature = true
+top-p = true
+top-k = true
+tools = false
+structured-output = false
+
+[model.metadata.limits]
+context = 1048576
+
+[server]
+max-context = 32768
