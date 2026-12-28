@@ -149,6 +149,16 @@ pub(crate) trait Engine: Send + Sync {
     fn set_thinking(&self, request: &mut Value, enabled: bool);
 }
 
+/// Run device discovery only after the runtime executable has been checked.
+pub(crate) async fn preflight(engine: &dyn Engine, runtime: &runtime::Environment) -> Result<()> {
+    use crate::requirements::{LinuxTarget, Target};
+    engine.check_runtime(&runtime.directory)?;
+    if let Target::Linux(LinuxTarget::Llama { backend, .. }) = engine.target() {
+        llama_cpp::check_gpu(*backend, runtime).await?;
+    }
+    Ok(())
+}
+
 fn check_qwen4_4bit(engine: &str, config: &Value) -> Result<()> {
     let text = &config["text_config"];
     ensure!(

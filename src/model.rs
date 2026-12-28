@@ -74,7 +74,11 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
         .project()
         .prepare(&config.home, &log, cancel, deadline)
         .await?;
-    engine.check_runtime(&runtime.directory)?;
+    tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        result = timeout_at(deadline, crate::engines::preflight(engine, &runtime)) =>
+            result.context("Runtime check timed out")??,
+    }
     let snapshot = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
         result = timeout_at(deadline, artifacts::acquire(recipe, &config.home, &log, phase, hf_token)) => result.context("Model acquisition timed out")??,

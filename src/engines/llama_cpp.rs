@@ -29,6 +29,62 @@ pub(super) fn definition(file: &str) -> Option<&'static str> {
 
 const EXECUTABLE: &str = "llama-server";
 
+impl Backend {
+    fn gpu(self) -> Option<&'static str> {
+        match self {
+            Self::Cpu => None,
+            Self::Cuda => Some("CUDA0"),
+            Self::Vulkan => Some("Vulkan0"),
+        }
+    }
+}
+
+// The pinned server prints one indented "name: description" per device.
+// Driver diagnostics can mention a device even when initialization failed.
+fn check_inventory(device: &str, inventory: &str) -> Result<()> {
+    let description = inventory
+        .lines()
+        .skip_while(|line| line.trim() != "Available devices:")
+        .filter_map(|line| line.trim().split_once(": "))
+        .find_map(|(id, description)| (id == device).then_some(description))
+        .with_context(|| {
+            format!(
+                "llama.cpp cannot find {device}. Check GPU access and drivers or use a CPU recipe"
+            )
+        })?;
+    if device == "Vulkan0" {
+        let name = description.to_ascii_lowercase();
+        ensure!(
+            !["llvmpipe", "lavapipe", "swiftshader"]
+                .iter()
+                .any(|s| name.contains(s)),
+            "{device} is a software renderer. Enable the Vulkan GPU driver or use a CPU recipe"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn check_gpu(backend: Backend, runtime: &runtime::Environment) -> Result<()> {
+    let Some(device) = backend.gpu() else {
+        return Ok(());
+    };
+    let mut command = security::command(&runtime.executable);
+    command
+        .arg("--list-devices")
+        .env("HOME", &runtime.directory)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+        .await
+        .with_context(|| format!("Timed out checking {device} with llama-server"))?
+        .context("Cannot list llama.cpp devices")?;
+    ensure!(
+        output.status.success(),
+        "Cannot check {device} with llama-server: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    check_inventory(device, &String::from_utf8_lossy(&output.stdout))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Runtime {
@@ -169,11 +225,11 @@ impl Engine for LlamaCpp {
             .env("LLAMA_API_KEY", launch.key);
         if let Target::Linux(LinuxTarget::Llama { backend, .. }) = &self.target {
             // Select a device explicitly so a missing GPU cannot silently become a CPU run.
-            match backend {
-                Backend::Cpu => command.args(["--device", "none", "--gpu-layers", "0"]),
-                Backend::Cuda => command.args(["--device", "CUDA0"]),
-                Backend::Vulkan => command.args(["--device", "Vulkan0"]),
-            };
+            if let Some(device) = backend.gpu() {
+                command.args(["--device", device]);
+            } else {
+                command.args(["--device", "none", "--gpu-layers", "0"]);
+            }
         }
         Ok(command)
     }
@@ -209,6 +265,72 @@ mod tests {
     use std::ffi::OsStr;
 
     const RECIPE: &str = include_str!("../../cookbooks/models/qwen3/qwen3.toml");
+
+    #[test]
+    fn gpu_inventory_requires_the_selected_hardware_device() {
+        let list = "Available devices:\n  CUDA0: NVIDIA GeForce RTX 5090 (32000 MiB, 31000 MiB free)\n  Vulkan0: AMD Radeon RX 7900 XTX";
+        for device in ["CUDA0", "Vulkan0"] {
+            check_inventory(device, list).unwrap();
+            for invalid in [
+                "Available devices:\n  (none)",
+                "CUDA0: failed to initialize\nAvailable devices:\n  CUDA1: NVIDIA",
+                "Available devices:\n  CUDA01: NVIDIA\n  Vulkan1: AMD",
+            ] {
+                assert!(
+                    check_inventory(device, invalid)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(device)
+                );
+            }
+        }
+        for name in ["llvmpipe (LLVM 19)", "lavapipe", "SwiftShader Device"] {
+            let list = format!("Available devices:\n  Vulkan0: {name}\n  Vulkan1: AMD");
+            assert!(check_inventory("Vulkan0", &list).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_uses_the_pinned_server_and_skips_device_checks_for_cpu() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let home = tempfile::tempdir()?;
+        let models = home.path().join("cookbooks/models/small");
+        security::private_dir(&models)?;
+        let runtime = runtime::Environment {
+            directory: home.path().into(),
+            executable: home.path().join(EXECUTABLE),
+        };
+        security::write(
+            &runtime.executable,
+            r#"#!/bin/sh
+case "$1" in
+  --version) echo 'llama-server (build 13468, test)' >&2 ;;
+  --list-devices) echo 'Available devices:'; echo '  CUDA0: NVIDIA'; : > "$0.probed" ;;
+  *) exit 1 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&runtime.executable, fs::Permissions::from_mode(0o700))?;
+        for backend in ["cpu", "cuda", "vulkan"] {
+            security::write(
+                &models.join("small.toml"),
+                &RECIPE.replace(FILE, &format!("llama.cpp-{backend}.toml")),
+            )?;
+            let recipe = Recipe::load(home.path(), &"small".parse().unwrap())?;
+            let result = crate::engines::preflight(recipe.engine.as_ref(), &runtime).await;
+            assert_eq!(
+                runtime.executable.with_extension("probed").exists(),
+                backend != "cpu"
+            );
+            if backend == "vulkan" {
+                assert!(result.unwrap_err().to_string().contains("Vulkan0"));
+            } else {
+                result?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn requires_a_reviewed_runtime_and_safe_gguf_selection() {

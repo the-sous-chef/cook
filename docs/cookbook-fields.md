@@ -178,6 +178,12 @@ and leaves system packages alone. If your system has neither the library
 nor `/usr/bin/dpkg-deb`, install your distribution's GNU OpenMP runtime
 (`libgomp1` on Debian and Ubuntu). `cook pull` only fetches model files.
 
+For Linux GPU recipes, `cook up` runs the pinned `llama-server --list-devices`
+before fetching weights. The selected device (`CUDA0` or `Vulkan0`) must
+appear in the list. Cook rejects known software Vulkan renderers. If the
+device is unavailable, check the driver and container GPU access or select
+the CPU recipe explicitly. `cook pull` skips device checks.
+
 On Apple Silicon, try `cook up qwen3 "Say hello" --thinking false`.
 To use another model, save a recipe such as this one in
 `COOK_HOME/cookbooks/models/small/small.toml` and change `id`, `revision`, and
