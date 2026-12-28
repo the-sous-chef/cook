@@ -1,0 +1,17 @@
+[tool.cook]
+engine = "llama.cpp"
+
+[tool.cook.target]
+os = "linux"
+arch = ["x86_64"]
+backend = "vulkan"
+prerequisites = ["libgomp.so.1 or dpkg-deb", "Vulkan loader", "Vulkan GPU driver"]
+
+[tool.cook.release]
+version = "b13468"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13468/llama-b13468-bin-ubuntu-vulkan-x64.tar.gz"
+sha256 = "a8fc6238ae7864d6b7ad700f2da635add4c841b894db6b954c8ef7cc860344c9"
+
+[tool.cook.release.libgomp]
+url = "https://deb.debian.org/debian/pool/main/g/gcc-12/libgomp1_12.2.0-14+deb12u1_amd64.deb"
+sha256 = "48fec46bda7f5b1638b9e959889bfbc20491247d402d120bb152687eb48143d7"

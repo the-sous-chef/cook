@@ -1,4 +1,4 @@
-//! Run a local GGUF checkpoint with the reviewed Apple Silicon llama-server release.
+//! Run a local GGUF checkpoint with the reviewed native llama-server release.
 use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -10,12 +10,23 @@ use super::{Engine, Launch, Stage};
 use crate::{
     native::Release,
     recipe::{Role, Source},
+    requirements::{Backend, LinuxTarget, Target},
     runtime, security,
 };
 
 pub(super) const NAME: &str = "llama.cpp";
 pub(super) const FILE: &str = "llama.cpp.toml";
 pub(super) const ENGINE: &str = include_str!("../../cookbooks/engines/llama.cpp.toml");
+pub(super) fn definition(file: &str) -> Option<&'static str> {
+    Some(match file {
+        FILE => ENGINE,
+        "llama.cpp-cpu.toml" => include_str!("../../cookbooks/engines/llama.cpp-cpu.toml"),
+        "llama.cpp-cuda.toml" => include_str!("../../cookbooks/engines/llama.cpp-cuda.toml"),
+        "llama.cpp-vulkan.toml" => include_str!("../../cookbooks/engines/llama.cpp-vulkan.toml"),
+        _ => return None,
+    })
+}
+
 const EXECUTABLE: &str = "llama-server";
 
 #[derive(Deserialize)]
@@ -39,12 +50,13 @@ pub(super) struct LlamaCpp {
 
 impl LlamaCpp {
     pub(super) fn resolve(
+        definition: &str,
         parent: Option<String>,
         runtime: toml::Table,
         server: toml::Table,
         model: &Source,
     ) -> Result<Self> {
-        let (release, target) = Release::reviewed(NAME, ENGINE, parent)?;
+        let (release, target) = Release::reviewed(NAME, definition, parent)?;
         let runtime: Runtime = runtime
             .try_into()
             .context("Invalid llama.cpp runtime settings")?;
@@ -103,10 +115,14 @@ impl Engine for LlamaCpp {
             .as_std_mut()
             .output()
             .context("Cannot check llama-server version")?;
+        ensure!(
+            output.status.success(),
+            "Cannot start llama-server: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
         let build = self.release.version.trim_start_matches('b');
         ensure!(
-            output.status.success()
-                && String::from_utf8_lossy(&output.stderr).contains(&format!("(build {build},")),
+            String::from_utf8_lossy(&output.stderr).contains(&format!("(build {build},")),
             "Expected llama.cpp build {} and its native libraries",
             self.release.version
         );
@@ -151,6 +167,14 @@ impl Engine for LlamaCpp {
             .args(["--jinja", "--reasoning-format", "deepseek"])
             .env("HOME", &launch.runtime.directory)
             .env("LLAMA_API_KEY", launch.key);
+        if let Target::Linux(LinuxTarget::Llama { backend, .. }) = &self.target {
+            // Select a device explicitly so a missing GPU cannot silently become a CPU run.
+            match backend {
+                Backend::Cpu => command.args(["--device", "none", "--gpu-layers", "0"]),
+                Backend::Cuda => command.args(["--device", "CUDA0"]),
+                Backend::Vulkan => command.args(["--device", "Vulkan0"]),
+            };
+        }
         Ok(command)
     }
 
@@ -255,6 +279,106 @@ mod tests {
         security::write(&parent, &ENGINE.replace("github.com", "example.com")).unwrap();
         assert!(load().is_err());
         assert!(NAME.parse::<ModelName>().is_err());
+    }
+
+    #[test]
+    fn linux_backends_pin_the_device_and_share_the_same_model() {
+        let home = tempfile::tempdir().unwrap();
+        let models = home.path().join("cookbooks/models/qwen4");
+        let engines = home.path().join("cookbooks/engines");
+        security::private_dir(&models).unwrap();
+        security::private_dir(&engines).unwrap();
+        let example = include_str!("../../cookbooks/models/qwen4/qwen4-unsloth.toml");
+        let mut versions = std::collections::HashSet::new();
+        let mut source = None;
+        for (backend, device) in [("cpu", "none"), ("cuda", "CUDA0"), ("vulkan", "Vulkan0")] {
+            let id = format!("qwen4-{backend}");
+            let parent = format!("llama.cpp-{backend}.toml");
+            security::write(
+                &models.join(format!("{id}.toml")),
+                &example.replace(FILE, &parent),
+            )
+            .unwrap();
+            let load = || Recipe::load(home.path(), &id.parse().unwrap());
+            let recipe = load().unwrap();
+            assert!(versions.insert(recipe.version.clone()));
+            assert_eq!(
+                source.get_or_insert(recipe.model.source.clone()),
+                &recipe.model.source
+            );
+            assert!(matches!(
+                recipe.engine.target(),
+                Target::Linux(LinuxTarget::Llama { .. })
+            ));
+            if !cfg!(target_os = "linux") {
+                assert!(recipe.check_platform().is_err());
+            }
+            let runtime = runtime::Environment {
+                directory: home.path().into(),
+                executable: home.path().join(EXECUTABLE),
+            };
+            let command = recipe
+                .engine
+                .command(Launch {
+                    recipe: &recipe,
+                    runtime: &runtime,
+                    snapshot: Path::new("/model"),
+                    draft: None,
+                    socket: Path::new("/private/e0.sock"),
+                    key: "test-key",
+                })
+                .unwrap();
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|s| s.to_str().unwrap())
+                .collect();
+            assert!(args.windows(2).any(|a| a == ["--device", device]));
+            assert_eq!(
+                args.windows(2).any(|a| a == ["--gpu-layers", "0"]),
+                backend == "cpu"
+            );
+            let original = definition(&parent).unwrap();
+            for host in ["github.com", "deb.debian.org"] {
+                security::write(
+                    &engines.join(&parent),
+                    &original.replace(host, "example.com"),
+                )
+                .unwrap();
+                assert!(load().is_err());
+            }
+        }
+        assert!(definition("llama.cpp-unknown.toml").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "downloads the Linux llama.cpp CPU runtime and libgomp1 if missing"]
+    async fn linux_cpu_runtime_with_or_without_system_libgomp() -> Result<()> {
+        use tokio::time::Instant;
+        use tokio_util::sync::CancellationToken;
+
+        let home = tempfile::tempdir()?;
+        let models = home.path().join("cookbooks/models/small");
+        security::private_dir(&models)?;
+        security::write(
+            &models.join("small.toml"),
+            &RECIPE.replace(FILE, "llama.cpp-cpu.toml"),
+        )?;
+        let recipe = Recipe::load(home.path(), &"small".parse().unwrap())?;
+        let log = home.path().join("setup.log");
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        for _ in 0..2 {
+            let runtime = recipe
+                .engine
+                .project()
+                .prepare(home.path(), &log, &cancel, deadline)
+                .await?;
+            recipe.engine.check_runtime(&runtime.directory)?;
+        }
+        assert!(!home.path().join("models").exists());
+        Ok(())
     }
 
     #[test]

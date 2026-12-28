@@ -22,7 +22,26 @@ pub(crate) enum Target {
         #[serde(default)]
         prerequisites: Vec<String>,
     },
-    Linux {
+    Linux(LinuxTarget),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Backend {
+    Cpu,
+    Cuda,
+    Vulkan,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(untagged, rename_all_fields = "kebab-case", deny_unknown_fields)]
+pub(crate) enum LinuxTarget {
+    Llama {
+        arch: Vec<String>,
+        backend: Backend,
+        prerequisites: Vec<String>,
+    },
+    Nvidia {
         arch: BTreeMap<String, Accelerator>,
         minimum_nvidia_driver: String,
         #[serde(default)]
@@ -194,12 +213,15 @@ impl Target {
                 );
                 version(minimum_os)?;
             }
-            Self::Linux {
+            Self::Linux(LinuxTarget::Llama { arch, .. }) => {
+                ensure!(!arch.is_empty(), "Missing llama.cpp Linux architectures");
+            }
+            Self::Linux(LinuxTarget::Nvidia {
                 arch,
                 minimum_nvidia_driver,
                 driver_branch_minimum,
                 ..
-            } => {
+            }) => {
                 ensure!(!arch.is_empty(), "Missing Linux architecture targets");
                 version(minimum_nvidia_driver)?;
                 for (branch, floor) in driver_branch_minimum {
@@ -255,7 +277,14 @@ impl Target {
                     );
                 }
             }
-            Self::Linux { arch, .. } => {
+            Self::Linux(LinuxTarget::Llama { arch, .. }) => {
+                ensure!(
+                    cfg!(target_os = "linux") && arch.iter().any(|a| a == cpu),
+                    "{engine} requires Linux on {}",
+                    arch.join(" or ")
+                );
+            }
+            Self::Linux(LinuxTarget::Nvidia { arch, .. }) => {
                 ensure!(
                     cfg!(target_os = "linux"),
                     "{engine} requires Linux with an NVIDIA Blackwell GPU"
@@ -297,12 +326,12 @@ impl Target {
     }
 
     fn check_gpu(&self, cpu: &str, gpu: &str, vram: Option<u64>) -> Result<()> {
-        let Self::Linux {
+        let Self::Linux(LinuxTarget::Nvidia {
             arch,
             minimum_nvidia_driver,
             driver_branch_minimum,
             ..
-        } = self
+        }) = self
         else {
             bail!("Expected a Linux target")
         };

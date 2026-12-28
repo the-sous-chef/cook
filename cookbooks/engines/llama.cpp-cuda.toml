@@ -1,0 +1,17 @@
+[tool.cook]
+engine = "llama.cpp"
+
+[tool.cook.target]
+os = "linux"
+arch = ["x86_64"]
+backend = "cuda"
+prerequisites = ["libgomp.so.1 or dpkg-deb", "NVIDIA driver", "CUDA 12.8 runtime", "cuBLAS 12"]
+
+[tool.cook.release]
+version = "b13468"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13468/llama-b13468-bin-ubuntu-cuda-12.8-x64.tar.gz"
+sha256 = "c09ce103b527ce6692c755b1bb18e17556d17de6c0bed94c7421fb743fff3c4d"
+
+[tool.cook.release.libgomp]
+url = "https://deb.debian.org/debian/pool/main/g/gcc-12/libgomp1_12.2.0-14+deb12u1_amd64.deb"
+sha256 = "48fec46bda7f5b1638b9e959889bfbc20491247d402d120bb152687eb48143d7"

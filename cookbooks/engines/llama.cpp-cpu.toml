@@ -1,0 +1,26 @@
+[tool.cook]
+engine = "llama.cpp"
+
+[tool.cook.target]
+os = "linux"
+arch = ["x86_64", "aarch64"]
+backend = "cpu"
+prerequisites = ["libgomp.so.1 or dpkg-deb"]
+
+[tool.cook.release.x86_64]
+version = "b13468"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13468/llama-b13468-bin-ubuntu-x64.tar.gz"
+sha256 = "2f6ea9c46364f656f37def5a3ca20ff08b6cc9bda67b5551cdf0d6ac48f4a126"
+
+[tool.cook.release.x86_64.libgomp]
+url = "https://deb.debian.org/debian/pool/main/g/gcc-12/libgomp1_12.2.0-14+deb12u1_amd64.deb"
+sha256 = "48fec46bda7f5b1638b9e959889bfbc20491247d402d120bb152687eb48143d7"
+
+[tool.cook.release.aarch64]
+version = "b13468"
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13468/llama-b13468-bin-ubuntu-arm64.tar.gz"
+sha256 = "5c621ff49278ff72c5f925353b0055b0c29e8c1248bbd18d9eea1b0fb1936eb7"
+
+[tool.cook.release.aarch64.libgomp]
+url = "https://deb.debian.org/debian/pool/main/g/gcc-12/libgomp1_12.2.0-14+deb12u1_arm64.deb"
+sha256 = "a48b70dd1a95585466b40bd94564bce56ebcb2566e49ccdb6441e996aaab2098"

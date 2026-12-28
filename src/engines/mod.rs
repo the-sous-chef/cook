@@ -32,15 +32,17 @@ pub(crate) fn reserved_name(name: &str) -> bool {
 // Select the reviewed file before opening a local override. Only these
 // filenames may be used as paths, even for an untrusted model recipe.
 pub(crate) fn definition(extends: &str) -> Result<&'static str> {
+    if let Some(engine) = llama_cpp::definition(extends) {
+        return Ok(engine);
+    }
     match extends {
         basalt::FILE => Ok(basalt::ENGINE),
         litert_lm::FILE => Ok(litert_lm::ENGINE),
-        llama_cpp::FILE => Ok(llama_cpp::ENGINE),
         mlx_vlm::FILE => Ok(mlx_vlm::ENGINE),
         splash::FILE => Ok(splash::ENGINE),
         vllm_metal::FILE => Ok(vllm_metal::ENGINE),
         _ => bail!(
-            "Unsupported engine definition. Expected {}, {}, {}, {}, {} or {}",
+            "Unsupported engine definition. Expected {}, {}, {}, {}, {}, {}, llama.cpp-cpu.toml, llama.cpp-cuda.toml or llama.cpp-vulkan.toml",
             basalt::FILE,
             litert_lm::FILE,
             mlx_vlm::FILE,
@@ -59,13 +61,20 @@ pub(crate) fn resolve(
     model: &Source,
     draft: Option<&Source>,
 ) -> Result<Box<dyn Engine>> {
+    let llama = llama_cpp::definition(extends);
     if let Some(file) = &model.file {
         ensure!(
-            (extends == llama_cpp::FILE && file.ends_with(".gguf"))
+            (llama.is_some() && file.ends_with(".gguf"))
                 || (extends == litert_lm::FILE && file.ends_with(".litertlm"))
                 || (extends == basalt::FILE && file.ends_with(".basalt")),
             "model.file requires a .gguf for llama.cpp, a .litertlm for LiteRT-LM or a .basalt pack for Basalt"
         );
+    }
+    if let Some(definition) = llama {
+        ensure!(draft.is_none(), "llama.cpp does not accept a draft model");
+        return Ok(Box::new(llama_cpp::LlamaCpp::resolve(
+            definition, parent, runtime, server, model,
+        )?));
     }
     match extends {
         basalt::FILE => {
@@ -80,12 +89,6 @@ pub(crate) fn resolve(
         litert_lm::FILE => {
             ensure!(draft.is_none(), "LiteRT-LM does not accept a draft model");
             Ok(Box::new(litert_lm::LiteRtLm::resolve(
-                parent, runtime, server, model,
-            )?))
-        }
-        llama_cpp::FILE => {
-            ensure!(draft.is_none(), "llama.cpp does not accept a draft model");
-            Ok(Box::new(llama_cpp::LlamaCpp::resolve(
                 parent, runtime, server, model,
             )?))
         }

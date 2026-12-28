@@ -40,7 +40,8 @@ and a value. Cook rejects unknown fields.
 ## Parent file
 
 The required field `extends` names a file in `cookbooks/engines/`. Cook
-accepts `"vllm-metal.toml"`, `"llama.cpp.toml"`, `"mlx-vlm.toml"`, `"litert-lm.toml"`, `"splash.toml"` and `"basalt.toml"`.
+accepts `"vllm-metal.toml"`, `"mlx-vlm.toml"`, `"litert-lm.toml"`, `"splash.toml"`,
+`"basalt.toml"` and the [llama.cpp builds](#llamacpp-settings).
 Use the filename alone.
 
 ```toml
@@ -156,7 +157,28 @@ or add a hyphen and a variant. For example, `cook up small` reads
 ## llama.cpp settings
 
 Use a GGUF v3 text model with an embedded tokenizer and chat template.
-To try the bundled recipe, run `cook up qwen3 "Say hello" --thinking false`.
+Choose a build with `extends`. Each parent pins the native archive and its SHA-256.
+
+| Parent | Platform | Device and dependencies |
+| --- | --- | --- |
+| [llama.cpp.toml](../cookbooks/engines/llama.cpp.toml) | Apple Silicon | Metal |
+| [llama.cpp-cpu.toml](../cookbooks/engines/llama.cpp-cpu.toml) | Linux x86-64 or ARM64 | CPU only, zero GPU layers |
+| [llama.cpp-cuda.toml](../cookbooks/engines/llama.cpp-cuda.toml) | Linux x86-64 | CUDA0, NVIDIA driver, CUDA 12.8 runtime and cuBLAS 12 |
+| [llama.cpp-vulkan.toml](../cookbooks/engines/llama.cpp-vulkan.toml) | Linux x86-64 | Vulkan0, Vulkan loader and a working GPU driver |
+
+On Linux, `cook up` checks whether the engine can load `libgomp.so.1` before
+downloading model weights. If the library is missing, Cook downloads the
+[x86-64](https://packages.debian.org/bookworm/amd64/libgomp1/download) or
+[ARM64](https://packages.debian.org/bookworm/arm64/libgomp1/download) Debian
+package pinned in the engine file, verifies its SHA-256 and uses
+[`dpkg-deb`](https://manpages.debian.org/bookworm/dpkg/dpkg-deb.1.en.html)
+to extract the library beside `llama-server` in `$COOK_HOME/runtimes/`.
+The private copy works offline on later starts. Cook needs no root access
+and leaves system packages alone. If your system has neither the library
+nor `/usr/bin/dpkg-deb`, install your distribution's GNU OpenMP runtime
+(`libgomp1` on Debian and Ubuntu). `cook pull` only fetches model files.
+
+On Apple Silicon, try `cook up qwen3 "Say hello" --thinking false`.
 To use another model, save a recipe such as this one in
 `COOK_HOME/cookbooks/models/small/small.toml` and change `id`, `revision`, and
 `file` together. Update the quantization label to match the selected weights
@@ -199,7 +221,15 @@ with one field in `[model]`.
 file = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
 ```
 
-To try it, save the example in `COOK_HOME/cookbooks/models/qwen4/qwen4-unsloth.toml`.
+On Linux, copy the example into `$COOK_HOME/cookbooks/models/qwen4/`.
+For example, name the file `qwen4-cuda.toml`, change its first setting to
+`extends = "llama.cpp-cuda.toml"` and run `cook up qwen4-cuda`. CPU and
+Vulkan variants can reuse the same two shards. The GPU builds choose
+device zero and let llama.cpp decide how many layers fit in VRAM.
+For a separate offload check, use the same llama-server build with
+`--verbosity 4` and look for the number of layers offloaded.
+
+On macOS, save the example in `COOK_HOME/cookbooks/models/qwen4/qwen4-unsloth.toml`.
 `cook pull qwen4-unsloth` downloads about 35.18 GB. Short prompts ran on a 64 GiB
 M5 Pro. The bundled `qwen4` recipe still uses Splash.
 

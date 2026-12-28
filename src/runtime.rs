@@ -80,8 +80,16 @@ impl Project<'_> {
                 executable,
             } => {
                 let directory = release.prepare(home, log, cancel, deadline).await?;
+                let executable = directory.join(executable);
+                if cfg!(target_os = "linux")
+                    && let Some(package) = &release.libgomp
+                {
+                    package
+                        .prepare(&directory, &executable, log, cancel, deadline)
+                        .await?;
+                }
                 Ok(Environment {
-                    executable: directory.join(executable),
+                    executable,
                     directory,
                 })
             }
