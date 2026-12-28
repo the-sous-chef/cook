@@ -3,7 +3,7 @@
 mod hardware;
 use std::{path::Path, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -66,12 +66,17 @@ fn endpoint(base: &str) -> Result<Url> {
     Ok(url)
 }
 
+fn ids(name: &ModelName) -> (&str, Option<&str>) {
+    let id = name.as_str();
+    if id.starts_with("qwen4-") {
+        ("qwen4", Some(id))
+    } else {
+        (id, None)
+    }
+}
+
 fn request(selection: &Selection, profile: Value) -> Value {
-    let name = selection.name().as_str();
-    let (model, recipe) = match name {
-        id if id.starts_with("qwen4-") => ("qwen4", Some(id)),
-        _ => (name, None),
-    };
+    let (model, recipe) = ids(selection.name());
     let mut body = json!({
         "model":model, "hardware":profile,
         "client":{"version":env!("CARGO_PKG_VERSION"),"engines":crate::engines::SUPPORTED}
@@ -85,49 +90,162 @@ fn request(selection: &Selection, profile: Value) -> Value {
     body
 }
 
+pub(crate) struct Resolved {
+    pub recipe: Recipe,
+    pub pin: Option<String>,
+    pub bundle: Option<Box<Bundle>>,
+}
+
+// Keep display metadata out of the controller frame and the verified cache.
+#[derive(Deserialize)]
+struct Reply {
+    #[serde(flatten)]
+    bundle: Box<Bundle>,
+    selection: Option<Explanation>,
+    #[serde(default)]
+    warnings: Vec<String>,
+    #[serde(rename = "engine")]
+    _engine: Option<String>,
+    #[serde(rename = "source")]
+    _source: Option<String>,
+    #[serde(rename = "download_bytes")]
+    _download_bytes: Option<u64>,
+    #[serde(rename = "quantization")]
+    _quantization: Option<String>,
+    #[serde(rename = "context_length")]
+    _context_length: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct Explanation {
+    reason: String,
+}
+
+fn printable(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect()
+}
+
 impl Registry {
-    pub async fn fetch(&self, home: &Path, selection: &Selection) -> Result<Option<Box<Bundle>>> {
-        let Some(base) = &self.url else {
-            return Ok(None);
-        };
-        ensure!(self.insecure, "A custom recipe URL requires --insecure");
-        let url = endpoint(base)?;
-        eprintln!(
-            "Warning: you are trusting a custom recipe source at {url}. It can change which weights and runtimes Cook uses."
-        );
-        // A dedicated client never receives model-host credentials. Refuse
-        // redirects so the acknowledgement only applies to the given source.
-        let mut response = Client::builder()
-            .redirect(Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()?
-            .post(url)
-            .json(&request(selection, hardware::profile(home).await))
-            .send()
-            .await
-            .context("Cannot fetch custom recipe")?;
-        ensure!(
-            response.status() == StatusCode::OK,
-            "Cannot fetch custom recipe. Server returned {}",
-            response.status()
-        );
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                bytes.len() + chunk.len() <= MAX_BUNDLE,
-                "Recipe response exceeds {MAX_BUNDLE} bytes"
+    fn destination(&self, home: &Path, name: &ModelName) -> Result<Option<Url>> {
+        if let Some(base) = &self.url {
+            ensure!(self.insecure, "A custom recipe URL requires --insecure");
+            let url = endpoint(base)?;
+            eprintln!(
+                "Warning: you are trusting a custom recipe source at {url}. It can change which weights and runtimes Cook uses."
             );
-            bytes.extend_from_slice(&chunk);
+            return Ok(Some(url));
         }
-        let bundle = serde_json::from_slice(&bytes).context("Invalid recipe response")?;
-        Ok(Some(bundle))
+        if cfg!(feature = "registry")
+            && !name.as_str().starts_with("qwen4-litert-")
+            && !name.has_override(home)?
+        {
+            return Ok(Some(endpoint("https://cookup.sh")?));
+        }
+        Ok(None)
     }
+
+    pub async fn resolve(
+        &self,
+        home: &Path,
+        selection: &Selection,
+        quiet: bool,
+    ) -> Result<Resolved> {
+        let Some(url) = self.destination(home, selection.name())? else {
+            let (recipe, pin) = selection.load(home, None)?;
+            return Ok(Resolved {
+                recipe,
+                pin,
+                bundle: None,
+            });
+        };
+        let profile = hardware::profile(home).await;
+        let reply = fetch(&url, &request(selection, profile)).await?;
+        let (recipe, pin) = selection.load(home, Some(&reply.bundle))?;
+        recipe.check_platform()?;
+        #[cfg(target_os = "linux")]
+        if recipe.requirements.requires_ssd {
+            ensure!(
+                matches!(
+                    hardware::medium(&hardware::volume(home)),
+                    Some("ssd" | "nvme")
+                ),
+                "Recipe requires a verified SSD model volume"
+            );
+        }
+        if let Some(explanation) = reply.selection {
+            eprintln!(
+                "Selected {}@{} · {}",
+                recipe.id,
+                &recipe.version[7..19],
+                printable(&explanation.reason)
+            );
+        }
+        if !quiet {
+            if let Some(warning) = recipe
+                .requirements
+                .ram_warning(crate::requirements::physical_memory())
+            {
+                eprintln!("Warning for {}. {warning}", recipe.name);
+            }
+            for warning in reply.warnings {
+                // The local RAM estimate is current and already formatted in GiB.
+                if !warning.starts_with("Estimated RAM ") {
+                    eprintln!("Warning: {}", printable(&warning));
+                }
+            }
+        }
+        Ok(Resolved {
+            recipe,
+            pin,
+            bundle: Some(reply.bundle),
+        })
+    }
+}
+
+async fn fetch(url: &Url, body: &Value) -> Result<Reply> {
+    // A dedicated client never receives model-host credentials. Refuse
+    // redirects so the acknowledgement only applies to the given source.
+    let mut response = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()?
+        .post(url.clone())
+        .json(body)
+        .send()
+        .await
+        .context("Cannot reach recipe registry")?;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            bytes.len() + chunk.len() <= MAX_BUNDLE,
+            "Recipe response exceeds {MAX_BUNDLE} bytes"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    if status == StatusCode::UNPROCESSABLE_ENTITY
+        && let Ok(failure) = serde_json::from_slice::<Explanation>(&bytes)
+    {
+        bail!("No compatible recipe. {}", printable(&failure.reason));
+    }
+    ensure!(
+        status == StatusCode::OK,
+        "Cannot fetch recipe. Server returned {status}"
+    );
+    serde_json::from_slice(&bytes).context("Invalid recipe response")
 }
 
 impl Bundle {
     pub fn resolve(&self, name: &ModelName) -> Result<Recipe> {
+        let (group, explicit) = ids(name);
         ensure!(
-            self.recipe.as_str() == name.default_recipe(),
+            self.model.as_str() == group
+                && crate::recipe::in_group(group, self.recipe.as_str())
+                && explicit.is_none_or(|id| self.recipe.as_str() == id),
             "Unexpected recipe ID for {name}"
         );
         ensure!(
@@ -173,6 +291,28 @@ mod tests {
         assert_eq!(exact["model"], "qwen4");
         assert_eq!(exact["recipe"], "qwen4-mlx");
         assert_eq!(exact["version"], "abcdef012345");
+    }
+
+    #[test]
+    fn only_model_requests_can_change_variants() {
+        let child = include_str!("../cookbooks/models/qwen4/qwen4-mlx.toml");
+        let parent = include_str!("../cookbooks/engines/mlx-vlm.toml");
+        let file = |toml: &str| json!({"sha256":format!("{:x}",Sha256::digest(toml)),"toml":toml});
+        let digest = Sha256::new()
+            .chain_update(Sha256::digest(child))
+            .chain_update(Sha256::digest(parent))
+            .finalize();
+        let bundle: Bundle = serde_json::from_value(json!({
+            "model":"qwen4","recipe":"qwen4-mlx","version":format!("sha256:{digest:x}"),
+            "catalog_revision":"f".repeat(40),
+            "cookbook":{"model":file(child),"engine":file(parent)}
+        }))
+        .unwrap();
+        let recipe = bundle.resolve(&"qwen4".parse().unwrap()).unwrap();
+        assert_eq!(recipe.engine.name(), "mlx-vlm");
+        assert_eq!(recipe.name.as_str(), "qwen4");
+        assert!(bundle.resolve(&"qwen4-splash".parse().unwrap()).is_err());
+        assert!(bundle.resolve(&"lfm3".parse().unwrap()).is_err());
     }
 
     #[test]

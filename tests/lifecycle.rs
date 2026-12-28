@@ -3398,6 +3398,14 @@ async fn qwen_pull_tracks_both_snapshots_without_installing_splash() {
     let home = fixture.home.path();
     let recipe: toml::Value =
         toml::from_str(include_str!("../cookbooks/models/qwen4/qwen4-splash.toml")).unwrap();
+    // Keep this lifecycle fixture independent of the deployed registry.
+    let directory = home.join("cookbooks/models/qwen4");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(
+        directory.join("qwen4-splash.toml"),
+        include_str!("../cookbooks/models/qwen4/qwen4-splash.toml"),
+    )
+    .unwrap();
     let snapshot = |key: &str| {
         home.join("models")
             .join(recipe[key]["id"].as_str().unwrap())

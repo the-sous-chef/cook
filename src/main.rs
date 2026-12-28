@@ -298,8 +298,11 @@ async fn run() -> Result<()> {
                 .record(&config.home);
         }),
         Action::Pull { model, registry } => {
-            let bundle = registry.fetch(&config.home, &model).await?;
-            let (recipe, pin) = model.load(&config.home, bundle.as_deref())?;
+            let registry::Resolved {
+                recipe,
+                pin,
+                bundle,
+            } = registry.resolve(&config.home, &model, false).await?;
             // Dropping this request closes only our connection and clears
             // terminal progress. The controller owns the shared download.
             tokio::select! {
@@ -320,11 +323,17 @@ async fn run() -> Result<()> {
             ttl,
         } => {
             let prompt = prompt.map(inference::read_prompt).transpose()?;
-            let bundle = registry.fetch(&config.home, &model).await?;
-            let (recipe, pin) = model.load(&config.home, bundle.as_deref())?;
+            let registry::Resolved {
+                recipe,
+                pin,
+                bundle,
+            } = registry.resolve(&config.home, &model, quiet).await?;
             let model = recipe.name.clone();
-            recipe.check_platform()?;
-            if !quiet
+            if bundle.is_none() {
+                recipe.check_platform()?;
+            }
+            if bundle.is_none()
+                && !quiet
                 && let Some(warning) = recipe
                     .requirements
                     .ram_warning(requirements::physical_memory())

@@ -63,6 +63,21 @@ impl ModelName {
         }
     }
 
+    pub fn has_override(&self, home: &Path) -> Result<bool> {
+        let matches = |id: &str| id == self.as_str() || id == self.default_recipe();
+        if local_recipes(home)?.iter().any(|(_, id)| matches(id)) {
+            return Ok(true);
+        }
+        if let Some((stem, contents)) = BUNDLED.iter().find(|(stem, _)| matches(stem)) {
+            let child: ModelRecipe = toml::from_str(contents)?;
+            return Ok(
+                security::read(&home.join("cookbook").join(format!("{stem}.toml")))?.is_some()
+                    || local_override(home, "cookbooks/engines", &child.extends)?.is_some(),
+            );
+        }
+        Ok(false)
+    }
+
     // Suggest only an unambiguous close match. Callers still fail the command.
     pub fn suggestion<'a>(&self, candidates: impl IntoIterator<Item = &'a str>) -> Option<String> {
         let limit = if self.0.len() >= 8 { 2 } else { 1 };
@@ -166,7 +181,7 @@ impl Selection {
     }
 
     pub fn load(
-        self,
+        &self,
         home: &Path,
         bundle: Option<&crate::registry::Bundle>,
     ) -> Result<(Recipe, Option<String>)> {
@@ -361,7 +376,7 @@ pub(crate) fn local_override(
 
 // A group may itself contain hyphens. Match at a separator, never by a
 // partial prefix such as "qwen4" in "qwen40".
-fn in_group(group: &str, recipe: &str) -> bool {
+pub(crate) fn in_group(group: &str, recipe: &str) -> bool {
     recipe == group
         || recipe
             .strip_prefix(group)

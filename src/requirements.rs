@@ -1,5 +1,5 @@
 //! Engine platform constraints and per-recipe resource guidance.
-//! Resolution is host-independent. Only starting a model checks the inference host.
+//! Registry selections and model startup both recheck the local target.
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -67,7 +67,7 @@ pub(crate) struct Requirements {
     recommended_ram_bytes: Option<u64>,
     minimum_vram_bytes: Option<u64>,
     recommended_vram_bytes: Option<u64>,
-    requires_ssd: bool,
+    pub requires_ssd: bool,
     memory_estimates: Vec<Estimate>,
 }
 

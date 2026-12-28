@@ -119,8 +119,11 @@ Use the name alone for the API and `cook down`.
 
 ## Custom recipe sources
 
-By default Cook uses bundled recipes and local overrides. For a preview
-of a registry such as cookup.sh, point a single command at its base URL,
+Standard builds use bundled recipes and local overrides by default.
+Builds compiled with `cargo build --features registry` use
+`https://cookup.sh/api/v1/resolve` for ordinary pulls and loads. Matching
+local overrides and the bundled experimental LiteRT variants stay local.
+To use a development registry in either build, provide its base URL,
 including any path prefix.
 
 ```sh
@@ -143,6 +146,12 @@ The request excludes paths, device identifiers and model-host credentials.
 
 The URL must use HTTP or HTTPS and omit credentials, query parameters
 and fragments. Cook refuses redirects and responses larger than 16 KiB.
+
+The registry can select different variants for a model such as `qwen4`.
+Use `qwen4-mlx` to require a specific recipe. Cook displays the selected
+variant and reason on stderr. It checks the local platform on both commands.
+Rejection, malformed data and incompatible selections stop the command
+before any weights or runtimes download. RAM estimates remain advisory.
 
 The JSON response contains the model group in `model`, the filename
 stem in `recipe`, the 40-digit Git commit in `catalog_revision` and the

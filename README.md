@@ -29,9 +29,11 @@ selects `qwen4-splash` by default. You can use the full recipe name to
 select an engine explicitly. The [Unsloth example](docs/cookbook-fields.md#llamacpp-settings)
 requires a local override.
 
-To test a [custom recipe source](docs/cookbook.md#custom-recipe-sources),
-supply both flags, for example
-`cook pull qwen3 --url http://127.0.0.1:8000 --insecure`.
+To try [hardware-based selection](docs/cookbook.md#custom-recipe-sources)
+on a local registry, run
+`cook pull qwen4 --url http://127.0.0.1:8000 --insecure`.
+The registry receives your hardware profile. Cook checks the selected recipe
+locally and stops before downloading if there is no compatible match.
 Only use a source you trust. These flags also work on `cook up` and apply
 to that command alone.
 

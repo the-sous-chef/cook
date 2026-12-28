@@ -141,6 +141,12 @@ async fn invalid_custom_responses_never_fall_back_to_a_bundled_recipe() {
         &format!("{ENGINE}\n[unapproved]\ncommand='unknown'\n"),
     );
     for (status, name, body, expected) in [
+        (
+            422,
+            "lfm3",
+            json!({"code":"incompatible","reason":"Requires Apple M3"}).to_string(),
+            "Requires Apple M3",
+        ),
         (302, "lfm3", String::new(), "302"),
         (404, "lfm3", String::new(), "404"),
         (200, "lfm3", " ".repeat(16 * 1024 + 1), "exceeds"),
