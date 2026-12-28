@@ -157,6 +157,38 @@ pub(crate) struct Snapshot {
     pub cached: bool,
 }
 
+/// Advertise zero missing bytes only for complete snapshots. Acquisition
+/// repeats these checks under the download lock in case files changed.
+pub(crate) fn cached(recipe: &Recipe, home: &Path) -> bool {
+    let complete = |source: &Source, role: Role| -> Result<bool> {
+        let snapshot = source.path(home);
+        let Some(manifest) = Manifest::read(source, &snapshot.join("complete.json"))? else {
+            return Ok(false);
+        };
+        if manifest.files.is_empty()
+            || !manifest.files.iter().all(|f| {
+                fs::symlink_metadata(snapshot.join(basename(&f.name)))
+                    .is_ok_and(|stat| stat.is_file() && stat.len() == f.size && f.size > 0)
+            })
+        {
+            return Ok(false);
+        }
+        validate_complete(
+            recipe.engine.as_ref(),
+            role,
+            source,
+            &snapshot,
+            &manifest.files,
+        )?;
+        Ok(true)
+    };
+    complete(&recipe.model.source, Role::Main).unwrap_or(false)
+        && recipe
+            .draft
+            .as_ref()
+            .is_none_or(|d| complete(d, Role::Draft).unwrap_or(false))
+}
+
 fn check_space(volume: &Path, missing: u64) -> Result<()> {
     let free = fs2::available_space(volume).context("Cannot determine free model storage")?;
     ensure!(

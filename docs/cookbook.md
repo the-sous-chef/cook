@@ -123,6 +123,8 @@ Standard builds use bundled recipes and local overrides by default.
 Builds compiled with `cargo build --features registry` use
 `https://cookup.sh/api/v1/resolve` for ordinary pulls and loads. Matching
 local overrides and the bundled experimental LiteRT variants stay local.
+Use `--local` to skip the registry for one command in either build. This
+only controls recipe lookup. Missing weights and runtimes still download.
 To use a development registry in either build, provide its base URL,
 including any path prefix.
 
@@ -165,6 +167,15 @@ weights and runtimes from their respective hosts. Hugging Face tokens
 stay out of the recipe request. Cook keeps the downloaded weights and
 records the version in `cook models --json`. The URL and TOMLs do not
 replace local overrides. Repeat both flags for each custom pull or load.
+
+Cook saves each verified pair by full version under `recipes/` in the Cook
+home, separated by registry endpoint and model. If the server is unreachable
+or returns 503, Cook checks the last unpinned selection for that name or the
+unique local match for the requested pin. It rechecks the bytes, approved
+sources, pin and machine before use. An explicit rejection, redirect or
+invalid response never triggers fallback. A pin does not change the cached
+default. To run offline, first use `up` while online so both the weights
+and engine are available. `pull` prepares only the recipe and weights.
 
 ## Runtime pins
 

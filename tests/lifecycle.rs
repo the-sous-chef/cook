@@ -1432,12 +1432,11 @@ async fn model_name_suggestions_never_execute_the_suggested_command() {
     let mut fixture = Fixture::new().await;
     assert!(fixture.run("up").await.status.success());
     for action in ["pull", "up", "down", "remove", "rm"] {
-        let out = fixture
-            .server_command(action)
-            .arg("lmf3")
-            .output()
-            .await
-            .unwrap();
+        let mut command = fixture.server_command(action);
+        if matches!(action, "up" | "pull") {
+            command.arg("--local");
+        }
+        let out = command.arg("lmf3").output().await.unwrap();
         assert_eq!(out.status.code(), Some(1));
         assert!(out.stdout.is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).contains("Did you mean \"lfm3\"?"));
@@ -2332,6 +2331,9 @@ async fn each_download_uses_the_calling_shells_current_hugging_face_login() {
         if verb != "start" {
             client.arg("lfm3");
         }
+        if matches!(verb, "pull" | "up") {
+            client.arg("--local");
+        }
         if let Some(value) = explicit {
             client.env("HF_TOKEN", value);
         }
@@ -2441,14 +2443,14 @@ async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_
     });
     for args in [
         vec!["start"],
-        vec!["pull", "lfm3"],
-        vec!["load", "lfm3"],
-        vec!["serve", "lfm3"],
-        vec!["up", "lfm3", "hi"],
+        vec!["pull", "lfm3", "--local"],
+        vec!["load", "lfm3", "--local"],
+        vec!["serve", "lfm3", "--local"],
+        vec!["up", "lfm3", "hi", "--local"],
         vec!["down", "lfm3"],
         vec!["down", "small"],
         vec!["start", "--ttl", "1m"],
-        vec!["load", "lfm3", "--ttl", "1m"],
+        vec!["load", "lfm3", "--ttl", "1m", "--local"],
     ] {
         let output = timeout(
             Duration::from_secs(10),

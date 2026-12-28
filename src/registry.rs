@@ -1,5 +1,6 @@
 //! The resolver gets the inference host profile. Model downloads and runtime
 //! installation continue using separate clients and credentials.
+mod cache;
 mod hardware;
 use std::{path::Path, time::Duration};
 
@@ -13,6 +14,9 @@ use serde_json::{Value, json};
 
 #[derive(clap::Args)]
 pub(crate) struct Registry {
+    /// Use local and bundled recipes without contacting the registry
+    #[arg(long, conflicts_with = "url")]
+    local: bool,
     /// Fetch this recipe from a custom base URL. Requires --insecure
     #[arg(long, requires = "insecure", value_name = "BASE")]
     url: Option<String>,
@@ -139,7 +143,8 @@ impl Registry {
             );
             return Ok(Some(url));
         }
-        if cfg!(feature = "registry")
+        if !self.local
+            && cfg!(feature = "registry")
             && !name.as_str().starts_with("qwen4-litert-")
             && !name.has_override(home)?
         {
@@ -162,9 +167,33 @@ impl Registry {
                 bundle: None,
             });
         };
-        let profile = hardware::profile(home).await;
-        let reply = fetch(&url, &request(selection, profile)).await?;
-        let (recipe, pin) = selection.load(home, Some(&reply.bundle))?;
+        let cache = cache::Cache::open(home, &url, selection)?;
+        let saved = cache.lookup(selection);
+        let mut profile = hardware::profile(home).await;
+        if let Ok(Some(bundle)) = &saved
+            && let Ok((recipe, _)) = selection.load(home, Some(bundle))
+            && crate::artifacts::cached(&recipe, home)
+        {
+            profile["cached_versions"] = json!([recipe.version]);
+        }
+        let (bundle, explanation, warnings, online) =
+            match fetch(&url, &request(selection, profile)).await {
+                Ok(Some(reply)) => (reply.bundle, reply.selection, reply.warnings, true),
+                Ok(None) => {
+                    let bundle = saved?
+                        .context("Recipe registry unavailable and no matching recipe cached")?;
+                    (
+                        bundle,
+                        Some(Explanation {
+                            reason: "Registry unavailable. Using verified cached recipe".into(),
+                        }),
+                        Vec::new(),
+                        false,
+                    )
+                }
+                Err(error) => return Err(error),
+            };
+        let (recipe, pin) = selection.load(home, Some(&bundle))?;
         recipe.check_platform()?;
         #[cfg(target_os = "linux")]
         if recipe.requirements.requires_ssd {
@@ -176,7 +205,10 @@ impl Registry {
                 "Recipe requires a verified SSD model volume"
             );
         }
-        if let Some(explanation) = reply.selection {
+        if online {
+            cache.store(selection, &bundle)?;
+        }
+        if let Some(explanation) = explanation {
             eprintln!(
                 "Selected {}@{} · {}",
                 recipe.id,
@@ -191,7 +223,7 @@ impl Registry {
             {
                 eprintln!("Warning for {}. {warning}", recipe.name);
             }
-            for warning in reply.warnings {
+            for warning in warnings {
                 // The local RAM estimate is current and already formatted in GiB.
                 if !warning.starts_with("Estimated RAM ") {
                     eprintln!("Warning: {}", printable(&warning));
@@ -201,24 +233,33 @@ impl Registry {
         Ok(Resolved {
             recipe,
             pin,
-            bundle: Some(reply.bundle),
+            bundle: Some(bundle),
         })
     }
 }
 
-async fn fetch(url: &Url, body: &Value) -> Result<Reply> {
+// Only an unavailable service permits offline reuse. Never hide a refusal,
+// an ambiguous pin, a redirect or a malformed response behind a cache hit.
+async fn fetch(url: &Url, body: &Value) -> Result<Option<Reply>> {
     // A dedicated client never receives model-host credentials. Refuse
     // redirects so the acknowledgement only applies to the given source.
-    let mut response = Client::builder()
+    let result = Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(15))
         .build()?
         .post(url.clone())
         .json(body)
         .send()
-        .await
-        .context("Cannot reach recipe registry")?;
+        .await;
+    let mut response = match result {
+        Ok(response) => response,
+        Err(error) if error.is_connect() || error.is_timeout() => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let status = response.status();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return Ok(None);
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
@@ -236,7 +277,9 @@ async fn fetch(url: &Url, body: &Value) -> Result<Reply> {
         status == StatusCode::OK,
         "Cannot fetch recipe. Server returned {status}"
     );
-    serde_json::from_slice(&bytes).context("Invalid recipe response")
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .context("Invalid recipe response")
 }
 
 impl Bundle {
@@ -319,6 +362,19 @@ mod tests {
     fn override_requires_explicit_acknowledgement_on_each_command() {
         for verb in ["pull", "up"] {
             let url = "http://127.0.0.1:8000";
+            assert!(crate::Cli::try_parse_from(["cook", verb, "lfm3", "--local"]).is_ok());
+            assert!(
+                crate::Cli::try_parse_from([
+                    "cook",
+                    verb,
+                    "lfm3",
+                    "--local",
+                    "--url",
+                    url,
+                    "--insecure"
+                ])
+                .is_err()
+            );
             assert!(crate::Cli::try_parse_from(["cook", verb, "lfm3"]).is_ok());
             assert!(crate::Cli::try_parse_from(["cook", verb, "lfm3", "--url", url]).is_err());
             assert!(crate::Cli::try_parse_from(["cook", verb, "lfm3", "--insecure"]).is_err());

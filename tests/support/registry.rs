@@ -172,3 +172,58 @@ async fn invalid_custom_responses_never_fall_back_to_a_bundled_recipe() {
     assert!(fixture.catalog().await.is_empty());
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn pin_survives_an_update_and_outage_but_not_an_explicit_refusal() {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use std::sync::{Arc, Mutex};
+
+    let fixture = Fixture::new().await;
+    let old = bundle(CHILD, ENGINE);
+    let new = bundle(&format!("{CHILD}\n# updated\n"), ENGINE);
+    let pin = format!("lfm3@{}", &old["version"].as_str().unwrap()[7..19]);
+    let reply = Arc::new(Mutex::new((StatusCode::OK, old.clone())));
+    let state = reply.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api/v1/resolve",
+        post(move || {
+            let (status, body) = state.lock().unwrap().clone();
+            async move { (status, Json(body)) }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let run = |verb: &str, model: &str| {
+        let mut cmd = fixture.server_command(verb);
+        cmd.args([model, "--url", &base, "--insecure"]);
+        async move { cmd.output().await.unwrap() }
+    };
+    assert!(run("pull", "lfm3").await.status.success());
+    *reply.lock().unwrap() = (StatusCode::OK, new.clone());
+    assert!(run("pull", "lfm3").await.status.success());
+    // The server cannot replace a pin with the current default.
+    assert!(!run("pull", &pin).await.status.success());
+    *reply.lock().unwrap() = (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({"reason":"Refused pin"}),
+    );
+    let refused = run("up", &pin).await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Refused pin"));
+    *reply.lock().unwrap() = (StatusCode::SERVICE_UNAVAILABLE, json!({}));
+    assert!(run("pull", &pin).await.status.success());
+    assert_eq!(fixture.catalog().await[0]["recipe_version"], old["version"]);
+    server.abort();
+    let _ = server.await;
+    let offline = run("up", &pin).await;
+    assert!(offline.status.success(), "{offline:?}");
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("cached recipe"));
+    assert!(fixture.run("down").await.status.success());
+    assert!(run("pull", "lfm3").await.status.success());
+    assert_eq!(fixture.catalog().await[0]["recipe_version"], new["version"]);
+    assert!(!run("pull", "lfm3@000000000000").await.status.success());
+    fixture.finish().await;
+}
