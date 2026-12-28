@@ -1,13 +1,15 @@
-//! Fetch one static recipe for one command. Model weights and runtimes still
-//! use their normal providers, credentials and caches.
-use std::time::Duration;
+//! The resolver gets the inference host profile. Model downloads and runtime
+//! installation continue using separate clients and credentials.
+mod hardware;
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::recipe::{ModelName, Recipe};
+use crate::recipe::{ModelName, Recipe, Selection};
+use serde_json::{Value, json};
 
 #[derive(clap::Args)]
 pub(crate) struct Registry {
@@ -46,7 +48,7 @@ struct File {
     sha256: String,
 }
 
-fn endpoint(base: &str, name: &ModelName) -> Result<Url> {
+fn endpoint(base: &str) -> Result<Url> {
     let mut url = Url::parse(base).context("Invalid recipe URL")?;
     ensure!(
         matches!(url.scheme(), "http" | "https")
@@ -60,18 +62,36 @@ fn endpoint(base: &str, name: &ModelName) -> Result<Url> {
     url.path_segments_mut()
         .expect("HTTP URL has path segments")
         .pop_if_empty()
-        .push("recipes")
-        .push(&format!("{}.json", name.default_recipe()));
+        .extend(["api", "v1", "resolve"]);
     Ok(url)
 }
 
+fn request(selection: &Selection, profile: Value) -> Value {
+    let name = selection.name().as_str();
+    let (model, recipe) = match name {
+        id if id.starts_with("qwen4-") => ("qwen4", Some(id)),
+        _ => (name, None),
+    };
+    let mut body = json!({
+        "model":model, "hardware":profile,
+        "client":{"version":env!("CARGO_PKG_VERSION"),"engines":crate::engines::SUPPORTED}
+    });
+    if let Some(id) = recipe {
+        body["recipe"] = json!(id);
+    }
+    if let Some(version) = selection.pin() {
+        body["version"] = json!(version);
+    }
+    body
+}
+
 impl Registry {
-    pub async fn fetch(&self, name: &ModelName) -> Result<Option<Box<Bundle>>> {
+    pub async fn fetch(&self, home: &Path, selection: &Selection) -> Result<Option<Box<Bundle>>> {
         let Some(base) = &self.url else {
             return Ok(None);
         };
         ensure!(self.insecure, "A custom recipe URL requires --insecure");
-        let url = endpoint(base, name)?;
+        let url = endpoint(base)?;
         eprintln!(
             "Warning: you are trusting a custom recipe source at {url}. It can change which weights and runtimes Cook uses."
         );
@@ -81,7 +101,8 @@ impl Registry {
             .redirect(Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?
-            .get(url)
+            .post(url)
+            .json(&request(selection, hardware::profile(home).await))
             .send()
             .await
             .context("Cannot fetch custom recipe")?;
@@ -144,6 +165,17 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn sends_model_before_alias_expansion_and_preserves_explicit_recipe_and_pin() {
+        let automatic = request(&"qwen4".parse().unwrap(), json!({}));
+        assert_eq!(automatic["model"], "qwen4");
+        assert!(automatic.get("recipe").is_none() && automatic.get("version").is_none());
+        let exact = request(&"qwen4-mlx@sha256:abcdef012345".parse().unwrap(), json!({}));
+        assert_eq!(exact["model"], "qwen4");
+        assert_eq!(exact["recipe"], "qwen4-mlx");
+        assert_eq!(exact["version"], "abcdef012345");
+    }
+
+    #[test]
     fn override_requires_explicit_acknowledgement_on_each_command() {
         for verb in ["pull", "up"] {
             let url = "http://127.0.0.1:8000";
@@ -159,11 +191,10 @@ mod tests {
 
     #[test]
     fn bases_preserve_prefixes_and_reject_credentials_or_ambiguous_destinations() {
-        let name = "qwen4".parse().unwrap();
         for base in ["https://example.org/review", "https://example.org/review/"] {
             assert_eq!(
-                endpoint(base, &name).unwrap().as_str(),
-                "https://example.org/review/recipes/qwen4-splash.json"
+                endpoint(base).unwrap().as_str(),
+                "https://example.org/review/api/v1/resolve"
             );
         }
         for base in [
@@ -173,7 +204,7 @@ mod tests {
             "https://example.org/?token=x",
             "http://localhost/#fragment",
         ] {
-            assert!(endpoint(base, &name).is_err(), "{base}");
+            assert!(endpoint(base).is_err(), "{base}");
         }
     }
 }

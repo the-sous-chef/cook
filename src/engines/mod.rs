@@ -17,16 +17,17 @@ use crate::{
     runtime,
 };
 
+pub(crate) const SUPPORTED: &[&str] = &[
+    vllm_metal::NAME,
+    splash::NAME,
+    llama_cpp::NAME,
+    basalt::NAME,
+    mlx_vlm::NAME,
+    litert_lm::NAME,
+];
+
 pub(crate) fn reserved_name(name: &str) -> bool {
-    matches!(
-        name,
-        vllm_metal::NAME
-            | splash::NAME
-            | llama_cpp::NAME
-            | basalt::NAME
-            | mlx_vlm::NAME
-            | litert_lm::NAME
-    )
+    SUPPORTED.contains(&name)
 }
 
 // Select the reviewed file before opening a local override. Only these

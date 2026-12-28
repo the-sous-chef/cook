@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
 fn bundle(child: &str, engine: &str) -> Value {
     let model_hash = Sha256::digest(child);
@@ -40,9 +40,41 @@ async fn request(fixture: &Fixture, verb: &str, name: &str, status: u16, body: &
                 break;
             }
         }
-        assert!(headers.starts_with("GET /preview/recipes/lfm3.json HTTP/1.1\r\n"));
+        assert!(headers.starts_with("POST /preview/api/v1/resolve HTTP/1.1\r\n"));
         assert!(!headers.to_lowercase().contains("authorization:"));
         assert!(!headers.contains("private-test-token"));
+        let size: usize = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")?
+                    .parse()
+                    .ok()
+            })
+            .unwrap();
+        let mut bytes = vec![0; size];
+        reader.read_exact(&mut bytes).await.unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            !text.contains("private-test-token")
+                && !text.contains(fixture.home.path().to_str().unwrap())
+        );
+        let request: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(request["model"], "lfm3");
+        assert_eq!(request["client"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            request["version"].as_str(),
+            name.split_once('@')
+                .map(|(_, v)| v.trim_start_matches("sha256:"))
+        );
+        let hardware = &request["hardware"];
+        assert_eq!(hardware["os"], std::env::consts::OS);
+        assert_eq!(hardware["arch"], std::env::consts::ARCH);
+        assert!(hardware["free_model_bytes"].is_u64());
+        assert!(hardware["ram_bytes"].is_u64());
+        if hardware["unified_memory"] == true {
+            assert!(hardware["gpus"][0].get("vram_bytes").is_none());
+        }
         let response = format!(
             "HTTP/1.1 {status} test\r\nLocation: {base}/other\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()

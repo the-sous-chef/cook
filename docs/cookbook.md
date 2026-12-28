@@ -120,8 +120,8 @@ Use the name alone for the API and `cook down`.
 ## Custom recipe sources
 
 By default Cook uses bundled recipes and local overrides. For a preview
-of a site such as cookup.sh, point a single command at a static recipe
-directory. Give the base URL above `recipes/`, including any path prefix.
+of a registry such as cookup.sh, point a single command at its base URL,
+including any path prefix.
 
 ```sh
 cook pull qwen3 --url http://127.0.0.1:8000 --insecure
@@ -134,12 +134,17 @@ and runtime settings. Anyone who can replace an HTTP response can change
 the recipe and its hashes together. Prefer HTTPS and check a full version
 pin obtained independently. HTTPS certificate verification stays enabled.
 
-Cook requests `<base>/recipes/<recipe-id>.json` once. The `qwen4` shortcut
-requests `qwen4-splash.json`. The URL must use HTTP or HTTPS and omit
-credentials, query parameters and fragments. Cook refuses redirects and
-responses larger than 16 KiB. A failed request stops the command.
+Cook posts to `<base>/api/v1/resolve`. Both commands send the model ID
+before alias expansion, any explicit recipe and version, Cook version and
+supported engines. The request includes OS, processor, GPU and driver
+details, RAM, dedicated VRAM and available model storage in bytes.
+Apple unified memory counts once. Missing measurements remain unknown.
+The request excludes paths, device identifiers and model-host credentials.
 
-The static JSON object contains the model group in `model`, the filename
+The URL must use HTTP or HTTPS and omit credentials, query parameters
+and fragments. Cook refuses redirects and responses larger than 16 KiB.
+
+The JSON response contains the model group in `model`, the filename
 stem in `recipe`, the 40-digit Git commit in `catalog_revision` and the
 combined `version`. Both `cookbook.model` and `cookbook.engine` contain
 the exact `toml` string and its lowercase `sha256` hex digest. Cook and

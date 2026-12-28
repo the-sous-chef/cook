@@ -157,6 +157,10 @@ impl FromStr for Selection {
 }
 
 impl Selection {
+    pub fn pin(&self) -> Option<&str> {
+        self.pin.as_deref()
+    }
+
     pub fn name(&self) -> &ModelName {
         &self.name
     }

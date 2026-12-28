@@ -298,7 +298,7 @@ async fn run() -> Result<()> {
                 .record(&config.home);
         }),
         Action::Pull { model, registry } => {
-            let bundle = registry.fetch(model.name()).await?;
+            let bundle = registry.fetch(&config.home, &model).await?;
             let (recipe, pin) = model.load(&config.home, bundle.as_deref())?;
             // Dropping this request closes only our connection and clears
             // terminal progress. The controller owns the shared download.
@@ -320,7 +320,7 @@ async fn run() -> Result<()> {
             ttl,
         } => {
             let prompt = prompt.map(inference::read_prompt).transpose()?;
-            let bundle = registry.fetch(model.name()).await?;
+            let bundle = registry.fetch(&config.home, &model).await?;
             let (recipe, pin) = model.load(&config.home, bundle.as_deref())?;
             let model = recipe.name.clone();
             recipe.check_platform()?;
