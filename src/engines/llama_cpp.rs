@@ -29,6 +29,19 @@ pub(super) fn definition(file: &str) -> Option<&'static str> {
 
 const EXECUTABLE: &str = "llama-server";
 
+// Linux reports the whole host to llama.cpp in many containers. Rust also
+// accounts for CPU affinity and the process's cgroup v1/v2 CPU quota.
+fn linux_thread_limit() -> Option<usize> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let available = std::thread::available_parallelism().ok()?.get();
+    // SAFETY: sysconf takes a constant selector and has no pointer arguments.
+    let online = usize::try_from(unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }).ok()?;
+    // Keep llama.cpp's own physical-core selection on an unrestricted host.
+    (available < online).then_some(available)
+}
+
 impl Backend {
     fn gpu(self) -> Option<&'static str> {
         match self {
@@ -229,6 +242,10 @@ impl Engine for LlamaCpp {
                 command.args(["--device", device]);
             } else {
                 command.args(["--device", "none", "--gpu-layers", "0"]);
+            }
+            if let Some(limit) = linux_thread_limit() {
+                let threads = limit.to_string();
+                command.args(["--threads", &threads, "--threads-batch", &threads]);
             }
         }
         Ok(command)
@@ -460,6 +477,15 @@ esac
                 args.windows(2).any(|a| a == ["--gpu-layers", "0"]),
                 backend == "cpu"
             );
+            let limit = linux_thread_limit().map(|n| n.to_string());
+            for flag in ["--threads", "--threads-batch"] {
+                assert_eq!(
+                    args.windows(2)
+                        .find(|pair| pair[0] == flag)
+                        .map(|pair| pair[1]),
+                    limit.as_deref()
+                );
+            }
             let original = definition(&parent).unwrap();
             for host in ["github.com", "deb.debian.org"] {
                 security::write(

@@ -184,6 +184,12 @@ appear in the list. Cook rejects known software Vulkan renderers. If the
 device is unavailable, check the driver and container GPU access or select
 the CPU recipe explicitly. `cook pull` skips device checks.
 
+When a Linux CPU quota or affinity mask limits the CPUs available to Cook,
+Cook sets the llama.cpp thread counts for both generation and prompt processing.
+It rounds fractional quotas down to whole CPUs, with a minimum of one thread.
+For example, a container limited to 2.5 CPUs uses two threads for each phase.
+Unrestricted hosts keep llama.cpp's default thread selection.
+
 On Apple Silicon, try `cook up qwen3 "Say hello" --thinking false`.
 To use another model, save a recipe such as this one in
 `COOK_HOME/cookbooks/models/small/small.toml` and change `id`, `revision`, and
