@@ -190,7 +190,9 @@ async fn macos_lfm3() -> Result<()> {
 
     // Removal must work even with a damaged manifest.
     fs::write(manifest, "bad manifest")?;
-    let failed = pull.command(&["up", "lfm3", "Say hello"]).output()?;
+    let failed = tokio::process::Command::from(pull.command(&["up", "lfm3", "Say hello"]))
+        .output()
+        .await?;
     assert!(!failed.status.success() && failed.stdout.is_empty());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("Invalid cached model manifest"));
     pull.check(&["stop"]).await?;

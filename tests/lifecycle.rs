@@ -16,7 +16,11 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+#[path = "support/catalog.rs"]
+mod catalog;
+
 struct Fixture {
+    registry: String,
     home: TempDir,
     port: u16,
     controller: Child,
@@ -152,6 +156,7 @@ impl Fixture {
         .await
         .expect("Controller startup timed out");
         Self {
+            registry: catalog::start(home.path()).unwrap(),
             home,
             port,
             controller,
@@ -159,6 +164,12 @@ impl Fixture {
     }
 
     fn command(&self, verb: &str) -> Command {
+        // File loads exercise the draft itself, including local file safety checks.
+        if matches!(verb, "up" | "load" | "serve" | "run") {
+            let mut command = self.client(verb);
+            command.arg(self.home.path().join("cookbooks/models/lfm3/lfm3.toml"));
+            return command;
+        }
         let mut command = self.server_command(verb);
         command.arg("lfm3");
         command
@@ -166,11 +177,21 @@ impl Fixture {
 
     fn server_command(&self, verb: &str) -> Command {
         let mut command = self.client(verb);
-        // Lifecycle tests exercise the recipes in the fixture's Cook home.
-        if matches!(verb, "pull" | "up" | "load" | "serve" | "run") {
-            command.arg("--local");
+        if matches!(verb, "pull" | "up") {
+            command.args(["--url", &self.registry, "--insecure"]);
         }
         command
+    }
+
+    fn pull_notice(&self, output: &Output) -> String {
+        let warning = format!(
+            "Warning: you are trusting a custom recipe source at {}/api/v1/resolve. It can change which weights and runtimes Cook uses.\n",
+            self.registry
+        );
+        String::from_utf8_lossy(&output.stderr)
+            .strip_prefix(&warning)
+            .expect("expected registry warning")
+            .to_owned()
     }
 
     fn client(&self, verb: &str) -> Command {
@@ -732,7 +753,7 @@ async fn selected_recipe_controls_the_engine_request_logs_and_catalog() {
         "{}",
         String::from_utf8_lossy(&pulled.stderr)
     );
-    assert!(pulled.stdout.is_empty() && pulled.stderr.is_empty());
+    assert!(pulled.stdout.is_empty() && fixture.pull_notice(&pulled).is_empty());
     assert!(home.join("small.log").exists());
     assert!(!home.join("lfm3.log").exists());
     assert!(!home.join("runtimes").exists());
@@ -1170,7 +1191,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
         "{}",
         String::from_utf8_lossy(&pulled.stderr)
     );
-    assert!(pulled.stdout.is_empty() && pulled.stderr.is_empty());
+    assert!(pulled.stdout.is_empty() && fixture.pull_notice(&pulled).is_empty());
     assert!(!fixture.home.path().join("runtimes").exists());
     assert!(!fixture.home.path().join("syncs").exists());
     assert!(!fixture.home.path().join("launches").exists());
@@ -1399,6 +1420,7 @@ async fn server_start_pull_load_and_shutdown_have_separate_lifecycles() {
     expected[0]["loaded"] = false.into();
     expected[0]["status"] = "stopped".into();
     expected[0]["ready_at"] = serde_json::Value::Null;
+    expected[0]["running_version"] = serde_json::Value::Null;
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&json.stdout).unwrap(),
         expected
@@ -1415,10 +1437,12 @@ async fn routine_changes_are_silent_and_notices_use_stderr() {
             "{out:?}"
         );
     };
-    quiet(fixture.run("pull").await);
+    let first = fixture.run("pull").await;
+    assert!(first.status.success() && first.stdout.is_empty());
+    assert!(fixture.pull_notice(&first).is_empty());
     let cached = fixture.run("pull").await;
     assert!(cached.status.success() && cached.stdout.is_empty());
-    assert_eq!(cached.stderr, b"lfm3 is already downloaded\n");
+    assert_eq!(fixture.pull_notice(&cached), "lfm3 is already downloaded\n");
     let ready = fixture.run("up").await;
     assert!(ready.stderr.is_empty());
     assert_eq!(
@@ -1478,7 +1502,12 @@ async fn model_name_suggestions_never_execute_the_suggested_command() {
             .unwrap();
         assert_eq!(out.status.code(), Some(1));
         assert!(out.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("Did you mean \"lfm3\"?"));
+        let error = String::from_utf8_lossy(&out.stderr);
+        if matches!(action, "pull" | "up") {
+            assert!(error.contains("Unknown model"), "{error}");
+        } else {
+            assert!(error.contains("Did you mean \"lfm3\"?"), "{error}");
+        }
     }
     assert!(alive(pid(&fixture.home.path().join("engine.pid"))));
     assert!(
@@ -1895,6 +1924,7 @@ async fn remove_stops_only_the_named_model_and_keeps_shared_files_until_last_use
     }
     assert!(!home.join("shared.log").exists());
     assert!(snapshot.join("model.safetensors").exists());
+    assert!(runtime.is_dir());
     let base = format!("http://127.0.0.1:{}", fixture.port);
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     assert_eq!(
@@ -1934,7 +1964,7 @@ async fn remove_stops_only_the_named_model_and_keeps_shared_files_until_last_use
     );
     assert!(!snapshot.exists());
     assert!(!home.join("models/LiquidAI").exists());
-    assert!(recipe.is_file() && runtime.is_dir());
+    assert!(recipe.is_file() && !runtime.exists());
     assert!(home.join("models/test/another-checkpoint").is_dir());
     assert_eq!(fs::read_to_string(home.join("models.json")).unwrap(), "[]");
     let absent = fixture.remove("lfm3").await;
@@ -2082,7 +2112,7 @@ async fn last_disconnected_puller_cancels_even_without_progress_updates() {
         .unwrap()
         .unwrap();
     assert_eq!(out.status.code(), Some(130));
-    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    assert!(out.stdout.is_empty() && fixture.pull_notice(&out).is_empty());
 
     // The second client still owns the download. A different model must wait.
     let busy = fixture
@@ -2157,6 +2187,39 @@ async fn remove_cancels_a_pending_pull_and_preserves_the_other_models_snapshot()
     assert!(fixture.remove("lfm3").await.status.success());
     assert!(!snapshot.exists());
     fixture.finish().await;
+}
+
+#[tokio::test]
+async fn offline_removal_checks_the_saved_runtime_key_for_each_model() {
+    let mut fixture = Fixture::new().await;
+    assert!(fixture.up("lfm3").await.status.success());
+    let runtime = fixture.runtime();
+    fixture.alias("shared");
+    assert!(
+        fixture
+            .server_command("pull")
+            .arg("shared")
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        fixture
+            .server_command("stop")
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(fixture.controller.wait().await.unwrap().success());
+    assert!(fixture.remove("lfm3").await.status.success());
+    assert!(runtime.is_dir());
+    assert!(fixture.remove("shared").await.status.success());
+    assert!(!runtime.exists());
+    assert!(!fixture.home.path().join("control.sock").exists());
 }
 
 #[tokio::test]
@@ -2342,6 +2405,7 @@ async fn each_download_uses_the_calling_shells_current_hugging_face_login() {
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
         .unwrap();
+    let registry = catalog::start(home.path()).unwrap();
     let token = home.path().join("active-token");
     let listener = tokio::net::UnixListener::bind(home.path().join("control.sock")).unwrap();
     // One controller stays up while multiple shells log in, switch, and log out.
@@ -2371,7 +2435,7 @@ async fn each_download_uses_the_calling_shells_current_hugging_face_login() {
             client.arg("lfm3");
         }
         if matches!(verb, "pull" | "up") {
-            client.arg("--local");
+            client.args(["--url", &registry, "--insecure"]);
         }
         if let Some(value) = explicit {
             client.env("HF_TOKEN", value);
@@ -2465,38 +2529,29 @@ async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_
                 .unwrap();
         }
     });
-    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = http.local_addr().unwrap().port();
-    let api = tokio::spawn(async move {
-        axum::serve(
-            http,
-            axum::Router::new().route(
-                "/v1/chat/completions",
-                axum::routing::post(|| async {
-                    axum::Json(serde_json::json!({"choices":[{"message":{"content":"hello"}}]}))
-                }),
-            ),
-        )
-        .await
-        .unwrap();
-    });
+    // Versioned requests must never be retried as an unversioned legacy load.
+    let registry = catalog::start(home.path()).unwrap();
     for args in [
         vec!["start"],
-        vec!["pull", "lfm3", "--local"],
-        vec!["load", "lfm3", "--local"],
-        vec!["serve", "lfm3", "--local"],
-        vec!["up", "lfm3", "hi", "--local"],
+        vec!["pull", "lfm3"],
+        vec!["load", "lfm3"],
+        vec!["serve", "lfm3"],
+        vec!["up", "lfm3", "hi"],
         vec!["down", "lfm3"],
         vec!["down", "small"],
         vec!["start", "--ttl", "1m"],
-        vec!["load", "lfm3", "--ttl", "1m", "--local"],
+        vec!["load", "lfm3", "--ttl", "1m"],
     ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cook"));
+        command.args(&args);
+        let named = matches!(args[0], "pull" | "load" | "serve" | "up");
+        if named {
+            command.args(["--url", &registry, "--insecure"]);
+        }
         let output = timeout(
             Duration::from_secs(10),
-            Command::new(env!("CARGO_BIN_EXE_cook"))
-                .args(&args)
+            command
                 .env("COOK_HOME", home.path())
-                .env("COOK_PORT", port.to_string())
                 .kill_on_drop(true)
                 .output(),
         )
@@ -2511,15 +2566,14 @@ async fn clients_reuse_the_legacy_control_protocol_and_explain_when_ttl_needs_a_
             assert!(!output.status.success());
             assert!(error.contains("does not support --ttl"), "{error}");
             assert!(error.contains("cook stop"), "{error}");
+        } else if named {
+            assert!(!output.status.success());
+            assert!(error.contains("invalid control request"), "{error}");
         } else {
             assert!(output.status.success(), "{args:?}: {error}");
-            if args[0] == "up" {
-                assert_eq!(output.stdout, b"hello\n");
-            }
         }
     }
     legacy.abort();
-    api.abort();
 }
 
 #[tokio::test]
@@ -3146,7 +3200,8 @@ async fn cookbook_path_errors_stay_local_and_pull_requires_a_name() {
         (vec!["up", "bad.toml"], "invalid cookbook"),
         (vec!["up", "./escape.toml"], "unsupported engine definition"),
         (vec!["pull", "bad.toml"], "cook up <path>"),
-        (vec!["pull", "--local", "./missing"], "cook up <path>"),
+        (vec!["up", "--local", "./missing"], "unexpected argument"),
+        (vec!["pull", "--local", "lfm3"], "unexpected argument"),
         (
             vec![
                 "up",
@@ -3210,11 +3265,15 @@ async fn recipe_pins_check_local_definitions_and_active_workers_without_replacin
     let stale = fixture.up(&format!("lfm3@{short}")).await;
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("version mismatch"));
-    for verb in ["up", "pull"] {
-        let conflict = fixture.run(verb).await;
-        assert!(!conflict.status.success());
-        assert!(String::from_utf8_lossy(&conflict.stderr).contains("cook down lfm3"));
-    }
+    // A changed local file still requires an explicit stop. A named load
+    // keeps the installed version and only recommends a pull.
+    let conflict = fixture.run("up").await;
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("cook down lfm3"));
+    let same = fixture.up("lfm3").await;
+    assert!(same.status.success(), "{same:?}");
+    let notice = String::from_utf8_lossy(&same.stderr);
+    assert!(notice.contains("new cookbook version") && notice.contains("cook pull lfm3"));
     assert_eq!(fixture.catalog().await[0]["recipe_version"], version);
     assert!(fixture.run("down").await.status.success());
     let stale = fixture
@@ -3585,7 +3644,10 @@ async fn qwen_pull_tracks_both_snapshots_without_installing_splash() {
             .await
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(output.stderr == b"qwen4 is already downloaded\n", cached);
+        assert_eq!(
+            fixture.pull_notice(&output) == "qwen4 is already downloaded\n",
+            cached
+        );
         assert!(target.join("complete.json").exists() && draft.join("complete.json").exists());
         assert!(!home.join("runtimes").exists());
     }
@@ -3605,6 +3667,23 @@ async fn qwen_pull_tracks_both_snapshots_without_installing_splash() {
     assert_eq!(qwen["draft"]["id"], recipe["draft"]["id"].as_str().unwrap());
     let lfm = models.iter().find(|m| m["name"] == "lfm3").unwrap();
     assert_eq!(lfm["loaded"], true);
+    // Switching to MLX-VLM reuses the main snapshot and drops the Splash draft.
+    let group = home.join("cookbooks/models/qwen4");
+    fs::create_dir_all(&group).unwrap();
+    fs::write(
+        group.join("qwen4-splash.toml"),
+        include_str!("../cookbooks/models/qwen4/qwen4-mlx.toml"),
+    )
+    .unwrap();
+    let update = fixture
+        .server_command("pull")
+        .arg("qwen4")
+        .output()
+        .await
+        .unwrap();
+    assert!(update.status.success(), "{update:?}");
+    assert!(target.join("complete.json").exists());
+    assert!(!draft.exists());
     assert!(fixture.remove("qwen4").await.status.success());
     assert!(!target.exists() && !draft.exists());
     assert!(home.join("e0.sock").exists());

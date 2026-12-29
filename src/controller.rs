@@ -47,7 +47,7 @@ struct Instance {
     model: ModelName,
     version: String,
     started: Instant,
-    sources: Vec<Source>,
+    sources: Arc<[Source]>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
     phase: watch::Receiver<Phase>,
@@ -240,6 +240,7 @@ async fn handle(
                 action,
                 recipe_version: None,
                 bundle: None,
+                update: None,
                 progress: false,
                 hf_token: None,
             })
@@ -273,7 +274,7 @@ async fn handle(
             if jobs.stop(Some(&model)).await {
                 Ok(String::new())
             } else if let Some(hint) = model.suggestion(jobs.active().map(|job| job.model.as_str()))
-                && state.history.openai_model(model.as_str()).is_none()
+                && !state.history.contains(&model)
             {
                 Err(anyhow::anyhow!("model \"{model}\" is not running. {hint}"))
             } else {
@@ -285,6 +286,7 @@ async fn handle(
             action,
             recipe_version,
             bundle,
+            update,
             progress,
             hf_token,
         }) => {
@@ -296,26 +298,47 @@ async fn handle(
                         "A local cookbook requires a versioned load request"
                     );
                 }
-                let recipe = match bundle {
+                let registry = matches!(bundle, Some(RecipeInput::Registry(_)));
+                anyhow::ensure!(
+                    update.is_none() || (!run && registry && recipe_version.is_some()),
+                    "Only a versioned registry pull can update an installation"
+                );
+                let recipe = match &bundle {
                     Some(input) => input.resolve(&model)?,
                     None => Recipe::load(&config.home, &model)?,
                 };
-                if let Some(expected) = recipe_version {
+                if let Some(expected) = &recipe_version {
                     anyhow::ensure!(
-                        recipe.version == expected,
+                        &recipe.version == expected,
                         "Recipe version mismatch for {model}. Requested {expected}, controller found {}",
                         recipe.version
                     );
                 }
-                work(
-                    config,
+                let message = work(
+                    config.clone(),
                     &state,
                     recipe,
                     run,
+                    registry,
                     hf_token,
                     progress.then_some(&mut write),
                 )
-                .await
+                .await?;
+                if let (Some(source), Some(RecipeInput::Registry(pair))) = (update, bundle) {
+                    // Serialize the switch against removal and new workers.
+                    let jobs = state.jobs.lock().await;
+                    let current = pair.resolve(&model)?;
+                    anyhow::ensure!(
+                        state.history.installed(&current),
+                        "The installed recipe changed during the pull. Retry 'cook pull {model}'"
+                    );
+                    let previous = pair.install_update(&config.home, source, &model)?;
+                    drop(jobs);
+                    if let Some(previous) = previous {
+                        state.history.retire(&previous);
+                    }
+                }
+                Ok(message)
             };
             // Each socket carries one request. Watch for EOF independently of
             // progress writes, including quiet pulls and stalled downloads.
@@ -354,6 +377,7 @@ async fn work(
     state: &State,
     recipe: Recipe,
     run: bool,
+    registry: bool,
     hf_token: Option<String>,
     mut display: Option<&mut tokio::net::unix::OwnedWriteHalf>,
 ) -> Result<String> {
@@ -382,11 +406,37 @@ async fn work(
                 reusable = None;
             }
         }
-        // Pull and load share a single catalog entry per name. Never relabel
-        // an active worker or attach to a load using a different recipe.
+        // A pull can update the installed recipe alongside a ready worker.
+        // Switch only on a later load of that installation, never during a stream.
+        let serving = run
+            && reusable.is_some_and(|i| {
+                let worker = &jobs.instances[i];
+                worker.version == recipe.version
+                    && matches!(*worker.phase.borrow(), Phase::Ready { .. })
+            });
+        if run
+            && registry
+            && let Some(index) = reusable
+            && jobs.instances[index].version != recipe.version
+            && state.history.installed(&recipe)
+            && matches!(*jobs.instances[index].phase.borrow(), Phase::Ready { .. })
+        {
+            anyhow::ensure!(
+                state.servers.evict_idle(Some(&model)).await.is_some(),
+                "{model} is busy. Retry after the current request finishes to use the pulled update"
+            );
+            let _ = (&mut jobs.instances[index].task).await;
+            jobs.instances.remove(index);
+            reusable = None;
+        }
         anyhow::ensure!(
-            jobs.active()
-                .all(|job| job.model != model || job.version == recipe.version),
+            jobs.active().all(|job| job.model != model
+                || job.version == recipe.version
+                || (serving && job.slot.is_none())
+                || (!run
+                    && registry
+                    && job.slot.is_some()
+                    && matches!(*job.phase.borrow(), Phase::Ready { .. }))),
             "A different recipe version of {model} is active. Run 'cook down {model}' first"
         );
         if let Some(index) = reusable {
@@ -403,7 +453,7 @@ async fn work(
             }
             (job.phase.clone(), job.started, ready, puller)
         } else {
-            let sources = std::iter::once(&recipe.model.source)
+            let sources: Arc<[Source]> = std::iter::once(&recipe.model.source)
                 .chain(&recipe.draft)
                 .cloned()
                 .collect();
@@ -419,9 +469,11 @@ async fn work(
             let servers = state.servers.clone();
             let slot = run.then(|| jobs.next_slot());
             let history = state.history.clone();
+            let usage = history.track(sources.clone(), recipe.engine.project().cache_key());
             let started = Instant::now();
             let version = recipe.version.clone();
             let task = tokio::spawn(async move {
+                let _usage = usage;
                 let job = model::Job {
                     config: &worker_config,
                     recipe: &recipe,
@@ -573,11 +625,13 @@ async fn remove(state: &State, model: &ModelName) -> Result<String> {
     let pending = jobs
         .active()
         .find(|job| &job.model == model)
-        .map(|job| job.sources.clone());
+        .map(|job| job.sources.to_vec());
     jobs.stop(Some(model)).await;
-    state
-        .history
-        .remove(model, pending, jobs.active().flat_map(|job| &job.sources))
+    state.history.remove(
+        model,
+        pending,
+        jobs.active().flat_map(|job| job.sources.iter()),
+    )
 }
 
 impl Jobs {

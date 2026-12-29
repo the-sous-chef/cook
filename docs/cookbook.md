@@ -94,7 +94,7 @@ independently of the selected release versions.
 ## Recipe versions
 
 Cook computes the version from the model TOML and the engine TOML named in
-`extends`. Local overrides count. A change to a shared engine updates every
+`extends`. This includes edits to local files. A change to a shared engine updates every
 recipe that uses it. Restoring both files byte for byte restores the version.
 
 1. Hash the exact bytes of each file with SHA-256, including comments and line endings.
@@ -113,10 +113,54 @@ lowercase hex digits or the full `recipe_version` from `cook models --json`.
 Use the full value for reproducible scripts.
 
 The registry can return an earlier published version. Cook checks the
-selected local or remote recipe and stops before downloading weights
-if the version differs from the pin. If the active
-model uses a different version, run `cook down <name>` before switching.
+returned recipe and stops before downloading weights if the version differs
+from the pin. To load a different pin directly, stop the active model with
+`cook down <name>` first.
 Use the name alone for the API and `cook down`.
+
+## Cookbook updates
+
+The first `cook run qwen4` or `cook up qwen4` installs the registry's
+recommended recipe for this machine. Each subsequent run checks the
+recommendation against the installed recipe ID and full version for this
+name and registry. A new Git commit alone does not trigger an update.
+When either the recipe or its contents change, Cook keeps the installed
+pair and writes a notice to stderr. For example, if the preferred engine
+changes, you might see the following while the prompt runs as usual.
+
+```text
+The default engine for qwen4 changed from splash to mlx-vlm. Run 'cook pull qwen4' to get the latest changes.
+```
+
+`cook pull qwen4` takes the current compatible default. It downloads any
+missing model or draft files and reuses verified files already on disk.
+A failed pull leaves the previous selection in place. A successful pull
+can change the recipe even when the weights stay the same. The next load
+prepares the runtime. Use `cook pull qwen4-mlx` to update just that variant.
+An explicit `@version` always requests the pin and leaves the unpinned
+selection alone.
+
+After saving the new selection, Cook checks the previous weights, draft
+and engine runtime separately. It keeps anything another installed model
+or registry selection uses. For example, switching Qwen4 from Splash to
+MLX-VLM keeps the shared 4-bit weights and can remove the DFlash2 draft
+and Splash runtime. If a job still needs those files, Cook checks again
+when the job exits.
+
+Cook compares exact runtime cache keys, so two models can share one
+environment and two versions of the same engine can have separate ones.
+Cook only removes directories under `COOK_HOME/runtimes` marked during
+successful runtime preparation. It skips unmarked directories and unsafe
+paths and logs cleanup failures. Shared package caches stay in place.
+
+This cleanup applies to unpinned updates. A failed pull, a version pin or
+a local cookbook run leaves the previous selection's files alone. Cook
+retains earlier cookbook versions. Rolling back to a pin may require
+downloading its weights or preparing its runtime again.
+
+Pulling while a model is serving leaves its requests connected. When
+`cook models` shows `update pending`, the next `cook run` or `cook up`
+replaces the idle worker. If the worker is busy, retry after it finishes.
 
 ## Run a local cookbook
 
@@ -131,29 +175,25 @@ cook down my-qwen
 
 Cook reads the file on each run, skips the registry and prepares missing
 weights and dependencies. You can omit the prompt to serve the model.
-Use the [filename stem](#local-overrides) for API requests, logs and
+Use the [filename stem](#local-cookbook-layout) for API requests, logs and
 `cook down`. After editing a loaded recipe, stop the model and run the
 same `cook up` command again.
 
 Use an absolute path, a relative path such as `./draft.toml`, or just
 `draft.toml` in the current directory. A bare name like `qwen3` still
-uses normal recipe lookup. `cook pull` accepts names only. You don't need
-`--local` for a file, and you can't combine a file with `--url`.
+queries the registry. `cook pull` accepts names only. You can't combine
+a file path with `--url`.
 
 For a file under `models/<group>/`, Cook looks for its `extends` file in
 the adjacent `engines/` directory alongside `models/`. Otherwise it uses
 the bundled engine definition. The usual engine checks apply. Running a
-file leaves the registry cache and named local overrides unchanged.
+file leaves the registry cache unchanged.
 
 ## Custom recipe sources
 
 For model names, `cook pull` and `cook up` query
 `https://cookup.sh/api/v1/resolve` on each invocation, including named
 variants, version pins and cached models.
-Use `--local` to skip the registry for one
-command. For example, `cook pull qwen4 --local` uses the bundled Splash
-recipe unless you have an override. This flag only controls recipe lookup.
-Missing weights and runtimes still download.
 
 To use a development registry, provide its base URL including any path prefix.
 
@@ -196,11 +236,13 @@ restrictions. The reported commit is metadata supplied by the source.
 The custom source receives only the recipe request. Cook still gets
 weights and runtimes from their respective hosts. Hugging Face tokens
 stay out of the recipe request. Cook keeps the downloaded weights and
-records the version in `cook models --json`. The URL and TOMLs do not
-replace local overrides. Repeat both flags for each custom pull or load.
+records the version in `cook models --json`. Repeat both flags for each
+custom pull or load.
 
-Cook saves each verified pair by full version under `recipes/` in the Cook
-home, separated by registry endpoint and model. If the server is unreachable
+After a successful pull or load, Cook saves the verified pair by full version
+under `recipes/` in the Cook home, separated by registry endpoint and model.
+For an installed unpinned model, Cook allows one second for the registry
+to answer the update check. If the server is unreachable
 or returns 503, Cook checks the last unpinned selection for that name or the
 unique local match for the requested pin. It rechecks the bytes, approved
 sources, pin and machine before use. An explicit rejection, redirect or
@@ -229,39 +271,18 @@ Cook. Recipe authors must choose a compatible, supported combination. If a
 release changes the known CLI or plugin interfaces, the handler may need an
 update; incompatible installations fail rather than falling back silently.
 
-## Local overrides
+## Local cookbook layout
 
-Use `--local` with a model name to apply local overrides. Cook uses
-the same layout under `COOK_HOME`, which defaults to
-`~/Library/Application Support/Cook`.
+A standalone file such as `~/lfm3-small.toml` can live anywhere. Run
+`cook up ~/lfm3-small.toml` and use `lfm3-small` as the model name.
+A second file with a different name gets a separate catalog entry even
+when the recipes share weights and a runtime.
 
-- `cookbooks/models/<model>/<recipe>.toml` supplies a complete model recipe.
-- `cookbooks/engines/vllm-metal.toml` supplies shared engine defaults.
-
-Cook looks up each file independently. If a file is missing from its new
-directory, Cook checks the old `COOK_HOME/cookbook/` directory, then uses
-the bundled file if available. Cook bundles `lfm3`, `qwen3`, `qwen4-splash`,
-`qwen4-mlx`, `qwen4-litert-q2`, `qwen4-litert-q3` and `qwen4-basalt`.
-A local `qwen4/qwen4.toml` takes precedence
-for the short name. Otherwise both `qwen4` and `qwen4-splash` pick up a
-local `qwen4/qwen4-splash.toml` override.
-
-To create your first local override, run these commands from the repository root.
-
-```sh
-models="${COOK_HOME:-$HOME/Library/Application Support/Cook}/cookbooks/models"
-mkdir -p "$models/lfm3"
-cp -n cookbooks/models/lfm3/lfm3.toml "$models/lfm3/"
-```
-
-Edit the runtime versions or server settings in the local file.
-Then restart the model with `cook up lfm3 --local`.
-
-To keep a second configuration, save a complete LFM3 recipe as `lfm3-small.toml`
-in the same directory. Run `cook up lfm3-small --local` to load it alongside `lfm3`
-if memory allows. Use `lfm3-small` as the API model name and look for
-`lfm3-small.log` in the Cook home. The catalog keeps a separate entry for each
-name, even when two recipes share the same weights and runtime.
+To test changes to a shared engine definition, keep the catalog layout
+and pass the model file directly. From the Cook checkout, for example,
+`cook up ./cookbooks/models/lfm3/lfm3.toml` reads the matching
+`cookbooks/engines/vllm-metal.toml`. A named `cook up lfm3` still uses
+the registry regardless of the current directory or files under `COOK_HOME`.
 
 Names start with a lowercase ASCII letter or digit and can contain up to 128
 lowercase letters, digits, periods, hyphens, and underscores. Cook reserves
@@ -510,8 +531,8 @@ Cook deletes the model's catalog entry, `<model>.log`, `logs/<model>.jsonl`
 and all backups of both logs.
 When no other Cook model or active job uses the snapshot, Cook deletes it,
 including the weights, tokenizer, download files and private Hugging Face
-directory. For Qwen4 the same rule applies to the draft. Recipes, runtimes
-and other apps' caches stay in place.
+directory. The same rule applies to the draft and the Cook-managed engine
+runtime. Recipes and other apps' caches stay in place.
 Removal normally prints nothing. Cook reports when another model or job
 still needs the files. You can run `cook pull lfm3` or `cook up lfm3` to get
 the model again.
@@ -601,6 +622,8 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `name` | Cook model name, such as `lfm3`. |
 | `recipe_id` | Resolved recipe filename stem, such as `qwen4-splash` for `qwen4`. |
 | `recipe_version` | Full [recipe version](#recipe-versions) recorded for this entry, or null if unknown. |
+| `running_version` | Version serving requests, or null when no worker is ready. It can differ from `recipe_version` after a pull. |
+| `runtime_key` | Cache key for the installed recipe's engine environment, when known. A pull can record this before the first load prepares the runtime. |
 | `custom_source` | True for a [registry recipe](#custom-recipe-sources) or a [cookbook loaded by path](#run-a-local-cookbook). |
 | `created` | When this model was first cached locally, as Unix seconds. |
 | `updated` | When cached artifacts or selected model metadata last changed, as Unix seconds. |

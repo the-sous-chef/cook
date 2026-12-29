@@ -201,15 +201,8 @@ impl Selection {
         &self.name
     }
 
-    pub fn load(
-        &self,
-        home: &Path,
-        bundle: Option<&crate::registry::Bundle>,
-    ) -> Result<(Recipe, Option<String>)> {
-        let recipe = match bundle {
-            Some(bundle) => bundle.resolve(&self.name)?,
-            None => Recipe::load(home, &self.name)?,
-        };
+    pub fn load(&self, bundle: &crate::registry::Bundle) -> Result<Recipe> {
+        let recipe = bundle.resolve(&self.name)?;
         if let Some(pin) = &self.pin {
             ensure!(
                 recipe.version.starts_with(&format!("sha256:{pin}")),
@@ -218,13 +211,7 @@ impl Selection {
                 recipe.version
             );
         }
-        if self.pin.is_some() || bundle.is_some() {
-            // Require the controller to resolve exactly what the client checked.
-            let expected = recipe.version.clone();
-            Ok((recipe, Some(expected)))
-        } else {
-            Ok((recipe, None))
-        }
+        Ok(recipe)
     }
 }
 
@@ -448,7 +435,7 @@ enum Parent<'a> {
 
 /// Exact TOML bytes for the controller. A local file never needs a
 /// registry revision, a persistent override, or access to the CLI's cwd.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum RecipeInput {
     Registry(Box<crate::registry::Bundle>),

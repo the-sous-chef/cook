@@ -56,6 +56,15 @@ impl Release {
         Ok((release.clone().try_into()?, Target::read(&bundled)?))
     }
 
+    pub fn cache_key(&self) -> String {
+        let mut key = format!("archive-{}", &self.sha256[..16]);
+        if let Some(package) = &self.libgomp {
+            key.push('-');
+            key.push_str(&package.sha256[..16]);
+        }
+        key
+    }
+
     pub async fn prepare(
         &self,
         home: &Path,
@@ -65,12 +74,7 @@ impl Release {
     ) -> Result<PathBuf> {
         let runtimes = home.join("runtimes");
         security::private_dir(&runtimes)?;
-        let mut key = format!("archive-{}", &self.sha256[..16]);
-        if let Some(package) = &self.libgomp {
-            key.push('-');
-            key.push_str(&package.sha256[..16]);
-        }
-        let directory = runtimes.join(key);
+        let directory = runtimes.join(self.cache_key());
         if !directory.try_exists()? {
             let staging = tempfile::Builder::new()
                 .prefix(".install-")

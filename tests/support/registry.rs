@@ -1,25 +1,11 @@
 use super::*;
+use axum::{Json, Router, http::StatusCode, routing::post};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
 fn bundle(child: &str, engine: &str) -> Value {
-    let model_hash = Sha256::digest(child);
-    let engine_hash = Sha256::digest(engine);
-    let digest = Sha256::new()
-        .chain_update(model_hash)
-        .chain_update(engine_hash)
-        .finalize();
-    json!({
-        "model": "lfm3",
-        "recipe": "lfm3",
-        "catalog_revision": "a".repeat(40),
-        "version": format!("sha256:{digest:x}"),
-        "cookbook": {
-            "model": {"sha256": format!("{model_hash:x}"), "toml":child},
-            "engine": {"sha256": format!("{engine_hash:x}"), "toml":engine}
-        }
-    })
+    catalog::bundle("lfm3", "lfm3", child, engine)
 }
 
 async fn request(fixture: &Fixture, verb: &str, name: &str, status: u16, body: &str) -> Output {
@@ -102,6 +88,357 @@ const CHILD: &str = include_str!("../../cookbooks/models/lfm3/lfm3.toml");
 const ENGINE: &str = include_str!("../../cookbooks/engines/vllm-metal.toml");
 
 #[tokio::test]
+async fn run_reports_updates_and_pull_switches_on_the_next_idle_load() {
+    let fixture = Fixture::new().await;
+    let run = || {
+        let mut cmd = fixture.client("run");
+        cmd.args(["lfm3", "hi", "--url", &fixture.registry, "--insecure"]);
+        async move { cmd.output().await.unwrap() }
+    };
+    let first = run().await;
+    assert!(first.status.success(), "{first:?}");
+    assert!(!String::from_utf8_lossy(&first.stderr).contains("cook pull"));
+    let old = fixture.catalog().await[0]["recipe_version"].clone();
+    let file = fixture.home.path().join("cookbooks/models/lfm3/lfm3.toml");
+    let edited = CHILD.replace("max-model-len = 8192", "max-model-len = 4096");
+    fs::write(&file, &edited).unwrap();
+    for _ in 0..2 {
+        let output = run().await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"reply: hi\n");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            message.contains("8192 to 4096") && message.contains("cook pull lfm3"),
+            "{message}"
+        );
+        assert_eq!(fixture.catalog().await[0]["recipe_version"], old);
+    }
+    // Pull alongside an open stream. Do not terminate or mislabel it.
+    let mut stream = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{}/v1/messages", fixture.port))
+        .header("x-test-stream", "1")
+        .send()
+        .await
+        .unwrap();
+    stream.chunk().await.unwrap().unwrap();
+    let pull = fixture.run("pull").await;
+    assert!(pull.status.success(), "{pull:?}");
+    assert!(fixture.pull_notice(&pull).contains("Updated lfm3"));
+    let new = bundle(&edited, ENGINE)["version"].clone();
+    let model = &fixture.catalog().await[0];
+    assert_eq!(model["recipe_version"], new);
+    assert_eq!(model["running_version"], old);
+    let busy = run().await;
+    assert!(!busy.status.success() && String::from_utf8_lossy(&busy.stderr).contains("busy"));
+    fs::write(fixture.home.path().join("release-stream"), "").unwrap();
+    assert!(stream.text().await.unwrap().contains("message_stop"));
+    let updated = run().await;
+    assert!(updated.status.success(), "{updated:?}");
+    assert_eq!(updated.stdout, b"reply: hi\n");
+    assert!(!String::from_utf8_lossy(&updated.stderr).contains("cook pull"));
+    let model = &fixture.catalog().await[0];
+    assert_eq!(model["running_version"], new);
+    assert_eq!(model["context_length"], 4096);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn default_engine_change_is_advisory_even_when_the_model_is_stopped() {
+    let fixture = Fixture::new().await;
+    assert!(fixture.run("pull").await.status.success());
+    let old = fixture.catalog().await[0]["recipe_version"].clone();
+    fs::write(
+        fixture.home.path().join("cookbooks/models/lfm3/lfm3.toml"),
+        include_str!("../../cookbooks/models/qwen4/qwen4-mlx.toml"),
+    )
+    .unwrap();
+    let result = fixture.up("lfm3").await;
+    assert!(result.status.success(), "{result:?}");
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        message.contains("default engine for lfm3 changed from vllm-metal to mlx-vlm"),
+        "{message}"
+    );
+    assert!(message.contains("cook pull lfm3"));
+    assert_eq!(fixture.catalog().await[0]["recipe_version"], old);
+    assert!(!fixture.home.path().join("models/mlx-community").exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn failed_pull_preserves_the_installed_selection_until_the_new_weights_are_ready() {
+    let fixture = Fixture::new().await;
+    assert!(fixture.run("pull").await.status.success());
+    let old = fixture.catalog().await[0]["recipe_version"].clone();
+    fixture.add_small_recipe();
+    let models = fixture.home.path().join("cookbooks/models");
+    fs::copy(
+        models.join("small/small.toml"),
+        models.join("lfm3/lfm3.toml"),
+    )
+    .unwrap();
+    let manifest = fixture
+        .home
+        .path()
+        .join("models/test/another-checkpoint")
+        .join("b".repeat(40))
+        .join("complete.json");
+    fs::write(&manifest, "bad manifest").unwrap();
+    let failed = fixture.run("pull").await;
+    assert!(!failed.status.success());
+    let original = fixture.cached_snapshot();
+    assert!(original.join("model.safetensors").exists());
+    assert_eq!(fixture.catalog().await[0]["recipe_version"], old);
+    let next = fixture.up("lfm3").await;
+    assert!(next.status.success(), "{next:?}");
+    assert!(String::from_utf8_lossy(&next.stderr).contains("updates the model weights"));
+    assert_eq!(fixture.catalog().await[0]["recipe_version"], old);
+    fs::remove_file(&manifest).unwrap();
+    let pull = fixture.run("pull").await;
+    assert!(pull.status.success(), "{pull:?}");
+    assert!(manifest.exists());
+    assert_eq!(
+        fixture.catalog().await[0]["source"],
+        "test/another-checkpoint"
+    );
+    let runtime = fixture.runtime();
+    assert!(original.exists(), "the original worker is still serving");
+    assert!(fixture.run("down").await.status.success());
+    assert!(!original.exists());
+    assert!(runtime.is_dir() && manifest.exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn pull_reclaims_only_replaced_unshared_weights_and_keeps_recipe_history() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    let original = fixture.cached_snapshot();
+    let models = home.join("cookbooks/models");
+    fixture.alias("shared");
+    fixture.add_small_recipe();
+    for name in ["lfm3", "shared"] {
+        let result = fixture
+            .server_command("pull")
+            .arg(name)
+            .output()
+            .await
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    let old = bundle(CHILD, ENGINE)["version"].as_str().unwrap()[7..].to_string();
+    let recipes = fs::read_dir(home.join("recipes"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let old_pair = recipes.join(format!("lfm3/lfm3~{old}.json"));
+    let prior = fs::read(&old_pair).unwrap();
+    let unrelated = home.join("models/test/unrelated");
+    Fixture::seed_snapshot(&unrelated);
+    for name in ["lfm3", "shared"] {
+        fs::copy(
+            models.join("small/small.toml"),
+            models.join(format!("{name}/{name}.toml")),
+        )
+        .unwrap();
+        let result = fixture
+            .server_command("pull")
+            .arg(name)
+            .output()
+            .await
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(original.exists(), name == "lfm3");
+        assert!(
+            home.join("models/test/another-checkpoint")
+                .join("b".repeat(40))
+                .join("complete.json")
+                .exists()
+        );
+        assert_eq!(fs::read(&old_pair).unwrap(), prior);
+        assert!(unrelated.join("model.safetensors").is_file());
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn runtime_update_waits_for_the_last_worker_and_installed_model() {
+    for shared in [false, true] {
+        let fixture = Fixture::new().await;
+        assert!(fixture.up("lfm3").await.status.success());
+        let runtime = fixture.runtime();
+        let home = fixture.home.path();
+        let recipe = home.join("cookbooks/models/lfm3/lfm3.toml");
+        fs::write(&recipe, CHILD.replace("2.14.0", "2.14.1")).unwrap();
+        let pull = fixture.run("pull").await;
+        assert!(pull.status.success(), "{pull:?}");
+        let catalog = fixture.catalog().await;
+        let next = home
+            .join("runtimes")
+            .join(catalog[0]["runtime_key"].as_str().unwrap());
+        assert_ne!(runtime, next);
+        assert!(runtime.is_dir() && !next.exists());
+        if shared {
+            // A different, stopped model can adopt the old runtime before shutdown.
+            fixture.alias("shared");
+            let alias = fixture
+                .server_command("pull")
+                .arg("shared")
+                .output()
+                .await
+                .unwrap();
+            assert!(alias.status.success(), "{alias:?}");
+        }
+        assert!(fixture.run("down").await.status.success());
+        assert_eq!(runtime.exists(), shared);
+        if shared {
+            assert!(fixture.remove("shared").await.status.success());
+            assert!(!runtime.exists());
+        }
+        assert!(fixture.cached_snapshot().join("model.safetensors").exists());
+        assert!(fixture.up("lfm3").await.status.success());
+        assert_eq!(fixture.runtime(), next);
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn cleanup_preserves_another_registry_default_and_skips_unexpected_files() {
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    let second = catalog::start(home).unwrap();
+    let pull = |base: &str| {
+        let mut cmd = fixture.client("pull");
+        cmd.args(["lfm3", "--url", base, "--insecure"]);
+        async move {
+            let result = cmd.output().await.unwrap();
+            assert!(result.status.success(), "{result:?}");
+        }
+    };
+    let original = fixture.cached_snapshot();
+    assert!(fixture.up("lfm3").await.status.success());
+    let runtime = fixture.runtime();
+    assert!(fixture.run("down").await.status.success());
+    pull(&second).await;
+    fixture.add_small_recipe();
+    let models = home.join("cookbooks/models");
+    let small = fs::read_to_string(models.join("small/small.toml")).unwrap();
+    fs::write(
+        models.join("lfm3/lfm3.toml"),
+        small.replace("2.14.0", "2.14.1"),
+    )
+    .unwrap();
+    pull(&fixture.registry).await;
+    assert!(original.join("model.safetensors").exists());
+    assert!(runtime.is_dir());
+    // Even after the last reference goes away, never recursively delete a
+    // directory with a file that does not belong to the managed snapshot.
+    let note = original.join("personal-notes.txt");
+    fs::write(&note, "keep").unwrap();
+    pull(&second).await;
+    assert!(!runtime.exists());
+    assert_eq!(fs::read_to_string(note).unwrap(), "keep");
+    assert!(original.join("model.safetensors").exists());
+    assert_eq!(
+        fixture.catalog().await[0]["source"],
+        "test/another-checkpoint"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn switching_workers_rechecks_for_models_that_adopted_the_old_snapshot() {
+    for shared in [false, true] {
+        let fixture = Fixture::new().await;
+        assert!(fixture.up("lfm3").await.status.success());
+        let original = fixture.cached_snapshot();
+        let models = fixture.home.path().join("cookbooks/models");
+        fixture.add_small_recipe();
+        fs::copy(
+            models.join("small/small.toml"),
+            models.join("lfm3/lfm3.toml"),
+        )
+        .unwrap();
+        assert!(fixture.run("pull").await.status.success());
+        assert!(original.exists());
+        if shared {
+            fixture.alias("shared");
+            let alias = fixture
+                .server_command("pull")
+                .arg("shared")
+                .output()
+                .await
+                .unwrap();
+            assert!(alias.status.success(), "{alias:?}");
+        }
+        let switched = fixture.up("lfm3").await;
+        assert!(switched.status.success(), "{switched:?}");
+        assert_eq!(original.exists(), shared);
+        fixture.finish().await;
+    }
+}
+
+async fn changing_registry(
+    state: Arc<Mutex<(StatusCode, Value)>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api/v1/resolve",
+        post(move || {
+            let (status, body) = state.lock().unwrap().clone();
+            async move {
+                if body.is_null() {
+                    std::future::pending::<()>().await;
+                }
+                (status, Json(body))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, server)
+}
+
+#[tokio::test]
+async fn only_a_pull_adopts_a_different_default_with_identical_cookbook_bytes() {
+    let fixture = Fixture::new().await;
+    let reply = Arc::new(Mutex::new((StatusCode::OK, bundle(CHILD, ENGINE))));
+    let (base, server) = changing_registry(reply.clone()).await;
+    let run = |verb: &str| {
+        let mut cmd = fixture.client(verb);
+        cmd.args(["lfm3", "--url", &base, "--insecure"]);
+        async move { cmd.output().await.unwrap() }
+    };
+    assert!(run("pull").await.status.success());
+    reply.lock().unwrap().1["catalog_revision"] = json!("b".repeat(40));
+    let same = run("run").await;
+    assert!(same.status.success() && !String::from_utf8_lossy(&same.stderr).contains("cook pull"));
+    reply.lock().unwrap().1["recipe"] = json!("lfm3-small");
+    let changed = run("run").await;
+    assert!(changed.status.success(), "{changed:?}");
+    assert!(
+        String::from_utf8_lossy(&changed.stderr)
+            .contains("default recipe for lfm3 changed from lfm3 to lfm3-small")
+    );
+    assert_eq!(fixture.catalog().await[0]["recipe_id"], "lfm3");
+    assert!(run("pull").await.status.success());
+    assert_eq!(fixture.catalog().await[0]["recipe_id"], "lfm3-small");
+    // A stalled resolver must not hold up a cached run for the full fetch timeout.
+    reply.lock().unwrap().1 = Value::Null;
+    let offline = timeout(Duration::from_secs(5), run("run")).await.unwrap();
+    assert!(offline.status.success(), "{offline:?}");
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("cached recipe"));
+    assert_eq!(fixture.catalog().await[0]["recipe_id"], "lfm3-small");
+    server.abort();
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn registry_can_supply_a_new_group_and_variant_without_a_cli_alias() {
     let fixture = Fixture::new().await;
     let mut reply = bundle(CHILD, ENGINE);
@@ -131,7 +468,7 @@ async fn registry_can_supply_a_new_group_and_variant_without_a_cli_alias() {
 }
 
 #[tokio::test]
-async fn custom_recipe_reaches_the_worker_but_never_overwrites_an_override() {
+async fn registry_and_file_can_load_different_versions_under_the_same_name() {
     let fixture = Fixture::new().await;
     let local = fixture.home.path().join("cookbooks/models/lfm3/lfm3.toml");
     let custom = bundle(
@@ -150,10 +487,11 @@ async fn custom_recipe_reaches_the_worker_but_never_overwrites_an_override() {
         assert_eq!(fs::read_to_string(&local).unwrap(), CHILD);
     }
     assert!(fixture.run("down").await.status.success());
-    assert!(fixture.run("pull").await.status.success());
+    let reload = fixture.client("up").arg(&local).output().await.unwrap();
+    assert!(reload.status.success(), "{reload:?}");
     let local = &fixture.catalog().await[0];
     assert_eq!(local["context_length"], 8192);
-    assert_eq!(local["custom_source"], false);
+    assert_eq!(local["custom_source"], true);
     assert_ne!(local["recipe_version"], custom["version"]);
     fixture.finish().await;
 }
@@ -207,27 +545,12 @@ async fn invalid_custom_responses_never_fall_back_to_a_bundled_recipe() {
 
 #[tokio::test]
 async fn pin_survives_an_update_and_outage_but_not_an_explicit_refusal() {
-    use axum::{Json, Router, http::StatusCode, routing::post};
-    use std::sync::{Arc, Mutex};
-
     let fixture = Fixture::new().await;
     let old = bundle(CHILD, ENGINE);
     let new = bundle(&format!("{CHILD}\n# updated\n"), ENGINE);
     let pin = format!("lfm3@{}", &old["version"].as_str().unwrap()[7..19]);
     let reply = Arc::new(Mutex::new((StatusCode::OK, old.clone())));
-    let state = reply.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new().route(
-        "/api/v1/resolve",
-        post(move || {
-            let (status, body) = state.lock().unwrap().clone();
-            async move { (status, Json(body)) }
-        }),
-    );
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let (base, server) = changing_registry(reply.clone()).await;
     let run = |verb: &str, model: &str| {
         let mut cmd = fixture.client(verb);
         cmd.args([model, "--url", &base, "--insecure"]);

@@ -32,10 +32,21 @@ it selects Basalt. Cook checks the selection locally before downloading.
 Use a full recipe name such as `qwen4-mlx` to require a specific engine.
 
 Cook checks the registry on every named pull and load, even with cached weights
-or a local recipe of the same name. Use `--local` to skip the registry and
-use local or bundled recipes. To try a trusted development registry, run
+or a local recipe of the same name. To try a trusted development registry, run
 `cook pull qwen4 --url http://127.0.0.1:8000 --insecure`.
 Repeat both flags for `cook up`.
+
+On first use, `cook run qwen4` (an alias for `cook up qwen4`) installs the
+recommended cookbook. Later runs keep using that version. If the registry
+offers a new version or changes the default engine, Cook explains the change
+on stderr and continues without prompting.
+
+Run `cook pull qwen4` to [apply the update](docs/cookbook.md#cookbook-updates).
+Cook reuses unchanged weights. A running model can finish its requests
+and the next `run` or `up` switches to the update when the model is idle.
+After a successful update, Cook removes replaced weights, drafts and engine
+runtimes once no installed model or active job needs them. Cook keeps
+earlier cookbook versions.
 
 To [test a local cookbook](docs/cookbook.md#run-a-local-cookbook), pass the
 model file directly to `cook up`. Cook skips the registry, downloads any
@@ -230,8 +241,8 @@ prints the endpoint when the model is ready. Use `cook start --foreground`
 to keep the server in the terminal and see where it is listening.
 
 `cook remove lfm3` (or `cook rm lfm3`) stops the model, removes its catalog
-entry and logs, and deletes the weights and metadata once no other Cook model
-uses them. Recipes and runtimes stay installed.
+entry and logs, and deletes its weights, metadata and Cook-managed runtime
+once no other model or job uses them. Cook keeps the recipes.
 
 `cook search` is unavailable in this build.
 

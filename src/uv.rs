@@ -66,6 +66,10 @@ impl Project {
         })
     }
 
+    pub fn cache_key(&self) -> &str {
+        &self.directory
+    }
+
     pub async fn prepare(
         &self,
         home: &Path,
@@ -75,7 +79,7 @@ impl Project {
     ) -> Result<Environment> {
         let runtimes = home.join("runtimes");
         security::private_dir(&runtimes)?;
-        let runtime = runtimes.join(&self.directory);
+        let runtime = runtimes.join(self.cache_key());
         security::private_dir(&runtime)?;
         let manifest = runtime.join("pyproject.toml");
         let contents = self.manifest.as_str();

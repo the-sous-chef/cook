@@ -18,6 +18,7 @@ use crate::{
 struct TableModel {
     name: String,
     recipe_version: Option<String>,
+    running_version: Option<String>,
     source: Option<String>,
     revision: Option<String>,
     file: Option<String>,
@@ -174,7 +175,11 @@ fn table(models: &[TableModel], terminal_width: Option<usize>, links: bool) -> S
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "-".into()),
             model.engine.clone().unwrap_or_else(|| "-".into()),
-            model.status.clone(),
+            if model.running_version.is_some() && model.running_version != model.recipe_version {
+                format!("{} (update pending)", model.status)
+            } else {
+                model.status.clone()
+            },
             model
                 .ready_at
                 .map(|time| elapsed(now.saturating_sub(time)))
@@ -369,6 +374,7 @@ mod tests {
         let models = [TableModel {
             name: "org/a-very-long-model-name-with-a-specific-quantization-and-runtime".into(),
             recipe_version: Some(format!("sha256:{}", "0123456789abcdef".repeat(4))),
+            running_version: None,
             source: None,
             revision: None,
             file: None,

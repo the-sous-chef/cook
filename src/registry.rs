@@ -2,6 +2,7 @@
 //! installation continue using separate clients and credentials.
 mod cache;
 mod hardware;
+pub(crate) use cache::still_selected;
 use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,9 +15,6 @@ use serde_json::{Value, json};
 
 #[derive(clap::Args)]
 pub(crate) struct Registry {
-    /// Use local and bundled recipes instead of querying cookup.sh
-    #[arg(long, conflicts_with = "url")]
-    local: bool,
     /// Fetch this recipe from a custom base URL. Requires --insecure
     #[arg(long, requires = "insecure", value_name = "BASE")]
     url: Option<String>,
@@ -28,7 +26,7 @@ pub(crate) struct Registry {
 // Leave room for the rest of the controller message, including the Hub token.
 const MAX_BUNDLE: usize = 16 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Bundle {
     model: ModelName,
@@ -38,14 +36,14 @@ pub(crate) struct Bundle {
     cookbook: Cookbook,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cookbook {
     model: File,
     engine: File,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     toml: String,
@@ -84,8 +82,28 @@ fn request(selection: &Selection, profile: Value) -> Value {
 
 pub(crate) struct Resolved {
     pub recipe: Recipe,
-    pub pin: Option<String>,
-    pub bundle: Option<RecipeInput>,
+    pub bundle: RecipeInput,
+    pending: Option<(cache::Cache, Selection)>,
+    // The controller commits updates after validating the new snapshots.
+    pub update: Option<String>,
+}
+
+impl Resolved {
+    // First installs and pins are saved after controller success. On updates
+    // the controller saves the new selection before retiring old snapshots.
+    pub fn installed(&self) -> Result<()> {
+        if let (Some((cache, selection)), RecipeInput::Registry(bundle)) =
+            (&self.pending, &self.bundle)
+        {
+            cache.store(selection, bundle)?;
+        }
+        Ok(())
+    }
+}
+
+enum Intent {
+    Pull,
+    Load { quiet: bool },
 }
 
 // Keep display metadata out of the controller frame and the verified cache.
@@ -129,7 +147,9 @@ impl Registry {
         quiet: bool,
     ) -> Result<Resolved> {
         match target {
-            UpTarget::Named(selection) => self.resolve(home, selection, quiet).await,
+            UpTarget::Named(selection) => {
+                self.resolve(home, selection, Intent::Load { quiet }).await
+            }
             UpTarget::File(path) => {
                 ensure!(
                     self.url.is_none(),
@@ -138,70 +158,114 @@ impl Registry {
                 let (name, input) = RecipeInput::read(path)?;
                 let recipe = input.resolve(&name)?;
                 Ok(Resolved {
-                    pin: Some(recipe.version.clone()),
                     recipe,
-                    bundle: Some(input),
+                    bundle: input,
+                    pending: None,
+                    update: None,
                 })
             }
         }
     }
 
-    fn destination(&self) -> Result<Option<Url>> {
+    fn destination(&self) -> Result<Url> {
         if let Some(base) = &self.url {
             ensure!(self.insecure, "A custom recipe URL requires --insecure");
             let url = endpoint(base)?;
             eprintln!(
                 "Warning: you are trusting a custom recipe source at {url}. It can change which weights and runtimes Cook uses."
             );
-            return Ok(Some(url));
+            return Ok(url);
         }
-        if self.local {
-            return Ok(None);
-        }
-        Ok(Some(endpoint("https://cookup.sh")?))
+        endpoint("https://cookup.sh")
     }
 
-    pub async fn resolve(
+    pub async fn resolve_pull(&self, home: &Path, selection: &Selection) -> Result<Resolved> {
+        self.resolve(home, selection, Intent::Pull).await
+    }
+
+    async fn resolve(
         &self,
         home: &Path,
         selection: &Selection,
-        quiet: bool,
+        intent: Intent,
     ) -> Result<Resolved> {
-        let Some(url) = self.destination()? else {
-            let (recipe, pin) = selection.load(home, None)?;
-            return Ok(Resolved {
-                recipe,
-                pin,
-                bundle: None,
-            });
-        };
+        let url = self.destination()?;
         let cache = cache::Cache::open(home, &url)?;
         let saved = cache.lookup(selection);
         let mut profile = hardware::profile(home).await;
-        if let Ok(Some(bundle)) = &saved
-            && let Ok((recipe, _)) = selection.load(home, Some(bundle))
-            && crate::artifacts::cached(&recipe, home)
+        let verified = saved
+            .as_ref()
+            .ok()
+            .and_then(|b| b.as_deref())
+            .and_then(|bundle| selection.load(bundle).ok());
+        if let Some(recipe) = &verified
+            && crate::artifacts::cached(recipe, home)
         {
             profile["cached_versions"] = json!([recipe.version]);
         }
-        let (bundle, explanation, warnings, online) =
-            match fetch(&url, &request(selection, profile)).await {
-                Ok(Some(reply)) => (reply.bundle, reply.selection, reply.warnings, true),
-                Ok(None) => {
-                    let bundle = saved?
-                        .context("Recipe registry unavailable and no matching recipe cached")?;
-                    (
-                        bundle,
-                        Some(Explanation {
-                            reason: "Registry unavailable. Using verified cached recipe".into(),
-                        }),
-                        Vec::new(),
-                        false,
-                    )
+        // A missing shard needs repair, not a cookbook upgrade. Conversely,
+        // a removed model may still share all its weights with another name.
+        let installed = if selection.pin().is_none()
+            && verified.is_some()
+            && crate::history::History::load(home)?.contains(selection.name())
+        {
+            verified
+        } else {
+            None
+        };
+        let check_updates = matches!(intent, Intent::Load { .. }) && installed.is_some();
+        let body = request(selection, profile);
+        let lookup = fetch(&url, &body);
+        // Don't make an installed model wait for a stalled registry. Explicit
+        // refusals and invalid responses still fail the normal lookup.
+        let reply = if check_updates {
+            tokio::time::timeout(Duration::from_secs(1), lookup)
+                .await
+                .unwrap_or(Ok(None))
+        } else {
+            lookup.await
+        }?;
+        let mut pending = None;
+        let mut update = None;
+        let (recipe, bundle, explanation, warnings) = if let Some(reply) = reply {
+            let offered = selection.load(&reply.bundle)?;
+            let changed =
+                installed.filter(|old| old.version != offered.version || old.id != offered.id);
+            if changed.is_some() && matches!(intent, Intent::Pull) {
+                update = Some(cache.source.clone());
+            }
+            if let Some(current) = changed
+                && check_updates
+            {
+                let hint = if self.url.is_some() {
+                    " with the same --url and --insecure flags"
+                } else {
+                    ""
+                };
+                eprintln!(
+                    "{} Run 'cook pull {}'{hint} to get the latest changes.",
+                    describe_update(&current, &offered),
+                    current.name
+                );
+                let bundle = saved?.context("Installed cookbook disappeared")?;
+                (current, bundle, None, Vec::new())
+            } else {
+                if !check_updates && update.is_none() {
+                    pending = Some((cache, selection.clone()));
                 }
-                Err(error) => return Err(error),
-            };
-        let (recipe, pin) = selection.load(home, Some(&bundle))?;
+                (offered, reply.bundle, reply.selection, reply.warnings)
+            }
+        } else {
+            let bundle =
+                saved?.context("Recipe registry unavailable and no matching recipe cached")?;
+            let reason = "Registry unavailable. Using verified cached recipe".into();
+            (
+                selection.load(&bundle)?,
+                bundle,
+                Some(Explanation { reason }),
+                Vec::new(),
+            )
+        };
         recipe.check_platform()?;
         #[cfg(target_os = "linux")]
         if recipe.requirements.requires_ssd {
@@ -213,9 +277,6 @@ impl Registry {
                 "Recipe requires a verified SSD model volume"
             );
         }
-        if online {
-            cache.store(selection, &bundle)?;
-        }
         if let Some(explanation) = explanation {
             eprintln!(
                 "Selected {}@{} · {}",
@@ -224,7 +285,7 @@ impl Registry {
                 printable(&explanation.reason)
             );
         }
-        if !quiet {
+        if !matches!(intent, Intent::Load { quiet: true }) {
             if let Some(warning) = recipe
                 .requirements
                 .ram_warning(crate::requirements::physical_memory())
@@ -240,10 +301,48 @@ impl Registry {
         }
         Ok(Resolved {
             recipe,
-            pin,
-            bundle: Some(RecipeInput::Registry(bundle)),
+            bundle: RecipeInput::Registry(bundle),
+            pending,
+            update,
         })
     }
+}
+
+fn describe_update(current: &Recipe, new: &Recipe) -> String {
+    let name = &current.name;
+    let old_engine = current.engine.name();
+    let new_engine = new.engine.name();
+    if old_engine != new_engine {
+        return format!("The default engine for {name} changed from {old_engine} to {new_engine}.");
+    }
+    if let (Some(old), Some(new)) = (
+        &current.model.metadata.quantization,
+        &new.model.metadata.quantization,
+    ) && old != new
+    {
+        return format!(
+            "The default quantization for {name} changed from {} to {}.",
+            printable(old),
+            printable(new)
+        );
+    }
+    if current.id != new.id {
+        return format!(
+            "The default recipe for {name} changed from {} to {}.",
+            current.id, new.id
+        );
+    }
+    if current.model.source != new.model.source || current.draft != new.draft {
+        return format!("A new cookbook version for {name} updates the model weights.");
+    }
+    if let (Some(old), Some(new)) = (current.engine.context_length(), new.engine.context_length())
+        && old != new
+    {
+        return format!(
+            "A new cookbook version for {name} changes the context window from {old} to {new} tokens."
+        );
+    }
+    format!("A new cookbook version is available for {name}.")
 }
 
 // Only an unavailable service permits offline reuse. Never hide a refusal,
@@ -291,6 +390,24 @@ async fn fetch(url: &Url, body: &Value) -> Result<Option<Reply>> {
 }
 
 impl Bundle {
+    // Re-read the endpoint's actual installed pair. An explicit pin or a
+    // local file may have been the last entry in models.json for this name.
+    pub fn install_update(
+        &self,
+        home: &Path,
+        source: String,
+        name: &ModelName,
+    ) -> Result<Option<Recipe>> {
+        let cache = cache::Cache::from_source(home, source)?;
+        let selection: Selection = name.as_str().parse().map_err(anyhow::Error::msg)?;
+        let previous = cache
+            .lookup(&selection)?
+            .map(|pair| selection.load(&pair))
+            .transpose()?;
+        cache.store(&selection, self)?;
+        Ok(previous)
+    }
+
     pub fn resolve(&self, name: &ModelName) -> Result<Recipe> {
         let group = self.model.as_str();
         ensure!(
@@ -353,11 +470,11 @@ mod tests {
                 "new-family-small",
             ] {
                 assert_eq!(
-                    destination(&["cook", verb, model]).unwrap().as_str(),
+                    destination(&["cook", verb, model]).as_str(),
                     "https://cookup.sh/api/v1/resolve"
                 );
             }
-            assert!(destination(&["cook", verb, "qwen4", "--local"]).is_none());
+            assert!(crate::Cli::try_parse_from(["cook", verb, "qwen4", "--local"]).is_err());
         }
     }
 
@@ -398,19 +515,6 @@ mod tests {
     fn override_requires_explicit_acknowledgement_on_each_command() {
         for verb in ["pull", "up"] {
             let url = "http://127.0.0.1:8000";
-            assert!(crate::Cli::try_parse_from(["cook", verb, "lfm3", "--local"]).is_ok());
-            assert!(
-                crate::Cli::try_parse_from([
-                    "cook",
-                    verb,
-                    "lfm3",
-                    "--local",
-                    "--url",
-                    url,
-                    "--insecure"
-                ])
-                .is_err()
-            );
             assert!(crate::Cli::try_parse_from(["cook", verb, "lfm3"]).is_ok());
             assert!(crate::Cli::try_parse_from(["cook", verb, "lfm3", "--url", url]).is_err());
             assert!(crate::Cli::try_parse_from(["cook", verb, "lfm3", "--insecure"]).is_err());

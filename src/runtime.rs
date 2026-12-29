@@ -1,10 +1,12 @@
 //! Runtime setup is independent of model downloads and serving options.
 use std::{
+    fs,
+    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use tokio::{
     process::Command,
     time::{Instant, timeout_at},
@@ -37,6 +39,13 @@ pub(crate) struct Environment {
 }
 
 impl Project<'_> {
+    pub fn cache_key(&self) -> String {
+        match self {
+            Self::Uv(project) => project.cache_key().to_owned(),
+            Self::LockedArchive(release) | Self::Archive { release, .. } => release.cache_key(),
+        }
+    }
+
     pub async fn prepare(
         self,
         home: &Path,
@@ -44,7 +53,7 @@ impl Project<'_> {
         cancel: &CancellationToken,
         deadline: Instant,
     ) -> Result<Environment> {
-        match self {
+        let environment = match self {
             Self::Uv(project) => project.prepare(home, log, cancel, deadline).await,
             Self::LockedArchive(release) => {
                 let directory = release.prepare(home, log, cancel, deadline).await?;
@@ -93,8 +102,56 @@ impl Project<'_> {
                     directory,
                 })
             }
-        }
+        }?;
+        mark_managed(&environment.directory, &self.cache_key())?;
+        Ok(environment)
     }
+}
+
+const MARKER: &str = ".cook-runtime";
+
+// Only an environment prepared by Cook may be removed automatically.
+// Never follow a runtime directory or marker symlink into another cache.
+fn mark_managed(directory: &Path, key: &str) -> Result<()> {
+    let path = directory.join(MARKER);
+    if let Some(saved) = security::read(&path)? {
+        ensure!(saved == key, "Unexpected runtime cache identity");
+        return Ok(());
+    }
+    let mut marker = tempfile::NamedTempFile::new_in(directory)?;
+    marker.write_all(key.as_bytes())?;
+    marker.persist(&path)?;
+    Ok(())
+}
+
+fn valid_key(key: &str) -> bool {
+    let digest = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let Some((prefix, hash)) = key.rsplit_once('-') else {
+        return false;
+    };
+    digest(hash)
+        && (crate::engines::SUPPORTED.contains(&prefix)
+            || prefix == "archive"
+            || prefix.strip_prefix("archive-").is_some_and(digest))
+}
+
+// Detach while the controller still holds the resource lock. Deleting
+// thousands of package files can then proceed without blocking new users.
+pub(crate) fn stage_removal(home: &Path, key: &str) -> Result<Option<PathBuf>> {
+    ensure!(valid_key(key), "Invalid runtime key");
+    let root = home.join("runtimes");
+    let directory = root.join(key);
+    if security::open_dir(&root)?.is_none() || security::open_dir(&directory)?.is_none() {
+        return Ok(None);
+    }
+    ensure!(
+        security::read(&directory.join(MARKER))?.as_deref() == Some(key),
+        "Unrecognized runtime directory {}",
+        directory.display()
+    );
+    let temporary = root.join(format!(".removing-{}", security::random_key()?));
+    fs::rename(directory, &temporary).context("Cannot move runtime for removal")?;
+    Ok(Some(temporary))
 }
 
 pub(crate) async fn install_command(
@@ -116,4 +173,43 @@ pub(crate) async fn install_command(
     };
     process.shutdown().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn only_detach_a_matching_managed_runtime() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("runtimes");
+        let key = "archive-1234567890abcdef-0123456789abcdef";
+        let directory = root.join(key);
+        security::private_dir(&directory)?;
+        assert!(stage_removal(home.path(), "../runtimes").is_err());
+        assert!(stage_removal(home.path(), key).is_err());
+        let marker = directory.join(MARKER);
+        fs::write(&marker, "another-key")?;
+        assert!(stage_removal(home.path(), key).is_err());
+        fs::remove_file(&marker)?;
+        let external = home.path().join("other");
+        security::private_dir(&external)?;
+        mark_managed(&external, key)?;
+        symlink(external.join(MARKER), &marker)?;
+        assert!(stage_removal(home.path(), key).is_err());
+        fs::remove_file(&marker)?;
+        fs::remove_dir(&directory)?;
+        symlink(&external, &directory)?;
+        assert!(stage_removal(home.path(), key).is_err());
+        fs::remove_file(&directory)?;
+        security::private_dir(&directory)?;
+        mark_managed(&directory, key)?;
+        symlink(&external, directory.join("python"))?;
+        let staged = stage_removal(home.path(), key)?.unwrap();
+        assert!(!directory.exists());
+        fs::remove_dir_all(staged)?;
+        assert!(external.join(MARKER).is_file());
+        Ok(())
+    }
 }

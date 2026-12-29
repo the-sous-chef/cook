@@ -43,7 +43,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Load a model and optionally generate one response
+    /// Run the installed cookbook or download it on first use
     #[command(aliases = ["load", "serve", "run"])]
     Up {
         /// Model name, name@version, or path to a local model cookbook
@@ -65,7 +65,7 @@ enum Action {
     },
     /// Stop serving a model and cancel any pulls for it
     Down { model: ModelName },
-    /// Download a model
+    /// Download a model or update its cookbook and weights
     Pull {
         /// Model name, optionally followed by @version
         model: Selection,
@@ -178,6 +178,8 @@ pub(crate) enum Request {
         recipe_version: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         bundle: Option<RecipeInput>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        update: Option<String>,
         #[serde(default)]
         progress: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -299,15 +301,19 @@ async fn run() -> Result<()> {
                 .record(&config.home);
         }),
         Action::Pull { model, registry } => {
-            let registry::Resolved {
-                recipe,
-                pin,
-                bundle,
-            } = registry.resolve(&config.home, &model, false).await?;
+            let resolved = registry.resolve_pull(&config.home, &model).await?;
             // Dropping this request closes only our connection and clears
             // terminal progress. The controller owns the shared download.
             tokio::select! {
-                result = prepare_model(&config, recipe.name, ModelAction::Pull, pin, bundle) => notice(&result?),
+                result = prepare_model(&config, &resolved, ModelAction::Pull) => {
+                    let message = result?;
+                    if resolved.update.is_some() {
+                        let recipe = &resolved.recipe;
+                        eprintln!("Updated {} to {}@{}.", recipe.name, recipe.id, &recipe.version[7..19]);
+                    } else {
+                        notice(&message);
+                    }
+                },
                 interrupted = tokio::signal::ctrl_c() => {
                     interrupted?;
                     std::process::exit(130);
@@ -324,26 +330,21 @@ async fn run() -> Result<()> {
             ttl,
         } => {
             let prompt = prompt.map(inference::read_prompt).transpose()?;
-            let registry::Resolved {
-                recipe,
-                pin,
-                bundle,
-            } = registry.resolve_up(&config.home, &model, quiet).await?;
-            let model = recipe.name.clone();
-            if !matches!(bundle, Some(RecipeInput::Registry(_))) {
+            let resolved = registry.resolve_up(&config.home, &model, quiet).await?;
+            let recipe = &resolved.recipe;
+            if matches!(resolved.bundle, RecipeInput::File { .. }) {
                 recipe.check_platform()?;
                 if !quiet
                     && let Some(warning) = recipe
                         .requirements
                         .ram_warning(requirements::physical_memory())
                 {
-                    eprintln!("Warning for {model}. {warning}");
+                    eprintln!("Warning for {}. {warning}", recipe.name);
                 }
             }
-            let ready =
-                prepare_model(&config, model, ModelAction::Load { ttl }, pin, bundle).await?;
+            let ready = prepare_model(&config, &resolved, ModelAction::Load { ttl }).await?;
             if let Some(prompt) = prompt {
-                inference::generate(&config, &recipe, &prompt, thinking, ttl).await
+                inference::generate(&config, recipe, &prompt, thinking, ttl).await
             } else {
                 println!("{ready}");
                 Ok(())
@@ -385,6 +386,7 @@ async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
             action: ModelAction::StopModel,
             recipe_version: None,
             bundle: None,
+            update: None,
             progress: false,
             hf_token: None,
         },
@@ -406,26 +408,28 @@ async fn stop(config: &Config, model: Option<ModelName>) -> Result<()> {
 
 async fn prepare_model(
     config: &Config,
-    model: ModelName,
+    resolved: &registry::Resolved,
     action: ModelAction,
-    recipe_version: Option<String>,
-    bundle: Option<RecipeInput>,
 ) -> Result<String> {
+    let recipe = &resolved.recipe;
     let (stream, _) = connect_or_launch(config).await?;
-    exchange(
+    let message = exchange(
         config,
         stream,
         Request::Model {
-            model,
+            model: recipe.name.clone(),
             action,
-            recipe_version,
-            bundle,
+            recipe_version: Some(recipe.version.clone()),
+            bundle: Some(resolved.bundle.clone()),
+            update: resolved.update.clone(),
             progress: progress::Line::enabled(),
             // The controller can outlive this shell, login, or account.
             hf_token: artifacts::auth::token(),
         },
     )
-    .await
+    .await?;
+    resolved.installed()?;
+    Ok(message)
 }
 
 async fn connect_or_launch(config: &Config) -> Result<(UnixStream, bool)> {

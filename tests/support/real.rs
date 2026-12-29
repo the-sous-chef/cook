@@ -9,7 +9,10 @@ use anyhow::{Context, Result, ensure};
 use tempfile::TempDir;
 use tokio::{io::AsyncWriteExt, net::UnixStream};
 
+mod catalog;
+
 pub struct Cook {
+    registry: String,
     pub home: TempDir,
     pub port: u16,
 }
@@ -22,7 +25,12 @@ impl Cook {
             .tempdir_in("/tmp")?;
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         eprintln!("Testing {} on port {port}", home.path().display());
-        Ok(Self { home, port })
+        let registry = catalog::start(home.path())?;
+        Ok(Self {
+            home,
+            port,
+            registry,
+        })
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
@@ -35,7 +43,7 @@ impl Cook {
             .env("COOK_PORT", self.port.to_string());
         // These engine tests seed files for the recipes in this checkout.
         if matches!(args, ["pull" | "up", ..]) {
-            command.arg("--local");
+            command.args(["--url", &self.registry, "--insecure"]);
         }
         command
     }

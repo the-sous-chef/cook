@@ -49,10 +49,9 @@ extends = "vllm-metal.toml"
 ```
 
 To test one model file, [run it directly](cookbook.md#run-a-local-cookbook)
-with `cook up ./draft.toml`. With a model name and `--local`, Cook reads
-[local overrides](cookbook.md#local-overrides) from
-`COOK_HOME/cookbooks/`. The default location is
-`~/Library/Application Support/Cook/cookbooks/`.
+with `cook up ./draft.toml`. To try a matching engine file, use the
+[local cookbook layout](cookbook.md#local-cookbook-layout) and pass
+the full model path, such as `cook up ./models/lfm3/lfm3.toml`.
 
 - A local `models/lfm3/lfm3.toml` replaces the entire model recipe. A file with only a
   `[server]` section is incomplete.
@@ -159,11 +158,10 @@ Every `[model]` section requires both fields below. [llama.cpp](#llamacpp-settin
 | `id` | The Hugging Face repository that contains the model files. | `"owner/repository"`, such as `"LiquidAI/LFM3-1.7B-MLX-4bit"` |
 | `revision` | The exact version of the files in that repository. | A commit ID with 40 hexadecimal characters. Cook rejects branch names such as `"main"`. |
 
-The recipe filename sets the [local name](cookbook.md#local-overrides).
-For named lookup, store each recipe under its model ID. The filename must equal that ID
-or add a hyphen and a variant. For example, `cook up small --local` reads
-`models/small/small.toml` and `cook up qwen4-mlx --local` reads
-`models/qwen4/qwen4-mlx.toml`.
+The recipe filename sets the [local name](cookbook.md#local-cookbook-layout).
+For example, `cook up ./small.toml` loads a model named `small`. For registry
+publication, place each recipe under its model ID. The filename must equal
+that ID or add a hyphen and a variant, as in `models/qwen4/qwen4-mlx.toml`.
 
 ## llama.cpp settings
 
@@ -203,9 +201,9 @@ Unrestricted hosts keep llama.cpp's default thread selection.
 
 On Apple Silicon, try `cook up qwen3 "Say hello" --thinking false`.
 To use another model, save a recipe such as this one in
-`COOK_HOME/cookbooks/models/small/small.toml` and change `id`, `revision`, and
+`./small.toml` and change `id`, `revision`, and
 `file` together. Update the quantization label to match the selected weights
-or omit it if unknown. Run `cook up small` to load it.
+or omit it if unknown. Run `cook up ./small.toml` to load it.
 
 ```toml
 extends = "llama.cpp.toml"
@@ -244,9 +242,8 @@ with one field in `[model]`.
 file = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
 ```
 
-On Linux, copy the example into `$COOK_HOME/cookbooks/models/qwen4/`.
-For example, name the file `qwen4-cuda.toml`, change its first setting to
-`extends = "llama.cpp-cuda.toml"` and run `cook up qwen4-cuda --local`. CPU and
+On Linux, copy the example to `./qwen4-cuda.toml`, change its first setting
+to `extends = "llama.cpp-cuda.toml"` and run `cook up ./qwen4-cuda.toml`. CPU and
 Vulkan variants can reuse the same two shards. The GPU builds choose
 device zero and let llama.cpp decide how many layers fit in VRAM.
 For a separate offload check, use the same llama-server build with
@@ -381,12 +378,12 @@ recipe. The LFM3 chat template enables thinking by default.
 
 ### Change a server setting
 
-1. If you have no local recipe, copy [`lfm3.toml`](../cookbooks/models/lfm3/lfm3.toml) to `COOK_HOME/cookbooks/models/lfm3/`.
+1. If you have no local recipe, copy [`lfm3.toml`](../cookbooks/models/lfm3/lfm3.toml) to `~/lfm3.toml`.
 2. Open the local `lfm3.toml` file.
 3. In `[server]`, change `max-model-len = 8192` to `max-model-len = 4096`.
 4. Save the file.
 5. If the model is active, run `cook down lfm3`.
-6. Run `cook up lfm3 --local`.
+6. Run `cook up ~/lfm3.toml`.
 7. Run `cook models --json`.
 8. Make sure that `context_length` for `lfm3` is `4096`.
 

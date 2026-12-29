@@ -1,7 +1,10 @@
 //! Keep verified recipe pairs separate from local overrides. Each endpoint
 //! has its own namespace, including its scheme, port and path prefix.
 use super::{Bundle, Selection};
-use crate::{recipe::in_group, security};
+use crate::{
+    recipe::{Recipe, in_group},
+    security,
+};
 use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use sha2::{Digest, Sha256};
@@ -11,17 +14,65 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) struct Cache(PathBuf);
+pub(super) struct Cache {
+    root: PathBuf,
+    pub source: String,
+}
+
+// The catalog has one row per name. Different registries, or a temporary
+// pin under that name, can leave other installed defaults in use. Check
+// only current selections, never historical recipe JSON files.
+pub(crate) fn still_selected<'a>(
+    home: &Path,
+    names: impl Iterator<Item = &'a str> + Clone,
+    uses: impl Fn(&Recipe) -> bool,
+) -> Result<bool> {
+    let recipes = home.join("recipes");
+    if security::open_dir(&recipes)?.is_none() {
+        return Ok(false);
+    }
+    for endpoint in fs::read_dir(recipes)? {
+        let endpoint = endpoint?;
+        let key = endpoint.file_name().to_string_lossy().into_owned();
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let root = endpoint.path();
+        if security::open_dir(&root)?.is_none() {
+            continue;
+        }
+        let cache = Cache { root, source: key };
+        for name in names.clone() {
+            let Ok(selection) = name.parse::<Selection>() else {
+                continue;
+            };
+            if let Some(pair) = cache.lookup(&selection)?
+                && uses(&selection.load(&pair)?)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
 
 impl Cache {
     pub fn open(home: &Path, url: &Url) -> Result<Self> {
-        let mut root = home.to_path_buf();
         let source = format!("{:x}", Sha256::digest(url.as_str()));
+        Self::from_source(home, source)
+    }
+
+    pub fn from_source(home: &Path, source: String) -> Result<Self> {
+        ensure!(
+            source.len() == 64 && source.bytes().all(|c| c.is_ascii_hexdigit()),
+            "Invalid registry cache key"
+        );
+        let mut root = home.to_path_buf();
         for part in ["recipes", &source] {
             root.push(part);
             security::private_dir(&root)?;
         }
-        Ok(Self(root))
+        Ok(Self { root, source })
     }
 
     fn write(group: &Path, name: &str, data: &[u8]) -> Result<()> {
@@ -33,7 +84,7 @@ impl Cache {
 
     // An exact fetch must never change the offline default.
     pub fn store(&self, selection: &Selection, bundle: &Bundle) -> Result<()> {
-        let group = self.0.join(bundle.model.as_str());
+        let group = self.root.join(bundle.model.as_str());
         security::private_dir(&group)?;
         let key = format!("{}~{}", bundle.recipe, &bundle.version[7..]);
         Self::write(&group, &format!("{key}.json"), &serde_json::to_vec(bundle)?)?;
@@ -51,7 +102,7 @@ impl Cache {
         // A requested variant can belong to a hyphenated group. Use only
         // directories created from verified replies, and require a unique hit.
         let mut saved = None;
-        for entry in fs::read_dir(&self.0)? {
+        for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let Ok(group) = entry.file_name().into_string() else {
                 continue;
@@ -69,7 +120,7 @@ impl Cache {
 
     fn lookup_group(&self, group: &str, selection: &Selection) -> Result<Option<Box<Bundle>>> {
         let name = selection.name().as_str();
-        let directory = self.0.join(group);
+        let directory = self.root.join(group);
         let latest = if selection.pin().is_none() {
             let Some(key) = security::read(&directory.join(format!("{name}.latest")))? else {
                 return Ok(None);
@@ -164,7 +215,7 @@ mod tests {
         tampered.cookbook.engine.toml.push('#');
         cache.store(&model, &tampered)?;
         let saved = cache.lookup(&model)?.unwrap();
-        assert!(model.load(home.path(), Some(&saved)).is_err());
+        assert!(model.load(&saved).is_err());
         Ok(())
     }
 }

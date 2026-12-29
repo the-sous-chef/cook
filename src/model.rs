@@ -124,7 +124,7 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
         {
             return Err(error);
         }
-        let Some(victim) = servers.evict_idle().await else {
+        let Some(victim) = servers.evict_idle(None).await else {
             return Err(error);
         };
         let _ = logs::append(
@@ -142,7 +142,7 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
     };
 
     // Once ready, an engine exit is final. Only startup can trigger eviction.
-    let stopped = servers.publish(backend, cancel);
+    let stopped = servers.publish(backend, &recipe.version, cancel);
     phase.send_replace(Phase::Ready { cached: false });
     drop(startup);
     let outcome = tokio::select! {

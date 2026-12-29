@@ -42,6 +42,7 @@ pub(crate) struct Servers {
 
 struct Server {
     ready_at: u64,
+    version: String,
     backend: Arc<Backend>,
     cancel: CancellationToken,
     stopped: oneshot::Receiver<()>,
@@ -54,10 +55,16 @@ impl Server {
 }
 
 impl Servers {
-    pub fn publish(&self, backend: Backend, cancel: &CancellationToken) -> oneshot::Sender<()> {
+    pub fn publish(
+        &self,
+        backend: Backend,
+        version: &str,
+        cancel: &CancellationToken,
+    ) -> oneshot::Sender<()> {
         let (done, stopped) = oneshot::channel();
         self.ready.lock().unwrap().push_back(Server {
             ready_at: history::now(),
+            version: version.to_owned(),
             backend: Arc::new(backend),
             cancel: cancel.clone(),
             stopped,
@@ -74,12 +81,14 @@ impl Servers {
 
     // Only the registry and in-flight requests own references. Select and
     // remove under the same lock used to acquire a request's reference.
-    pub async fn evict_idle(&self) -> Option<ModelName> {
+    pub async fn evict_idle(&self, target: Option<&ModelName>) -> Option<ModelName> {
         let server = {
             let mut ready = self.ready.lock().unwrap();
-            let index = ready
-                .iter()
-                .position(|s| !s.cancel.is_cancelled() && !s.busy())?;
+            let index = ready.iter().position(|s| {
+                target.is_none_or(|name| name == &s.backend.model)
+                    && !s.cancel.is_cancelled()
+                    && !s.busy()
+            })?;
             let server = ready.remove(index)?;
             server.cancel.cancel();
             server
@@ -235,6 +244,7 @@ async fn forward(State(gateway): State<Gateway>, request: Request) -> Response {
                     ModelState::Ready {
                         since: server.ready_at,
                         busy: server.busy(),
+                        version: &server.version,
                     },
                 )
             })

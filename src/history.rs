@@ -1,7 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     artifacts, logs, preflight,
     recipe::{Api, Capabilities, Modalities, ModelName, Recipe, Source},
-    security,
+    runtime, security,
 };
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -38,6 +38,8 @@ pub(crate) struct ModelRecord {
     pub context_length: Option<u32>,
     pub quantization: Option<Quantization>,
     pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_key: Option<String>,
     pub display_name: Option<String>,
     pub family: Option<String>,
     pub lab: Option<String>,
@@ -79,9 +81,13 @@ pub(crate) struct Quantization {
 
 // These fields are live observations, never written to the saved catalog.
 #[derive(Clone, Copy)]
-pub(crate) enum ModelState {
+pub(crate) enum ModelState<'a> {
     Starting,
-    Ready { since: u64, busy: bool },
+    Ready {
+        since: u64,
+        busy: bool,
+        version: &'a str,
+    },
 }
 
 #[derive(Serialize)]
@@ -91,6 +97,7 @@ pub(crate) struct ModelDetails {
     loaded: bool,
     status: &'static str,
     ready_at: Option<u64>,
+    running_version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +112,67 @@ enum Stored {
 pub(crate) struct History {
     path: PathBuf,
     records: Arc<Mutex<Vec<ModelRecord>>>,
+    usage: Arc<Mutex<CacheUsage>>,
+}
+
+#[derive(Default)]
+struct CacheUsage {
+    active: Vec<ActiveFiles>,
+    snapshots: Vec<Source>,
+    runtimes: Vec<Runtime>,
+}
+
+impl CacheUsage {
+    fn retire_runtime(&mut self, runtime: Runtime) {
+        if !self.runtimes.contains(&runtime) {
+            self.runtimes.push(runtime);
+        }
+    }
+}
+
+struct ActiveFiles {
+    sources: Arc<[Source]>,
+    runtime: String,
+}
+
+#[derive(PartialEq)]
+struct Runtime {
+    engine: String,
+    key: String,
+}
+
+// Held from scheduling through process shutdown, including cancellation,
+// eviction and failed starts. Never take the async jobs lock in Drop:
+// the controller may be holding it while waiting for this worker to exit.
+pub(crate) struct JobUse {
+    history: History,
+    sources: Arc<[Source]>,
+}
+
+impl Drop for JobUse {
+    fn drop(&mut self) {
+        let mut usage = self.history.usage.lock().unwrap();
+        if let Some(index) = usage
+            .active
+            .iter()
+            .position(|files| Arc::ptr_eq(&files.sources, &self.sources))
+        {
+            usage.active.swap_remove(index);
+        }
+        self.history.cleanup(usage);
+    }
+}
+
+fn delete_staged(temporary: &Path) -> Result<()> {
+    fs::remove_dir_all(temporary)
+        .with_context(|| format!("Could not delete {}", temporary.display()))?;
+    // Only prune empty repository and owner directories.
+    for directory in temporary.ancestors().skip(1).take(2) {
+        if fs::remove_dir(directory).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 impl History {
@@ -133,6 +201,7 @@ impl History {
         let history = Self {
             path,
             records: Arc::new(Mutex::new(records)),
+            usage: Arc::default(),
         };
         if legacy {
             history.refresh(home)?;
@@ -180,9 +249,25 @@ impl History {
             .collect()
     }
 
+    pub fn contains(&self, name: &ModelName) -> bool {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|record| record.name == name.as_str())
+    }
+
+    pub fn installed(&self, recipe: &Recipe) -> bool {
+        self.records.lock().unwrap().iter().any(|record| {
+            record.name == recipe.name.as_str()
+                && record.recipe_id.as_deref() == Some(&recipe.id)
+                && record.recipe_version.as_deref() == Some(&recipe.version)
+        })
+    }
+
     pub fn details<'a>(
         &self,
-        live: impl IntoIterator<Item = (&'a str, ModelState)>,
+        live: impl IntoIterator<Item = (&'a str, ModelState<'a>)>,
     ) -> Vec<ModelDetails> {
         let live: Vec<_> = live.into_iter().collect();
         self.records
@@ -195,18 +280,25 @@ impl History {
                     .iter()
                     .find(|(name, _)| *name == model.name)
                     .map(|(_, state)| *state);
-                let (status, ready_at) = match state {
-                    None => ("stopped", None),
-                    Some(ModelState::Starting) => ("starting", None),
-                    Some(ModelState::Ready { since, busy }) => {
-                        (if busy { "busy" } else { "idle" }, Some(since))
-                    }
+                let (status, ready_at, running_version) = match state {
+                    None => ("stopped", None, None),
+                    Some(ModelState::Starting) => ("starting", None, None),
+                    Some(ModelState::Ready {
+                        since,
+                        busy,
+                        version,
+                    }) => (
+                        if busy { "busy" } else { "idle" },
+                        Some(since),
+                        Some(version.to_owned()),
+                    ),
                 };
                 ModelDetails {
                     model,
                     loaded: ready_at.is_some(),
                     status,
                     ready_at,
+                    running_version,
                 }
             })
             .collect()
@@ -239,6 +331,132 @@ impl History {
         Ok(bytes)
     }
 
+    pub fn track(&self, sources: Arc<[Source]>, runtime: String) -> JobUse {
+        self.usage.lock().unwrap().active.push(ActiveFiles {
+            sources: sources.clone(),
+            runtime,
+        });
+        JobUse {
+            history: self.clone(),
+            sources,
+        }
+    }
+
+    // Only consider the pair displaced by a committed unpinned update.
+    // Pins, local runs and unrelated cache directories never trigger a sweep.
+    pub fn retire(&self, previous: &Recipe) {
+        let mut usage = self.usage.lock().unwrap();
+        for source in std::iter::once(&previous.model.source).chain(&previous.draft) {
+            if !usage
+                .snapshots
+                .iter()
+                .any(|old| old.shares_snapshot(source))
+            {
+                usage.snapshots.push(source.clone());
+            }
+        }
+        usage.retire_runtime(Runtime {
+            engine: previous.engine.name().to_owned(),
+            key: previous.engine.project().cache_key(),
+        });
+        self.cleanup(usage);
+    }
+
+    fn cleanup(&self, mut usage: MutexGuard<'_, CacheUsage>) {
+        if usage.snapshots.is_empty() && usage.runtimes.is_empty() {
+            return;
+        }
+        let home = self.path.parent().unwrap();
+        let records = self.records.lock().unwrap();
+        let CacheUsage {
+            active,
+            snapshots,
+            runtimes,
+        } = &mut *usage;
+        snapshots.retain(|source| {
+            // Recheck on every release. A second pull may have restored an
+            // old revision, or another model may have adopted its draft.
+            if records.iter().any(|record| {
+                record
+                    .main_source()
+                    .iter()
+                    .chain(&record.draft)
+                    .any(|other| source.shares_snapshot(other))
+            }) {
+                return false;
+            }
+            if active
+                .iter()
+                .flat_map(|files| files.sources.iter())
+                .any(|other| source.shares_snapshot(other))
+            {
+                return true;
+            }
+            let result = (|| -> Result<()> {
+                let names = records.iter().map(|record| record.name.as_str());
+                if !crate::registry::still_selected(home, names, |recipe| {
+                    source.shares_snapshot(&recipe.model.source)
+                        || recipe
+                            .draft
+                            .as_ref()
+                            .is_some_and(|draft| source.shares_snapshot(draft))
+                })? && let Some((_, temporary)) =
+                    artifacts::stage_removal(home.to_owned(), source)?
+                {
+                    delete_staged(&temporary)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                logs::server(format_args!(
+                    "Could not clean up replaced snapshot {}: {error:#}",
+                    source.id
+                ));
+            }
+            false
+        });
+        let mut staged = Vec::new();
+        runtimes.retain(|runtime| {
+            // A record without a cache key cannot rule out a shared install.
+            if records.iter().any(|record| match &record.runtime_key {
+                Some(key) => key == &runtime.key,
+                None => record
+                    .engine
+                    .as_ref()
+                    .is_none_or(|engine| engine == &runtime.engine),
+            }) {
+                return false;
+            }
+            if active.iter().any(|files| files.runtime == runtime.key) {
+                return true;
+            }
+            let result = (|| -> Result<()> {
+                let names = records.iter().map(|record| record.name.as_str());
+                if !crate::registry::still_selected(home, names, |recipe| {
+                    recipe.engine.project().cache_key() == runtime.key
+                })? && let Some(path) = runtime::stage_removal(home, &runtime.key)?
+                {
+                    staged.push(path);
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                logs::server(format_args!(
+                    "Could not clean up runtime {}: {error:#}",
+                    runtime.key
+                ));
+            }
+            false
+        });
+        drop(records);
+        drop(usage);
+        for path in staged {
+            if let Err(error) = fs::remove_dir_all(&path) {
+                logs::server(format_args!("Could not delete {}: {error}", path.display()));
+            }
+        }
+    }
+
     pub fn remove<'a>(
         &self,
         name: &ModelName,
@@ -264,10 +482,14 @@ impl History {
         let mut current = self.records.lock().unwrap();
         let mut records = current.clone();
         let mut snapshots = pending.unwrap_or_default();
+        let mut runtime = None;
         if let Some(index) = records.iter().position(|m| m.name == name.as_str()) {
             let removed = records.remove(index);
             snapshots.extend(removed.main_source());
             snapshots.extend(removed.draft);
+            if let (Some(engine), Some(key)) = (removed.engine, removed.runtime_key) {
+                runtime = Some(Runtime { engine, key });
+            }
         } else if snapshots.is_empty() {
             let hint = name
                 .suggestion(records.iter().map(|record| record.name.as_str()))
@@ -307,19 +529,12 @@ impl History {
         *current = records;
         drop(current);
         for (_, temporary) in staged {
-            fs::remove_dir_all(&temporary).with_context(|| {
-                format!(
-                    "Removed {name} from catalog but could not delete {}",
-                    temporary.display()
-                )
-            })?;
-            // Prune only the empty repository and owner directories. Other
-            // revisions and other models under the same owner stay in place.
-            for directory in temporary.ancestors().skip(1).take(2) {
-                if fs::remove_dir(directory).is_err() {
-                    break;
-                }
-            }
+            delete_staged(&temporary).with_context(|| format!("Removed {name} from catalog"))?;
+        }
+        if let Some(runtime) = runtime {
+            let mut usage = self.usage.lock().unwrap();
+            usage.retire_runtime(runtime);
+            self.cleanup(usage);
         }
         logs::remove(home, name)?;
         Ok(message)
@@ -465,6 +680,7 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
         context_length: context,
         quantization,
         engine: Some(recipe.engine.name().into()),
+        runtime_key: Some(recipe.engine.project().cache_key()),
         display_name: declared.display_name.clone(),
         family: declared.family.clone(),
         lab: declared.lab.clone(),
@@ -499,6 +715,7 @@ fn metadata_changed(a: &ModelRecord, b: &ModelRecord) -> bool {
         || a.context_length != b.context_length
         || a.quantization != b.quantization
         || a.engine != b.engine
+        || a.runtime_key != b.runtime_key
         || a.display_name != b.display_name
         || a.family != b.family
         || a.lab != b.lab
@@ -663,6 +880,7 @@ mod tests {
             ModelState::Ready {
                 since: 42,
                 busy: false,
+                version: &recipe.version,
             },
         )]))
         .unwrap();
@@ -858,6 +1076,7 @@ mod tests {
             ModelState::Ready {
                 since: 42,
                 busy: true,
+                version: &recipe.version,
             },
         )])[0];
         assert_eq!(record.model.size_bytes, Some(105));
