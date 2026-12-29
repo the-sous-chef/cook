@@ -830,8 +830,20 @@ async fn low_ram_warns_on_stderr_and_does_not_block_the_controller() {
         "context-bytes-per-token = 1_000_000_000_000",
     );
     fs::write(path, text).unwrap();
+    let log = fixture.home.path().join("lfm3.log");
+    let warnings = || {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches("Warning: Low RAM")
+            .count()
+    };
+    let pull = fixture.run("pull").await;
+    assert!(pull.status.success(), "{pull:?}");
+    assert_eq!(warnings(), 0);
     let output = fixture.run("up").await;
     assert!(output.status.success(), "{output:?}");
+    assert_eq!(warnings(), 1);
+    assert!(!fs::read_to_string(&log).unwrap().contains("Low VRAM"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Estimated minimum RAM"));
     assert!(!String::from_utf8_lossy(&output.stdout).contains("Warning"));
     for flag in ["--quiet", "-q"] {
@@ -839,6 +851,19 @@ async fn low_ram_warns_on_stderr_and_does_not_block_the_controller() {
         assert!(quiet.status.success(), "{quiet:?}");
         assert!(!String::from_utf8_lossy(&quiet.stderr).contains("Estimated minimum RAM"));
     }
+    assert_eq!(
+        warnings(),
+        1,
+        "Reusing an active worker should not warn twice"
+    );
+    assert!(fixture.run("down").await.status.success());
+    let restart = fixture.command("up").arg("--quiet").output().await.unwrap();
+    assert!(restart.status.success(), "{restart:?}");
+    assert_eq!(
+        warnings(),
+        2,
+        "A new worker rechecks pressure even with --quiet"
+    );
     fixture.finish().await;
 }
 

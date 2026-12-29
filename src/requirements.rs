@@ -1,5 +1,7 @@
 //! Engine platform constraints and per-recipe resource guidance.
 //! Registry selections and model startup both recheck the local target.
+pub(crate) mod memory;
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -378,14 +380,7 @@ pub(crate) fn physical_memory() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let kb = info
-            .lines()
-            .find_map(|line| line.strip_prefix("MemTotal:"))?;
-        kb.split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()?
-            .checked_mul(1024)
+        memory::meminfo(&info, "MemTotal:")
     }
     #[cfg(not(target_os = "linux"))]
     {

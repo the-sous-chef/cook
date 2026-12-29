@@ -72,6 +72,8 @@ async fn request(fixture: &Fixture, verb: &str, name: &str, status: u16, body: &
         assert_eq!(hardware["arch"], std::env::consts::ARCH);
         assert!(hardware["free_model_bytes"].is_u64());
         assert!(hardware["ram_bytes"].is_u64());
+        assert!(!text.contains("available_ram_bytes"));
+        assert!(!text.contains("available_vram_bytes"));
         if hardware["unified_memory"] == true {
             assert!(hardware["gpus"][0].get("vram_bytes").is_none());
         }

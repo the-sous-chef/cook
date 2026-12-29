@@ -134,6 +134,15 @@ and workload. The estimates cannot guarantee a successful load.
 
 When installed RAM falls below the estimate, `cook up` prints a warning to
 stderr and continues automatically. Pass `--quiet` or `-q` to silence it.
+
+At engine startup the local server also compares available RAM and VRAM
+with the estimates for the configured context. For each memory pool, Cook
+uses the matching context estimate first, then the recipe minimum. Without
+either value it warns when less than 10% of capacity remains available.
+On Apple Silicon, Cook counts free and inactive pages as available RAM
+and checks that shared pool once. If a measurement is unavailable, Cook
+skips that warning. These checks only write to local logs, even with `--quiet`.
+
 Platform and dedicated GPU requirements still apply. `cook pull` can fetch
 files for another machine. Both commands check storage for a cold cache
 and the remaining bytes of each weight during transfer.

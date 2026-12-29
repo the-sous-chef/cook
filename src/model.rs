@@ -74,11 +74,11 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
         .project()
         .prepare(&config.home, &log, cancel, deadline)
         .await?;
-    tokio::select! {
+    let vram = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
         result = timeout_at(deadline, crate::engines::preflight(engine, &runtime)) =>
             result.context("Runtime check timed out")??,
-    }
+    };
     let snapshot = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
         result = timeout_at(deadline, artifacts::acquire(recipe, &config.home, &log, phase, hf_token)) => result.context("Model acquisition timed out")??,
@@ -87,6 +87,12 @@ pub(crate) async fn run(job: Job<'_>, servers: &Servers, slot: usize) -> Result<
         return Ok(());
     }
     let size = history.pulled(recipe, &snapshot.path)?;
+    // Measure pressure after downloads and before the engine log cursor.
+    // A warning must never count as an engine failure or trigger eviction.
+    tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        _ = crate::requirements::memory::warn(recipe, &runtime, &log, vram, snapshot.cached) => {},
+    }
     let (mut process, backend, _socket) = loop {
         if cancel.is_cancelled() {
             return Ok(());

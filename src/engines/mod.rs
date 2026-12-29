@@ -14,6 +14,7 @@ use tokio::process::Command;
 
 use crate::{
     recipe::{Recipe, Role, Source},
+    requirements::memory::Memory,
     runtime,
 };
 
@@ -151,13 +152,23 @@ pub(crate) trait Engine: Send + Sync {
 }
 
 /// Run device discovery only after the runtime executable has been checked.
-pub(crate) async fn preflight(engine: &dyn Engine, runtime: &runtime::Environment) -> Result<()> {
-    use crate::requirements::{LinuxTarget, Target};
+pub(crate) async fn preflight(
+    engine: &dyn Engine,
+    runtime: &runtime::Environment,
+) -> Result<Option<Memory>> {
     engine.check_runtime(&runtime.directory)?;
+    check_llama_gpu(engine, runtime).await
+}
+
+pub(crate) async fn check_llama_gpu(
+    engine: &dyn Engine,
+    runtime: &runtime::Environment,
+) -> Result<Option<Memory>> {
+    use crate::requirements::{LinuxTarget, Target};
     if let Target::Linux(LinuxTarget::Llama { backend, .. }) = engine.target() {
-        llama_cpp::check_gpu(*backend, runtime).await?;
+        return llama_cpp::check_gpu(*backend, runtime).await;
     }
-    Ok(())
+    Ok(None)
 }
 
 fn check_qwen4_4bit(engine: &str, config: &Value) -> Result<()> {

@@ -263,6 +263,12 @@ recipes set disk space and memory guidance in `[requirements]`. On a Mac,
 Cook [estimates minimum RAM](cookbook-fields.md#estimating-minimum-ram)
 from the selected weights and serving context. If RAM falls short, Cook
 warns and continues.
+
+Before launching an engine, the local server checks available RAM and,
+when applicable, free VRAM on the selected GPU. If memory is tight, it
+logs a warning and continues. Check `cook logs <model>` for details.
+A pull or a request that reuses a running model skips this check.
+
 For existing vLLM-Metal overrides, remove `runtime.minimum-macos` from
 the model and use the current parent. Its `minimum-os` includes the minor version.
 

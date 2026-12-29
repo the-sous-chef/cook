@@ -5,7 +5,8 @@ extends = "basalt.toml"
 [requirements]
 # Pinned model snapshot, excluding the runtime.
 disk-bytes = 34_384_266_513
-# The default n-gram table uses direct reads from the model volume.
+# Basalt reads the n-gram table directly from SSD. We omit RAM and VRAM
+# estimates because the pack size alone cannot predict usage in either pool.
 requires-ssd = true
 
 [runtime]

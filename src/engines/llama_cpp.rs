@@ -10,7 +10,7 @@ use super::{Engine, Launch, Stage};
 use crate::{
     native::Release,
     recipe::{Role, Source},
-    requirements::{Backend, LinuxTarget, Target},
+    requirements::{Backend, LinuxTarget, Target, memory::Memory},
     runtime, security,
 };
 
@@ -54,7 +54,7 @@ impl Backend {
 
 // The pinned server prints one indented "name: description" per device.
 // Driver diagnostics can mention a device even when initialization failed.
-fn check_inventory(device: &str, inventory: &str) -> Result<()> {
+fn check_inventory(device: &str, inventory: &str) -> Result<Option<Memory>> {
     let description = inventory
         .lines()
         .skip_while(|line| line.trim() != "Available devices:")
@@ -74,12 +74,21 @@ fn check_inventory(device: &str, inventory: &str) -> Result<()> {
             "{device} is a software renderer. Enable the Vulkan GPU driver or use a CPU recipe"
         );
     }
-    Ok(())
+    // A device can be usable even when the driver omits memory figures.
+    let memory = description
+        .rsplit_once('(')
+        .and_then(|(_, sizes)| sizes.strip_suffix(" MiB free)"))
+        .and_then(|sizes| sizes.split_once(" MiB, "))
+        .and_then(|(total, available)| Memory::from_mib(total, available));
+    Ok(memory)
 }
 
-pub(super) async fn check_gpu(backend: Backend, runtime: &runtime::Environment) -> Result<()> {
+pub(super) async fn check_gpu(
+    backend: Backend,
+    runtime: &runtime::Environment,
+) -> Result<Option<Memory>> {
     let Some(device) = backend.gpu() else {
-        return Ok(());
+        return Ok(None);
     };
     let mut command = security::command(&runtime.executable);
     command
@@ -286,6 +295,16 @@ mod tests {
     #[test]
     fn gpu_inventory_requires_the_selected_hardware_device() {
         let list = "Available devices:\n  CUDA0: NVIDIA GeForce RTX 5090 (32000 MiB, 31000 MiB free)\n  Vulkan0: AMD Radeon RX 7900 XTX";
+        assert_eq!(
+            check_inventory("CUDA0", list).unwrap(),
+            Memory::from_mib("32000", "31000")
+        );
+        assert_eq!(check_inventory("Vulkan0", list).unwrap(), None);
+        let vulkan = "Available devices:\n  Vulkan0: AMD (16384 MiB, 500 MiB free)";
+        assert_eq!(
+            check_inventory("Vulkan0", vulkan).unwrap(),
+            Memory::from_mib("16384", "500")
+        );
         for device in ["CUDA0", "Vulkan0"] {
             check_inventory(device, list).unwrap();
             for invalid in [
