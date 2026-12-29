@@ -43,8 +43,8 @@ recipe ID. It must equal the model ID or start with that ID followed by a
 hyphen and a variant name. Each recipe ID must be unique across groups.
 The Hugging Face repository stays in `model.id`.
 
-`cook up qwen4` defaults to `qwen4-splash`. You can also request that
-recipe explicitly with `cook up qwen4-splash`. Use the name you started
+`cook up qwen4` asks cookup.sh to choose a recipe for this machine.
+Use `cook up qwen4-splash` to require Splash. Use the name you started
 for API requests and `cook down`. The [Unsloth recipe](cookbook-fields.md#llamacpp-settings)
 is an opt-in example in the same group.
 
@@ -112,21 +112,23 @@ for example `cook up qwen4-splash@6da974393566`. Cook accepts 12 to 64
 lowercase hex digits or the full `recipe_version` from `cook models --json`.
 Use the full value for reproducible scripts.
 
-Cook checks the selected local or remote recipe. A mismatch stops the
-command before downloading weights. Cook cannot fetch older recipes. If the active
+The registry can return an earlier published version. Cook checks the
+selected local or remote recipe and stops before downloading weights
+if the version differs from the pin. If the active
 model uses a different version, run `cook down <name>` before switching.
 Use the name alone for the API and `cook down`.
 
 ## Custom recipe sources
 
-Standard builds use bundled recipes and local overrides by default.
-Builds compiled with `cargo build --features registry` use
-`https://cookup.sh/api/v1/resolve` for ordinary pulls and loads. Matching
-local overrides and the bundled experimental LiteRT variants stay local.
-Use `--local` to skip the registry for one command in either build. This
-only controls recipe lookup. Missing weights and runtimes still download.
-To use a development registry in either build, provide its base URL,
-including any path prefix.
+For model names, `cook pull` and `cook up` query
+`https://cookup.sh/api/v1/resolve` on each invocation, including named
+variants, version pins and cached models.
+Use `--local` to skip the registry for one
+command. For example, `cook pull qwen4 --local` uses the bundled Splash
+recipe unless you have an override. This flag only controls recipe lookup.
+Missing weights and runtimes still download.
+
+To use a development registry, provide its base URL including any path prefix.
 
 ```sh
 cook pull qwen3 --url http://127.0.0.1:8000 --insecure
@@ -139,12 +141,14 @@ and runtime settings. Anyone who can replace an HTTP response can change
 the recipe and its hashes together. Prefer HTTPS and check a full version
 pin obtained independently. HTTPS certificate verification stays enabled.
 
-Cook posts to `<base>/api/v1/resolve`. Both commands send the model ID
-before alias expansion, any explicit recipe and version, Cook version and
-supported engines. The request includes OS, processor, GPU and driver
-details, RAM, dedicated VRAM and available model storage in bytes.
+Cook posts to `<base>/api/v1/resolve`. Both commands send the exact name
+from the command line in `model`, any version pin in `version`, the Cook
+version and supported engines. The registry matches the name to a model
+group or a specific recipe. The request includes OS, processor, GPU and driver
+details, installed RAM, total dedicated VRAM and free model storage in bytes.
 Apple unified memory counts once. Missing measurements remain unknown.
-The request excludes paths, device identifiers and model-host credentials.
+Available RAM and VRAM stay on the inference host, along with paths,
+device identifiers and model-host credentials.
 
 The URL must use HTTP or HTTPS and omit credentials, query parameters
 and fragments. Cook refuses redirects and responses larger than 16 KiB.
@@ -200,7 +204,8 @@ update; incompatible installations fail rather than falling back silently.
 
 ## Local overrides
 
-Cook uses the same layout under `COOK_HOME`, which defaults to
+Use `--local` with a model name to apply local overrides. Cook uses
+the same layout under `COOK_HOME`, which defaults to
 `~/Library/Application Support/Cook`.
 
 - `cookbooks/models/<model>/<recipe>.toml` supplies a complete model recipe.
@@ -223,10 +228,10 @@ cp -n cookbooks/models/lfm3/lfm3.toml "$models/lfm3/"
 ```
 
 Edit the runtime versions or server settings in the local file.
-Then restart the model.
+Then restart the model with `cook up lfm3 --local`.
 
 To keep a second configuration, save a complete LFM3 recipe as `lfm3-small.toml`
-in the same directory. Run `cook up lfm3-small` to load it alongside `lfm3`
+in the same directory. Run `cook up lfm3-small --local` to load it alongside `lfm3`
 if memory allows. Use `lfm3-small` as the API model name and look for
 `lfm3-small.log` in the Cook home. The catalog keeps a separate entry for each
 name, even when two recipes share the same weights and runtime.
@@ -569,7 +574,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `name` | Cook model name, such as `lfm3`. |
 | `recipe_id` | Resolved recipe filename stem, such as `qwen4-splash` for `qwen4`. |
 | `recipe_version` | Full [recipe version](#recipe-versions) recorded for this entry, or null if unknown. |
-| `custom_source` | True when Cook recorded this entry from a [custom recipe source](#custom-recipe-sources). |
+| `custom_source` | True for a [registry recipe](#custom-recipe-sources). |
 | `created` | When this model was first cached locally, as Unix seconds. |
 | `updated` | When cached artifacts or selected model metadata last changed, as Unix seconds. |
 | `last_used` | Most recent successful load or accepted inference, as Unix seconds; null if unknown or unused. |

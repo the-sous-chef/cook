@@ -33,6 +33,10 @@ impl Cook {
             .env("HF_HOME", self.home.path().join("external-hf"))
             .env("HF_HUB_CACHE", self.home.path().join("external-hf/hub"))
             .env("COOK_PORT", self.port.to_string());
+        // These engine tests seed files for the recipes in this checkout.
+        if matches!(args, ["pull" | "up", ..]) {
+            command.arg("--local");
+        }
         command
     }
 

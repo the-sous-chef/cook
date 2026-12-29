@@ -4,10 +4,6 @@ version = "0.1.0"
 edition = "2024"
 description = "Start and stop local AI models"
 
-[features]
-# Enable the first-party service in builds targeting the deployed registry.
-registry = []
-
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }

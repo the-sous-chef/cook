@@ -25,7 +25,7 @@ fn bundle(child: &str, engine: &str) -> Value {
 async fn request(fixture: &Fixture, verb: &str, name: &str, status: u16, body: &str) -> Output {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/preview", listener.local_addr().unwrap());
-    let mut command = fixture.server_command(verb);
+    let mut command = fixture.client(verb);
     command
         .args([name, "--url", &base, "--insecure"])
         .env("HF_TOKEN", "private-test-token");
@@ -60,7 +60,8 @@ async fn request(fixture: &Fixture, verb: &str, name: &str, status: u16, body: &
                 && !text.contains(fixture.home.path().to_str().unwrap())
         );
         let request: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(request["model"], "lfm3");
+        assert_eq!(request["model"], name.split('@').next().unwrap());
+        assert!(request.get("recipe").is_none());
         assert_eq!(request["client"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(
             request["version"].as_str(),
@@ -99,6 +100,35 @@ async fn request(fixture: &Fixture, verb: &str, name: &str, status: u16, body: &
 
 const CHILD: &str = include_str!("../../cookbooks/models/lfm3/lfm3.toml");
 const ENGINE: &str = include_str!("../../cookbooks/engines/vllm-metal.toml");
+
+#[tokio::test]
+async fn registry_can_supply_a_new_group_and_variant_without_a_cli_alias() {
+    let fixture = Fixture::new().await;
+    let mut reply = bundle(CHILD, ENGINE);
+    reply["model"] = json!("new-family");
+    reply["recipe"] = json!("new-family-small");
+    for name in ["new-family", "new-family-small"] {
+        let output = request(&fixture, "pull", name, 200, &reply.to_string()).await;
+        assert!(output.status.success(), "{output:?}");
+        let models = fixture.catalog().await;
+        let record = models.iter().find(|r| r["name"] == name).unwrap();
+        assert_eq!(record["recipe_id"], "new-family-small");
+    }
+    let wrong = request(
+        &fixture,
+        "pull",
+        "new-family-large",
+        200,
+        &reply.to_string(),
+    )
+    .await;
+    assert!(!wrong.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("recipe ID"),
+        "{wrong:?}"
+    );
+    fixture.finish().await;
+}
 
 #[tokio::test]
 async fn custom_recipe_reaches_the_worker_but_never_overwrites_an_override() {
@@ -199,13 +229,28 @@ async fn pin_survives_an_update_and_outage_but_not_an_explicit_refusal() {
         axum::serve(listener, app).await.unwrap();
     });
     let run = |verb: &str, model: &str| {
-        let mut cmd = fixture.server_command(verb);
+        let mut cmd = fixture.client(verb);
         cmd.args([model, "--url", &base, "--insecure"]);
         async move { cmd.output().await.unwrap() }
     };
     assert!(run("pull", "lfm3").await.status.success());
+    assert_eq!(fixture.catalog().await[0]["recipe_version"], old["version"]);
     *reply.lock().unwrap() = (StatusCode::OK, new.clone());
     assert!(run("pull", "lfm3").await.status.success());
+    assert_eq!(fixture.catalog().await[0]["recipe_version"], new["version"]);
+    // A cached download and an active worker must not bypass a new decision.
+    assert!(run("up", "lfm3").await.status.success());
+    *reply.lock().unwrap() = (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({"reason":"No longer compatible"}),
+    );
+    for verb in ["pull", "up"] {
+        let refused = run(verb, "lfm3").await;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("No longer compatible"));
+    }
+    assert!(fixture.run("down").await.status.success());
+    *reply.lock().unwrap() = (StatusCode::OK, new.clone());
     // The server cannot replace a pin with the current default.
     assert!(!run("pull", &pin).await.status.success());
     *reply.lock().unwrap() = (

@@ -63,21 +63,6 @@ impl ModelName {
         }
     }
 
-    pub fn has_override(&self, home: &Path) -> Result<bool> {
-        let matches = |id: &str| id == self.as_str() || id == self.default_recipe();
-        if local_recipes(home)?.iter().any(|(_, id)| matches(id)) {
-            return Ok(true);
-        }
-        if let Some((stem, contents)) = BUNDLED.iter().find(|(stem, _)| matches(stem)) {
-            let child: ModelRecipe = toml::from_str(contents)?;
-            return Ok(
-                security::read(&home.join("cookbook").join(format!("{stem}.toml")))?.is_some()
-                    || local_override(home, "cookbooks/engines", &child.extends)?.is_some(),
-            );
-        }
-        Ok(false)
-    }
-
     // Suggest only an unambiguous close match. Callers still fail the command.
     pub fn suggestion<'a>(&self, candidates: impl IntoIterator<Item = &'a str>) -> Option<String> {
         let limit = if self.0.len() >= 8 { 2 } else { 1 };
@@ -839,16 +824,12 @@ mod tests {
                 id.parse::<ModelName>().unwrap();
                 assert!(in_group(&model, id), "{}", path.display());
                 assert!(seen.insert(id.to_owned()), "duplicate recipe {id}");
-                let bundled = BUNDLED.iter().find(|(name, _)| *name == id);
-                if id == "qwen4-unsloth" {
-                    assert!(bundled.is_none());
-                } else {
-                    assert_eq!(bundled.unwrap().1, std::fs::read_to_string(path).unwrap());
+                if let Some((_, bundled)) = BUNDLED.iter().find(|(name, _)| *name == id) {
+                    assert_eq!(*bundled, std::fs::read_to_string(path).unwrap());
                 }
             }
         }
-        assert!(seen.contains("qwen4-unsloth"));
-        assert_eq!(seen.len(), BUNDLED.len() + 1);
+        assert!(BUNDLED.iter().all(|(id, _)| seen.contains(*id)));
     }
 
     #[test]

@@ -130,7 +130,11 @@ impl Fixture {
                     .stderr(fs::File::create(&log).unwrap())
                     .spawn()
                     .unwrap();
-                while !home.path().join("control.sock").exists() {
+                // The socket file may exist before the controller is listening.
+                while tokio::net::UnixStream::connect(home.path().join("control.sock"))
+                    .await
+                    .is_err()
+                {
                     if controller.try_wait().unwrap().is_some() {
                         // A parallel test can claim the port between bind and spawn.
                         let error = fs::read_to_string(&log).unwrap();
@@ -161,6 +165,15 @@ impl Fixture {
     }
 
     fn server_command(&self, verb: &str) -> Command {
+        let mut command = self.client(verb);
+        // Lifecycle tests exercise the recipes in the fixture's Cook home.
+        if matches!(verb, "pull" | "up" | "load" | "serve" | "run") {
+            command.arg("--local");
+        }
+        command
+    }
+
+    fn client(&self, verb: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cook"));
         command
             .arg(verb)
@@ -1457,11 +1470,12 @@ async fn model_name_suggestions_never_execute_the_suggested_command() {
     let mut fixture = Fixture::new().await;
     assert!(fixture.run("up").await.status.success());
     for action in ["pull", "up", "down", "remove", "rm"] {
-        let mut command = fixture.server_command(action);
-        if matches!(action, "up" | "pull") {
-            command.arg("--local");
-        }
-        let out = command.arg("lmf3").output().await.unwrap();
+        let out = fixture
+            .server_command(action)
+            .arg("lmf3")
+            .output()
+            .await
+            .unwrap();
         assert_eq!(out.status.code(), Some(1));
         assert!(out.stdout.is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).contains("Did you mean \"lfm3\"?"));
@@ -3425,14 +3439,6 @@ async fn qwen_pull_tracks_both_snapshots_without_installing_splash() {
     let home = fixture.home.path();
     let recipe: toml::Value =
         toml::from_str(include_str!("../cookbooks/models/qwen4/qwen4-splash.toml")).unwrap();
-    // Keep this lifecycle fixture independent of the deployed registry.
-    let directory = home.join("cookbooks/models/qwen4");
-    fs::create_dir_all(&directory).unwrap();
-    fs::write(
-        directory.join("qwen4-splash.toml"),
-        include_str!("../cookbooks/models/qwen4/qwen4-splash.toml"),
-    )
-    .unwrap();
     let snapshot = |key: &str| {
         home.join("models")
             .join(recipe[key]["id"].as_str().unwrap())

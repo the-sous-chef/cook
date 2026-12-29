@@ -1,7 +1,7 @@
 //! Keep verified recipe pairs separate from local overrides. Each endpoint
 //! has its own namespace, including its scheme, port and path prefix.
-use super::{Bundle, Selection, ids};
-use crate::security;
+use super::{Bundle, Selection};
+use crate::{recipe::in_group, security};
 use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use sha2::{Digest, Sha256};
@@ -14,38 +14,64 @@ use std::{
 pub(super) struct Cache(PathBuf);
 
 impl Cache {
-    pub fn open(home: &Path, url: &Url, selection: &Selection) -> Result<Self> {
+    pub fn open(home: &Path, url: &Url) -> Result<Self> {
         let mut root = home.to_path_buf();
         let source = format!("{:x}", Sha256::digest(url.as_str()));
-        for part in ["recipes", &source, ids(selection.name()).0] {
+        for part in ["recipes", &source] {
             root.push(part);
             security::private_dir(&root)?;
         }
         Ok(Self(root))
     }
 
-    fn write(&self, name: &str, data: &[u8]) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
+    fn write(group: &Path, name: &str, data: &[u8]) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(group)?;
         file.write_all(data)?;
-        file.persist(self.0.join(name))?;
+        file.persist(group.join(name))?;
         Ok(())
     }
 
     // An exact fetch must never change the offline default.
     pub fn store(&self, selection: &Selection, bundle: &Bundle) -> Result<()> {
+        let group = self.0.join(bundle.model.as_str());
+        security::private_dir(&group)?;
         let key = format!("{}~{}", bundle.recipe, &bundle.version[7..]);
-        self.write(&format!("{key}.json"), &serde_json::to_vec(bundle)?)?;
+        Self::write(&group, &format!("{key}.json"), &serde_json::to_vec(bundle)?)?;
         if selection.pin().is_none() {
-            self.write(&format!("{}.latest", selection.name()), key.as_bytes())?;
+            Self::write(
+                &group,
+                &format!("{}.latest", selection.name()),
+                key.as_bytes(),
+            )?;
         }
         Ok(())
     }
 
     pub fn lookup(&self, selection: &Selection) -> Result<Option<Box<Bundle>>> {
-        let name = selection.name();
-        let (_, exact) = ids(name);
+        // A requested variant can belong to a hyphenated group. Use only
+        // directories created from verified replies, and require a unique hit.
+        let mut saved = None;
+        for entry in fs::read_dir(&self.0)? {
+            let entry = entry?;
+            let Ok(group) = entry.file_name().into_string() else {
+                continue;
+            };
+            if in_group(&group, selection.name().as_str())
+                && security::open_dir(&entry.path())?.is_some()
+                && let Some(bundle) = self.lookup_group(&group, selection)?
+            {
+                ensure!(saved.is_none(), "Ambiguous cached recipe name");
+                saved = Some(bundle);
+            }
+        }
+        Ok(saved)
+    }
+
+    fn lookup_group(&self, group: &str, selection: &Selection) -> Result<Option<Box<Bundle>>> {
+        let name = selection.name().as_str();
+        let directory = self.0.join(group);
         let latest = if selection.pin().is_none() {
-            let Some(key) = security::read(&self.0.join(format!("{name}.latest")))? else {
+            let Some(key) = security::read(&directory.join(format!("{name}.latest")))? else {
                 return Ok(None);
             };
             Some(key)
@@ -53,7 +79,7 @@ impl Cache {
             None
         };
         let mut found = None;
-        for file in fs::read_dir(&self.0)? {
+        for file in fs::read_dir(directory)? {
             let file = file?;
             let Ok(filename) = file.file_name().into_string() else {
                 continue;
@@ -65,7 +91,7 @@ impl Cache {
                 continue;
             };
             if latest.as_ref().is_some_and(|v| v != key)
-                || exact.is_some_and(|id| id != recipe)
+                || (name != group && name != recipe)
                 || selection
                     .pin()
                     .is_some_and(|prefix| !hex.starts_with(prefix))
@@ -84,7 +110,9 @@ impl Cache {
         let text = security::read(&path)?.context("Cached recipe disappeared")?;
         let bundle: Box<Bundle> = serde_json::from_str(&text).context("Invalid cached recipe")?;
         ensure!(
-            bundle.recipe.as_str() == id && bundle.version == format!("sha256:{hex}"),
+            bundle.model.as_str() == group
+                && bundle.recipe.as_str() == id
+                && bundle.version == format!("sha256:{hex}"),
             "Cached recipe identity mismatch"
         );
         // The caller rechecks content hashes, the complete version, supported
@@ -120,9 +148,9 @@ mod tests {
         let short = &bundle.version[7..19];
         let pin: Selection = format!("qwen4-splash@{short}").parse().unwrap();
         let url = Url::parse("https://example.org/a")?;
-        let cache = Cache::open(home.path(), &url, &model)?;
+        let cache = Cache::open(home.path(), &url)?;
         cache.store(&model, &bundle)?;
-        let other = Cache::open(home.path(), &url.join("b")?, &model)?;
+        let other = Cache::open(home.path(), &url.join("b")?)?;
         assert!(other.lookup(&pin)?.is_none());
         assert!(cache.lookup(&"qwen4-mlx".parse().unwrap())?.is_none());
         let saved = cache.lookup(&pin)?.unwrap();

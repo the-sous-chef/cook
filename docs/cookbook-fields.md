@@ -48,7 +48,7 @@ Use the filename alone.
 extends = "vllm-metal.toml"
 ```
 
-Cook reads [local overrides](cookbook.md#local-overrides) from
+With a model name and `--local`, Cook reads [local overrides](cookbook.md#local-overrides) from
 `COOK_HOME/cookbooks/`. The default location is
 `~/Library/Application Support/Cook/cookbooks/`.
 
@@ -158,9 +158,9 @@ Every `[model]` section requires both fields below. [llama.cpp](#llamacpp-settin
 | `revision` | The exact version of the files in that repository. | A commit ID with 40 hexadecimal characters. Cook rejects branch names such as `"main"`. |
 
 The recipe filename sets the [local name](cookbook.md#local-overrides).
-Store each recipe under its model ID. The filename must equal that ID
-or add a hyphen and a variant. For example, `cook up small` reads
-`models/small/small.toml` and `cook up qwen4-mlx` reads
+For named lookup, store each recipe under its model ID. The filename must equal that ID
+or add a hyphen and a variant. For example, `cook up small --local` reads
+`models/small/small.toml` and `cook up qwen4-mlx --local` reads
 `models/qwen4/qwen4-mlx.toml`.
 
 ## llama.cpp settings
@@ -244,15 +244,14 @@ file = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
 
 On Linux, copy the example into `$COOK_HOME/cookbooks/models/qwen4/`.
 For example, name the file `qwen4-cuda.toml`, change its first setting to
-`extends = "llama.cpp-cuda.toml"` and run `cook up qwen4-cuda`. CPU and
+`extends = "llama.cpp-cuda.toml"` and run `cook up qwen4-cuda --local`. CPU and
 Vulkan variants can reuse the same two shards. The GPU builds choose
 device zero and let llama.cpp decide how many layers fit in VRAM.
 For a separate offload check, use the same llama-server build with
 `--verbosity 4` and look for the number of layers offloaded.
 
-On macOS, save the example in `COOK_HOME/cookbooks/models/qwen4/qwen4-unsloth.toml`.
-`cook pull qwen4-unsloth` downloads about 35.18 GB. Short prompts ran on a 64 GiB
-M5 Pro. The bundled `qwen4` recipe still uses Splash.
+On macOS, `cook pull qwen4-unsloth` requests the recipe from the registry
+and downloads about 35.18 GB. Short prompts ran on a 64 GiB M5 Pro.
 
 Cook allows four hours for a pull or startup. It runs one server slot per
 model. The llama.cpp engine does not support draft models or multimodal
@@ -385,7 +384,7 @@ recipe. The LFM3 chat template enables thinking by default.
 3. In `[server]`, change `max-model-len = 8192` to `max-model-len = 4096`.
 4. Save the file.
 5. If the model is active, run `cook down lfm3`.
-6. Run `cook up lfm3`.
+6. Run `cook up lfm3 --local`.
 7. Run `cook models --json`.
 8. Make sure that `context_length` for `lfm3` is `4096`.
 

@@ -12,8 +12,9 @@ NVIDIA Blackwell on Linux. Build it with Rust and Cargo using `cargo build --loc
 | --- | --- | --- | --- |
 | [`lfm3`](cookbooks/models/lfm3/lfm3.toml) | vLLM-Metal | macOS 15 or later and `uv` on your `PATH` | About 1 GB |
 | [`qwen3`](cookbooks/models/qwen3/qwen3.toml) | [llama.cpp b13468](https://github.com/ggml-org/llama.cpp/releases/tag/b13468) | macOS 13.3 or later | 639 MB |
-| [`qwen4`](cookbooks/models/qwen4/qwen4-splash.toml) | [Splash 1.8.2](https://github.com/incoai/splash/releases/tag/1.8.2) | Apple M3 or newer and macOS 26.4 or later | About 33 GB including the DFlash2 draft |
+| [`qwen4-splash`](cookbooks/models/qwen4/qwen4-splash.toml) | [Splash 1.8.2](https://github.com/incoai/splash/releases/tag/1.8.2) | Apple M3 or newer and macOS 26.4 or later | About 33 GB including the DFlash2 draft |
 | [`qwen4-mlx`](cookbooks/models/qwen4/qwen4-mlx.toml) | [MLX-VLM 0.8.6](https://pypi.org/project/mlx-vlm/0.8.6/) | Apple Silicon, macOS 15 or later and `uv` on your `PATH` | 32.2 GB |
+| [`qwen4-unsloth`](cookbooks/models/qwen4/qwen4-unsloth.toml) | [llama.cpp](docs/cookbook-fields.md#llamacpp-settings) with split GGUF | Apple Silicon, macOS 13.3 or later | 35.2 GB |
 | [`qwen4-litert-q2`](cookbooks/models/qwen4/qwen4-litert-q2.toml) | [LiteRT-LM](docs/cookbook-fields.md#litert-lm-settings) Q2, experimental | Apple Silicon, macOS 12 or later and `uv` | 22 GB |
 | [`qwen4-litert-q3`](cookbooks/models/qwen4/qwen4-litert-q3.toml) | [LiteRT-LM](docs/cookbook-fields.md#litert-lm-settings) Q3, experimental | Apple Silicon, macOS 12 or later and `uv` | 26.8 GB |
 | [`qwen4-basalt`](cookbooks/models/qwen4/qwen4-basalt.toml) | [Basalt 0.10.0](https://github.com/jesdga95/basalt/releases/tag/v0.10.0) | [Linux with Blackwell SM 120 or 121](docs/cookbook-fields.md#basalt-settings), cuBLAS 13, SSD and `uv` | 34.4 GB |
@@ -24,18 +25,17 @@ If the machine has less RAM, `cook up` warns and continues. Use
 `cook up qwen4 --quiet` or `cook up qwen4 -q` to silence the warning.
 `cook models --json` shows the estimates for downloaded models.
 
-The [Qwen4 recipes](cookbooks/models/qwen4/) share a directory. `cook up qwen4`
-selects `qwen4-splash` by default. You can use the full recipe name to
-select an engine explicitly. The [Unsloth example](docs/cookbook-fields.md#llamacpp-settings)
-requires a local override.
+Given a model name, `cook pull` and `cook up` send a [hardware profile](docs/cookbook.md#custom-recipe-sources)
+to cookup.sh to find a compatible recipe. For `qwen4`, the registry tries
+Splash first on Mac, then MLX-VLM. On supported Linux Blackwell machines
+it selects Basalt. Cook checks the selection locally before downloading.
+Use a full recipe name such as `qwen4-mlx` to require a specific engine.
 
-To try [hardware-based selection](docs/cookbook.md#custom-recipe-sources)
-on a local registry, run
+Cook checks the registry on every named pull and load, even with cached weights
+or a local recipe of the same name. Use `--local` to skip the registry and
+use local or bundled recipes. To try a trusted development registry, run
 `cook pull qwen4 --url http://127.0.0.1:8000 --insecure`.
-The registry receives your hardware profile. Cook checks the selected recipe
-locally and stops before downloading if there is no compatible match.
-Only use a source you trust. These flags also work on `cook up` and apply
-to that command alone.
+Repeat both flags for `cook up`.
 
 ## Load a model or generate text
 
@@ -78,7 +78,7 @@ run `hf auth login` or set `HF_TOKEN` in the shell running `cook pull` or
 Cook installs the verified llama.cpp release in its own cache. To use
 another GGUF, see [llama.cpp settings](docs/cookbook-fields.md#llamacpp-settings).
 
-`cook pull qwen4` downloads the 4-bit Qwen4-35B-A3B model and its draft
+`cook pull qwen4-splash` downloads the 4-bit Qwen4-35B-A3B model and its draft
 without installing Splash. On the first `up`, Cook installs the verified
 Splash release in its own cache. The package includes Python.
 
@@ -192,7 +192,7 @@ cook stop           # Stop Cook and all model work
 
 `cook models` shows the first 12 digits of the [recipe version](docs/cookbook.md#recipe-versions)
 under `VERSION`. Use `cook up <name>@<version>` or `cook pull <name>@<version>`
-to check a local recipe before running it. The JSON output includes the
+to request a specific recipe version. The JSON output includes the
 full `recipe_version` and resolved `recipe_id`.
 
 The table shows the main model's parameter size under `PARAMS` (for

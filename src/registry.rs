@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 #[derive(clap::Args)]
 pub(crate) struct Registry {
-    /// Use local and bundled recipes without contacting the registry
+    /// Use local and bundled recipes instead of querying cookup.sh
     #[arg(long, conflicts_with = "url")]
     local: bool,
     /// Fetch this recipe from a custom base URL. Requires --insecure
@@ -70,24 +70,12 @@ fn endpoint(base: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn ids(name: &ModelName) -> (&str, Option<&str>) {
-    let id = name.as_str();
-    if id.starts_with("qwen4-") {
-        ("qwen4", Some(id))
-    } else {
-        (id, None)
-    }
-}
-
 fn request(selection: &Selection, profile: Value) -> Value {
-    let (model, recipe) = ids(selection.name());
+    // Only the registry knows whether a name denotes a model or a recipe.
     let mut body = json!({
-        "model":model, "hardware":profile,
+        "model":selection.name(), "hardware":profile,
         "client":{"version":env!("CARGO_PKG_VERSION"),"engines":crate::engines::SUPPORTED}
     });
-    if let Some(id) = recipe {
-        body["recipe"] = json!(id);
-    }
     if let Some(version) = selection.pin() {
         body["version"] = json!(version);
     }
@@ -134,7 +122,7 @@ fn printable(value: &str) -> String {
 }
 
 impl Registry {
-    fn destination(&self, home: &Path, name: &ModelName) -> Result<Option<Url>> {
+    fn destination(&self) -> Result<Option<Url>> {
         if let Some(base) = &self.url {
             ensure!(self.insecure, "A custom recipe URL requires --insecure");
             let url = endpoint(base)?;
@@ -143,14 +131,10 @@ impl Registry {
             );
             return Ok(Some(url));
         }
-        if !self.local
-            && cfg!(feature = "registry")
-            && !name.as_str().starts_with("qwen4-litert-")
-            && !name.has_override(home)?
-        {
-            return Ok(Some(endpoint("https://cookup.sh")?));
+        if self.local {
+            return Ok(None);
         }
-        Ok(None)
+        Ok(Some(endpoint("https://cookup.sh")?))
     }
 
     pub async fn resolve(
@@ -159,7 +143,7 @@ impl Registry {
         selection: &Selection,
         quiet: bool,
     ) -> Result<Resolved> {
-        let Some(url) = self.destination(home, selection.name())? else {
+        let Some(url) = self.destination()? else {
             let (recipe, pin) = selection.load(home, None)?;
             return Ok(Resolved {
                 recipe,
@@ -167,7 +151,7 @@ impl Registry {
                 bundle: None,
             });
         };
-        let cache = cache::Cache::open(home, &url, selection)?;
+        let cache = cache::Cache::open(home, &url)?;
         let saved = cache.lookup(selection);
         let mut profile = hardware::profile(home).await;
         if let Ok(Some(bundle)) = &saved
@@ -284,11 +268,10 @@ async fn fetch(url: &Url, body: &Value) -> Result<Option<Reply>> {
 
 impl Bundle {
     pub fn resolve(&self, name: &ModelName) -> Result<Recipe> {
-        let (group, explicit) = ids(name);
+        let group = self.model.as_str();
         ensure!(
-            self.model.as_str() == group
-                && crate::recipe::in_group(group, self.recipe.as_str())
-                && explicit.is_none_or(|id| self.recipe.as_str() == id),
+            (name == &self.model || name == &self.recipe)
+                && crate::recipe::in_group(group, self.recipe.as_str()),
             "Unexpected recipe ID for {name}"
         );
         ensure!(
@@ -326,13 +309,42 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn sends_model_before_alias_expansion_and_preserves_explicit_recipe_and_pin() {
+    fn pull_and_up_use_cookup_by_default() {
+        let destination = |args: &[&str]| {
+            let cli = crate::Cli::try_parse_from(args).unwrap();
+            match cli.command {
+                crate::Action::Pull { registry, .. } | crate::Action::Up { registry, .. } => {
+                    registry.destination().unwrap()
+                }
+                _ => unreachable!(),
+            }
+        };
+        for verb in ["pull", "up"] {
+            for model in [
+                "qwen4",
+                "qwen4-mlx@abcdef012345",
+                "lfm3",
+                "qwen4-litert-q2",
+                "qwen4-litert-q3",
+                "new-family-small",
+            ] {
+                assert_eq!(
+                    destination(&["cook", verb, model]).unwrap().as_str(),
+                    "https://cookup.sh/api/v1/resolve"
+                );
+            }
+            assert!(destination(&["cook", verb, "qwen4", "--local"]).is_none());
+        }
+    }
+
+    #[test]
+    fn sends_the_requested_name_and_pin_without_guessing_the_group() {
         let automatic = request(&"qwen4".parse().unwrap(), json!({}));
         assert_eq!(automatic["model"], "qwen4");
         assert!(automatic.get("recipe").is_none() && automatic.get("version").is_none());
         let exact = request(&"qwen4-mlx@sha256:abcdef012345".parse().unwrap(), json!({}));
-        assert_eq!(exact["model"], "qwen4");
-        assert_eq!(exact["recipe"], "qwen4-mlx");
+        assert_eq!(exact["model"], "qwen4-mlx");
+        assert!(exact.get("recipe").is_none());
         assert_eq!(exact["version"], "abcdef012345");
     }
 
