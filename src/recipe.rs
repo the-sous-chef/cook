@@ -1,4 +1,8 @@
-use std::{fmt, path::Path, str::FromStr};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -122,6 +126,35 @@ impl fmt::Display for ModelName {
 
 pub const SHORT_VERSION: usize = 12;
 
+/// A bare name always goes through normal resolution. Never let a file
+/// in the working directory silently shadow a registry name.
+#[derive(Clone, Debug)]
+pub(crate) enum UpTarget {
+    Named(Selection),
+    File(PathBuf),
+}
+
+fn file_argument(value: &str) -> bool {
+    value.contains('/') || value.ends_with(".toml")
+}
+
+impl FromStr for UpTarget {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        if !file_argument(value) {
+            return value.parse().map(Self::Named);
+        }
+        let path = if let Some(relative) = value.strip_prefix("~/") {
+            PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?)
+                .join(relative.trim_start_matches('/'))
+        } else {
+            PathBuf::from(value)
+        };
+        Ok(Self::File(path))
+    }
+}
+
 /// A pin constrains selection. It never becomes part of a worker or file name.
 #[derive(Clone, Debug)]
 pub(crate) struct Selection {
@@ -133,6 +166,9 @@ impl FromStr for Selection {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, String> {
+        if file_argument(value) {
+            return Err("Use 'cook up <path>' to run a local cookbook directly".into());
+        }
         let Some((name, pin)) = value.split_once('@') else {
             return Ok(Self {
                 name: value.parse()?,
@@ -170,7 +206,10 @@ impl Selection {
         home: &Path,
         bundle: Option<&crate::registry::Bundle>,
     ) -> Result<(Recipe, Option<String>)> {
-        let recipe = Recipe::selected(home, &self.name, bundle)?;
+        let recipe = match bundle {
+            Some(bundle) => bundle.resolve(&self.name)?,
+            None => Recipe::load(home, &self.name)?,
+        };
         if let Some(pin) = &self.pin {
             ensure!(
                 recipe.version.starts_with(&format!("sha256:{pin}")),
@@ -407,18 +446,73 @@ enum Parent<'a> {
     Supplied(&'a str),
 }
 
-impl Recipe {
-    pub fn selected(
-        home: &Path,
-        name: &ModelName,
-        bundle: Option<&crate::registry::Bundle>,
-    ) -> Result<Self> {
-        match bundle {
-            Some(bundle) => bundle.resolve(name),
-            None => Self::load(home, name),
+/// Exact TOML bytes for the controller. A local file never needs a
+/// registry revision, a persistent override, or access to the CLI's cwd.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum RecipeInput {
+    Registry(Box<crate::registry::Bundle>),
+    File {
+        model_toml: String,
+        engine_toml: String,
+    },
+}
+
+impl RecipeInput {
+    pub fn read(path: &Path) -> Result<(ModelName, Self)> {
+        let filename = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .context("Expected a model cookbook filename")?;
+        let name = filename
+            .strip_suffix(".toml")
+            .unwrap_or(filename)
+            .parse::<ModelName>()
+            .map_err(anyhow::Error::msg)?;
+        let model_toml = security::read(path)?
+            .with_context(|| format!("Cookbook not found: {}", path.display()))?;
+        let model: ModelRecipe = toml::from_str(&model_toml)
+            .with_context(|| format!("Invalid cookbook {}", path.display()))?;
+        // Approve the filename before using it as a path. A checked-out
+        // models/<group>/... can supply its own matching engines/ parent.
+        let bundled = engines::definition(&model.extends)?;
+        let engines = std::path::absolute(path)?
+            .parent()
+            .and_then(Path::parent)
+            .filter(|dir| dir.ends_with("models"))
+            .and_then(Path::parent)
+            .map(|root| root.join("engines").join(&model.extends));
+        let engine_toml = match engines {
+            Some(parent) => security::read(&parent)?,
+            None => None,
         }
+        .unwrap_or_else(|| bundled.to_owned());
+        Ok((
+            name,
+            Self::File {
+                model_toml,
+                engine_toml,
+            },
+        ))
     }
 
+    pub fn resolve(&self, name: &ModelName) -> Result<Recipe> {
+        match self {
+            Self::Registry(bundle) => bundle.resolve(name),
+            Self::File {
+                model_toml,
+                engine_toml,
+            } => Recipe::parse(
+                name,
+                name.as_str(),
+                model_toml,
+                Parent::Supplied(engine_toml),
+            ),
+        }
+    }
+}
+
+impl Recipe {
     pub fn from_registry(
         name: &ModelName,
         group: &str,
@@ -755,6 +849,31 @@ mod tests {
                 .is_err()
         );
         assert!("lfm3@123456789abc".parse::<ModelName>().is_err());
+    }
+
+    #[test]
+    fn cookbook_path_captures_both_files_before_the_controller_loads_them() {
+        let root = tempfile::tempdir().unwrap();
+        let models = root.path().join("models/my-model");
+        let engines = root.path().join("engines");
+        security::private_dir(&models).unwrap();
+        security::private_dir(&engines).unwrap();
+        let file = models.join("my-model-test.toml");
+        security::write(&file, LFM3).unwrap();
+        let (name, standalone) = RecipeInput::read(&file).unwrap();
+        assert_eq!(name.as_str(), "my-model-test");
+        assert_eq!(
+            standalone.resolve(&name).unwrap().version,
+            version(LFM3, ENGINE)
+        );
+
+        let parent = format!("# Draft engine\n{ENGINE}");
+        security::write(&engines.join(ENGINE_FILE), &parent).unwrap();
+        let (name, input) = RecipeInput::read(&file).unwrap();
+        root.close().unwrap();
+        let recipe = input.resolve(&name).unwrap();
+        assert_eq!(recipe.id, "my-model-test");
+        assert_eq!(recipe.version, version(LFM3, &parent));
     }
 
     #[test]

@@ -118,6 +118,33 @@ if the version differs from the pin. If the active
 model uses a different version, run `cook down <name>` before switching.
 Use the name alone for the API and `cook down`.
 
+## Run a local cookbook
+
+To try a draft, pass a model TOML file directly to `cook up`. For example,
+from the Cook repository on Apple Silicon, copy a recipe and edit it in place.
+
+```sh
+cp -n cookbooks/models/qwen3/qwen3.toml ~/my-qwen.toml
+cook up ~/my-qwen.toml "Say hello"
+cook down my-qwen
+```
+
+Cook reads the file on each run, skips the registry and prepares missing
+weights and dependencies. You can omit the prompt to serve the model.
+Use the [filename stem](#local-overrides) for API requests, logs and
+`cook down`. After editing a loaded recipe, stop the model and run the
+same `cook up` command again.
+
+Use an absolute path, a relative path such as `./draft.toml`, or just
+`draft.toml` in the current directory. A bare name like `qwen3` still
+uses normal recipe lookup. `cook pull` accepts names only. You don't need
+`--local` for a file, and you can't combine a file with `--url`.
+
+For a file under `models/<group>/`, Cook looks for its `extends` file in
+the adjacent `engines/` directory alongside `models/`. Otherwise it uses
+the bundled engine definition. The usual engine checks apply. Running a
+file leaves the registry cache and named local overrides unchanged.
+
 ## Custom recipe sources
 
 For model names, `cook pull` and `cook up` query
@@ -574,7 +601,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `name` | Cook model name, such as `lfm3`. |
 | `recipe_id` | Resolved recipe filename stem, such as `qwen4-splash` for `qwen4`. |
 | `recipe_version` | Full [recipe version](#recipe-versions) recorded for this entry, or null if unknown. |
-| `custom_source` | True for a [registry recipe](#custom-recipe-sources). |
+| `custom_source` | True for a [registry recipe](#custom-recipe-sources) or a [cookbook loaded by path](#run-a-local-cookbook). |
 | `created` | When this model was first cached locally, as Unix seconds. |
 | `updated` | When cached artifacts or selected model metadata last changed, as Unix seconds. |
 | `last_used` | Most recent successful load or accepted inference, as Unix seconds; null if unknown or unused. |

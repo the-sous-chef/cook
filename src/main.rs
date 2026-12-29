@@ -32,7 +32,7 @@ use tokio::{
 };
 
 use lifetime::Ttl;
-use recipe::{ModelName, Selection};
+use recipe::{ModelName, RecipeInput, Selection, UpTarget};
 
 #[derive(Parser)]
 #[command(color = clap::ColorChoice::Never, version, about = "Run models from cookbooks. Use them anywhere")]
@@ -46,8 +46,9 @@ enum Action {
     /// Load a model and optionally generate one response
     #[command(aliases = ["load", "serve", "run"])]
     Up {
-        /// Model name, optionally followed by @version
-        model: Selection,
+        /// Model name, name@version, or path to a local model cookbook
+        #[arg(value_name = "MODEL_OR_PATH")]
+        model: UpTarget,
         #[command(flatten)]
         registry: registry::Registry,
         /// Prompt text or - to read stdin. Omit to load without generating
@@ -176,7 +177,7 @@ pub(crate) enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         recipe_version: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        bundle: Option<Box<registry::Bundle>>,
+        bundle: Option<RecipeInput>,
         #[serde(default)]
         progress: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -327,18 +328,17 @@ async fn run() -> Result<()> {
                 recipe,
                 pin,
                 bundle,
-            } = registry.resolve(&config.home, &model, quiet).await?;
+            } = registry.resolve_up(&config.home, &model, quiet).await?;
             let model = recipe.name.clone();
-            if bundle.is_none() {
+            if !matches!(bundle, Some(RecipeInput::Registry(_))) {
                 recipe.check_platform()?;
-            }
-            if bundle.is_none()
-                && !quiet
-                && let Some(warning) = recipe
-                    .requirements
-                    .ram_warning(requirements::physical_memory())
-            {
-                eprintln!("Warning for {model}. {warning}");
+                if !quiet
+                    && let Some(warning) = recipe
+                        .requirements
+                        .ram_warning(requirements::physical_memory())
+                {
+                    eprintln!("Warning for {model}. {warning}");
+                }
             }
             let ready =
                 prepare_model(&config, model, ModelAction::Load { ttl }, pin, bundle).await?;
@@ -409,7 +409,7 @@ async fn prepare_model(
     model: ModelName,
     action: ModelAction,
     recipe_version: Option<String>,
-    bundle: Option<Box<registry::Bundle>>,
+    bundle: Option<RecipeInput>,
 ) -> Result<String> {
     let (stream, _) = connect_or_launch(config).await?;
     exchange(
@@ -495,7 +495,7 @@ async fn send_request(mut stream: UnixStream, request: &impl Serialize) -> Resul
     bytes.push(b'\n');
     anyhow::ensure!(
         bytes.len() <= MAX_CONTROL_BYTES,
-        "Cook request too large. Check the length of your Hugging Face token."
+        "Cook request exceeds {MAX_CONTROL_BYTES} bytes. Check the size of your cookbook and Hugging Face token."
     );
     stream.write_all(&bytes).await?;
     drop(bytes);
@@ -543,6 +543,18 @@ async fn exchange(config: &Config, stream: UnixStream, request: Request) -> Resu
         response = send_request(UnixStream::connect(config.socket()).await?, &legacy).await?;
     }
     if !response.ok {
+        if matches!(
+            request,
+            Request::Model {
+                bundle: Some(RecipeInput::File { .. }),
+                ..
+            }
+        ) && response.message.starts_with("Invalid control request")
+        {
+            bail!(
+                "The running Cook server rejected the cookbook path. Run 'cook stop' and retry to start the updated server"
+            );
+        }
         if matches!(
             request,
             Request::Start { .. }

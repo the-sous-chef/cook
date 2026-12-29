@@ -3068,6 +3068,113 @@ async fn controller_checks_the_clients_full_recipe_version_before_download() {
 }
 
 #[tokio::test]
+async fn cookbook_path_loads_the_draft_directly_and_picks_up_edits_after_down() {
+    let fixture = Fixture::new().await;
+    let drafts = tempfile::tempdir().unwrap();
+    let group = drafts.path().join("models/lfm3");
+    let engines = drafts.path().join("engines");
+    fs::create_dir_all(&group).unwrap();
+    fs::create_dir(&engines).unwrap();
+    fs::write(
+        engines.join("vllm-metal.toml"),
+        concat!(
+            "# Draft parent\n",
+            include_str!("../cookbooks/engines/vllm-metal.toml")
+        ),
+    )
+    .unwrap();
+    let path = group.join("lfm3.toml");
+    let original = include_str!("../cookbooks/models/lfm3/lfm3.toml");
+    let draft = original.replace("max-model-len = 8192", "max-model-len = 4096");
+    fs::write(&path, &draft).unwrap();
+
+    let up = fixture
+        .client("up")
+        .current_dir(&group)
+        .args(["lfm3.toml", "hello"])
+        .output()
+        .await
+        .unwrap();
+    assert!(up.status.success(), "{up:?}");
+    assert_eq!(up.stdout, b"reply: hello\n");
+    let first = fixture.catalog().await;
+    assert_eq!(first[0]["name"], "lfm3");
+    assert_eq!(first[0]["context_length"], 4096);
+    assert_eq!(first[0]["custom_source"], true);
+    assert!(fixture.cached_snapshot().join("complete.json").exists());
+
+    // An absolute path must pick up the same parent file as the bare filename.
+    let same = fixture.client("up").arg(&path).output().await.unwrap();
+    assert!(same.status.success(), "{same:?}");
+    fs::write(&path, draft.replace("4096", "2048")).unwrap();
+    let conflict = fixture.client("up").arg(&path).output().await.unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("cook down lfm3"));
+    assert!(fixture.run("down").await.status.success());
+    let reload = fixture
+        .client("up")
+        .env("HOME", drafts.path())
+        .arg("~/models/lfm3/lfm3.toml")
+        .output()
+        .await
+        .unwrap();
+    assert!(reload.status.success(), "{reload:?}");
+    let second = fixture.catalog().await;
+    assert_eq!(second[0]["context_length"], 2048);
+    assert_ne!(first[0]["recipe_version"], second[0]["recipe_version"]);
+    assert!(!fixture.home.path().join("recipes").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.home.path().join("cookbooks/models/lfm3/lfm3.toml")).unwrap(),
+        original
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn cookbook_path_errors_stay_local_and_pull_requires_a_name() {
+    let drafts = tempfile::tempdir().unwrap();
+    let home = drafts.path().join("state");
+    fs::write(drafts.path().join("bad.toml"), "invalid = [").unwrap();
+    fs::write(
+        drafts.path().join("escape.toml"),
+        include_str!("../cookbooks/models/lfm3/lfm3.toml")
+            .replace("vllm-metal.toml", "../other.toml"),
+    )
+    .unwrap();
+    for (args, expected) in [
+        (vec!["up", "./missing"], "cookbook not found"),
+        (vec!["up", "bad.toml"], "invalid cookbook"),
+        (vec!["up", "./escape.toml"], "unsupported engine definition"),
+        (vec!["pull", "bad.toml"], "cook up <path>"),
+        (vec!["pull", "--local", "./missing"], "cook up <path>"),
+        (
+            vec![
+                "up",
+                "bad.toml",
+                "--url",
+                "http://127.0.0.1:1",
+                "--insecure",
+            ],
+            "cannot be used with --url",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cook"))
+            .args(args)
+            .current_dir(drafts.path())
+            .env("COOK_HOME", &home)
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        assert!(error.contains(expected), "{error}");
+        assert!(!home.join("recipes").exists());
+        assert!(!home.join("control.sock").exists());
+    }
+}
+
+#[tokio::test]
 async fn recipe_pins_check_local_definitions_and_active_workers_without_replacing_weights() {
     let fixture = Fixture::new().await;
     assert!(fixture.run("pull").await.status.success());

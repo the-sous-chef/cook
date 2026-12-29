@@ -28,7 +28,7 @@ use crate::{
     model,
     process::ProcessExit,
     progress::Transfer,
-    recipe::{Recipe, Source},
+    recipe::{Recipe, RecipeInput, Source},
     security,
 };
 
@@ -290,7 +290,16 @@ async fn handle(
         }) => {
             let run = !matches!(action, ModelAction::Pull);
             let prepare = async {
-                let recipe = Recipe::selected(&config.home, &model, bundle.as_deref())?;
+                if matches!(bundle, Some(RecipeInput::File { .. })) {
+                    anyhow::ensure!(
+                        run && recipe_version.is_some(),
+                        "A local cookbook requires a versioned load request"
+                    );
+                }
+                let recipe = match bundle {
+                    Some(input) => input.resolve(&model)?,
+                    None => Recipe::load(&config.home, &model)?,
+                };
                 if let Some(expected) = recipe_version {
                     anyhow::ensure!(
                         recipe.version == expected,

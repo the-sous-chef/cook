@@ -48,7 +48,9 @@ Use the filename alone.
 extends = "vllm-metal.toml"
 ```
 
-With a model name and `--local`, Cook reads [local overrides](cookbook.md#local-overrides) from
+To test one model file, [run it directly](cookbook.md#run-a-local-cookbook)
+with `cook up ./draft.toml`. With a model name and `--local`, Cook reads
+[local overrides](cookbook.md#local-overrides) from
 `COOK_HOME/cookbooks/`. The default location is
 `~/Library/Application Support/Cook/cookbooks/`.
 

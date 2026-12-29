@@ -37,6 +37,15 @@ use local or bundled recipes. To try a trusted development registry, run
 `cook pull qwen4 --url http://127.0.0.1:8000 --insecure`.
 Repeat both flags for `cook up`.
 
+To [test a local cookbook](docs/cookbook.md#run-a-local-cookbook), pass the
+model file directly to `cook up`. Cook skips the registry, downloads any
+missing weights and starts the model. The filename supplies the model name.
+
+```sh
+cook up ~/drafts/my-model.toml "Say hello"
+cook down my-model
+```
+
 ## Load a model or generate text
 
 ```sh

@@ -9,7 +9,7 @@ use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::recipe::{ModelName, Recipe, Selection};
+use crate::recipe::{ModelName, Recipe, RecipeInput, Selection, UpTarget};
 use serde_json::{Value, json};
 
 #[derive(clap::Args)]
@@ -85,7 +85,7 @@ fn request(selection: &Selection, profile: Value) -> Value {
 pub(crate) struct Resolved {
     pub recipe: Recipe,
     pub pin: Option<String>,
-    pub bundle: Option<Box<Bundle>>,
+    pub bundle: Option<RecipeInput>,
 }
 
 // Keep display metadata out of the controller frame and the verified cache.
@@ -122,6 +122,30 @@ fn printable(value: &str) -> String {
 }
 
 impl Registry {
+    pub async fn resolve_up(
+        &self,
+        home: &Path,
+        target: &UpTarget,
+        quiet: bool,
+    ) -> Result<Resolved> {
+        match target {
+            UpTarget::Named(selection) => self.resolve(home, selection, quiet).await,
+            UpTarget::File(path) => {
+                ensure!(
+                    self.url.is_none(),
+                    "A local cookbook cannot be used with --url"
+                );
+                let (name, input) = RecipeInput::read(path)?;
+                let recipe = input.resolve(&name)?;
+                Ok(Resolved {
+                    pin: Some(recipe.version.clone()),
+                    recipe,
+                    bundle: Some(input),
+                })
+            }
+        }
+    }
+
     fn destination(&self) -> Result<Option<Url>> {
         if let Some(base) = &self.url {
             ensure!(self.insecure, "A custom recipe URL requires --insecure");
@@ -217,7 +241,7 @@ impl Registry {
         Ok(Resolved {
             recipe,
             pin,
-            bundle: Some(bundle),
+            bundle: Some(RecipeInput::Registry(bundle)),
         })
     }
 }
