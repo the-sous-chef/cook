@@ -9,7 +9,7 @@ weight-bytes = 639_446_688
 context-bytes-per-token = 65_536
 
 [runtime]
-llama-cpp = "b13468"
+llama-cpp = "latest"
 
 [model]
 id = "Qwen/Qwen3-0.6B-GGUF"

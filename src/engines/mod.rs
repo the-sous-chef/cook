@@ -134,6 +134,7 @@ pub(crate) enum Stage {
 /// installed runtime and a compatible machine. Pulls still check the model.
 pub(crate) trait Engine: Send + Sync {
     fn name(&self) -> &'static str;
+    fn version(&self) -> &str;
     fn context_length(&self) -> Option<u32>;
     fn startup_timeout(&self) -> Duration;
     fn target(&self) -> &crate::requirements::Target;

@@ -26,12 +26,6 @@ const SERVER: &str = concat!(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct Runtime {
-    litert_lm: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Server {
     max_context: u32,
 }
@@ -51,10 +45,7 @@ impl LiteRtLm {
         server: toml::Table,
         model: &Source,
     ) -> Result<Self> {
-        let runtime: Runtime = runtime
-            .try_into()
-            .context("Invalid LiteRT-LM runtime settings")?;
-        let (project, target) = uv::Project::reviewed(NAME, ENGINE, parent, &runtime.litert_lm)?;
+        let (project, target, version) = uv::Project::reviewed(NAME, ENGINE, parent, &runtime)?;
         let server: Server = server
             .try_into()
             .context("Invalid LiteRT-LM server settings")?;
@@ -65,7 +56,7 @@ impl LiteRtLm {
         Ok(Self {
             target,
             project,
-            version: runtime.litert_lm,
+            version,
             file: model
                 .file
                 .clone()
@@ -78,6 +69,10 @@ impl LiteRtLm {
 impl Engine for LiteRtLm {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn version(&self) -> &str {
+        &self.version
     }
 
     fn context_length(&self) -> Option<u32> {
@@ -181,7 +176,7 @@ mod tests {
         assert!(NAME.parse::<ModelName>().is_err());
         assert!(resolve(RECIPE, &ENGINE.replace("pypi.org", "example.org")).is_err());
         for invalid in [
-            RECIPE.replace("0.22.0.dev20261225", "latest"),
+            RECIPE.replace("latest", "unsupported"),
             RECIPE.replace("32768", "0"),
             RECIPE.replace("32768", "1048577"),
             RECIPE.replace("[runtime]", "[runtime]\npython = '3.13'"),

@@ -39,6 +39,8 @@ pub(crate) struct ModelRecord {
     pub quantization: Option<Quantization>,
     pub engine: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_key: Option<String>,
     pub display_name: Option<String>,
     pub family: Option<String>,
@@ -680,6 +682,7 @@ fn snapshot_metadata(recipe: &Recipe, snapshot: &Path, home: &Path) -> Result<Mo
         context_length: context,
         quantization,
         engine: Some(recipe.engine.name().into()),
+        engine_version: Some(recipe.engine.version().to_owned()),
         runtime_key: Some(recipe.engine.project().cache_key()),
         display_name: declared.display_name.clone(),
         family: declared.family.clone(),
@@ -715,6 +718,7 @@ fn metadata_changed(a: &ModelRecord, b: &ModelRecord) -> bool {
         || a.context_length != b.context_length
         || a.quantization != b.quantization
         || a.engine != b.engine
+        || a.engine_version != b.engine_version
         || a.runtime_key != b.runtime_key
         || a.display_name != b.display_name
         || a.family != b.family

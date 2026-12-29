@@ -2733,6 +2733,7 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
     let mut recipe: toml::Value =
         toml::from_str(&fs::read_to_string(&recipe_path).unwrap()).unwrap();
     // Exercise the optional, explicit nightly index independently of the bundled pins.
+    recipe["runtime"] = parent["tool"]["cook"]["runtime"].clone();
     recipe["runtime"]["pytorch"]["index"] = "nightly-cpu".into();
     recipe["server"]
         .as_table_mut()
@@ -2882,8 +2883,11 @@ async fn parent_defaults_and_child_overrides_keep_the_reviewed_engine() {
 async fn recipes_cannot_choose_executable_code_or_escape_the_parent() {
     let fixture = Fixture::new().await;
     let path = fixture.home.path().join("cookbooks/models/lfm3/lfm3.toml");
-    let baseline: toml::Value =
+    let mut baseline: toml::Value =
         toml::from_str(include_str!("../cookbooks/models/lfm3/lfm3.toml")).unwrap();
+    let parent: toml::Value =
+        toml::from_str(include_str!("../cookbooks/engines/vllm-metal.toml")).unwrap();
+    baseline["runtime"] = parent["tool"]["cook"]["runtime"].clone();
     let mut cases = vec![];
     for field in [
         "args",

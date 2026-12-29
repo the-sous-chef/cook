@@ -10,7 +10,7 @@ weight-bytes = 35_184_587_040
 context-bytes-per-token = 65_536
 
 [runtime]
-llama-cpp = "b13468"
+llama-cpp = "latest"
 
 [model]
 id = "unsloth/Qwen4-35B-A3B-GGUF"

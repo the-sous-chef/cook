@@ -22,6 +22,29 @@ use crate::{
 // Large multi-shard models can take hours on a residential connection.
 pub(crate) const MAX_STARTUP: Duration = Duration::from_secs(4 * 60 * 60);
 
+/// The selector never enters an install command or cache key. The paired
+/// engine cookbook supplies the concrete release for this platform.
+pub(crate) fn check_version(engine: &str, request: &toml::Table, reviewed: &str) -> Result<()> {
+    ensure!(
+        !reviewed.is_empty() && reviewed != "latest",
+        "Missing exact {engine} release"
+    );
+    if request.is_empty() {
+        return Ok(());
+    }
+    let key = engine.replace('.', "-");
+    let requested = request
+        .get(&key)
+        .and_then(toml::Value::as_str)
+        .filter(|_| request.len() == 1)
+        .with_context(|| format!("Expected only {key} in [runtime]"))?;
+    ensure!(
+        requested == "latest" || requested == reviewed,
+        "Unsupported {engine} version. Expected latest or {reviewed}"
+    );
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Project<'a> {
     Uv(&'a uv::Project),

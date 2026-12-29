@@ -109,12 +109,6 @@ pub(super) async fn check_gpu(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct Runtime {
-    llama_cpp: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Server {
     max_context: u32,
 }
@@ -134,15 +128,7 @@ impl LlamaCpp {
         server: toml::Table,
         model: &Source,
     ) -> Result<Self> {
-        let (release, target) = Release::reviewed(NAME, definition, parent)?;
-        let runtime: Runtime = runtime
-            .try_into()
-            .context("Invalid llama.cpp runtime settings")?;
-        ensure!(
-            runtime.llama_cpp == release.version,
-            "Unsupported llama.cpp version. Expected {}",
-            release.version
-        );
+        let (release, target) = Release::reviewed(NAME, definition, parent, &runtime)?;
         let server: Server = server
             .try_into()
             .context("Invalid llama.cpp server settings")?;
@@ -164,6 +150,10 @@ impl LlamaCpp {
 impl Engine for LlamaCpp {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn version(&self) -> &str {
+        &self.release.version
     }
 
     fn context_length(&self) -> Option<u32> {
@@ -412,7 +402,7 @@ esac
             load().unwrap();
         }
         for invalid in [
-            RECIPE.replace("b13468", "latest"),
+            RECIPE.replace("latest", "unsupported"),
             RECIPE.replace("8192", "0"),
             RECIPE.replace("8192", "1048577"),
             RECIPE.replace("file =", "unknown ="),

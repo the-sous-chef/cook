@@ -10,7 +10,7 @@ disk-bytes = 34_384_266_513
 requires-ssd = true
 
 [runtime]
-basalt = "0.10.0"
+basalt = "latest"
 
 [model]
 id = "jesdga/Qwen4-35B-A3B-Basalt"

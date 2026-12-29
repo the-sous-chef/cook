@@ -24,12 +24,6 @@ pub(super) const ENGINE: &str = include_str!("../../../cookbooks/engines/basalt.
 const SERVER: &str = include_str!("server.py");
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Runtime {
-    basalt: String,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Server {
     max_context: u32,
@@ -50,15 +44,7 @@ impl Basalt {
         server: toml::Table,
         source: &Source,
     ) -> Result<Self> {
-        let (release, target) = Release::reviewed(NAME, ENGINE, parent)?;
-        let runtime: Runtime = runtime
-            .try_into()
-            .context("Invalid Basalt runtime settings")?;
-        ensure!(
-            runtime.basalt == release.version,
-            "Expected Basalt {}",
-            release.version
-        );
+        let (release, target) = Release::reviewed(NAME, ENGINE, parent, &runtime)?;
         let server: Server = server
             .try_into()
             .context("Invalid Basalt server settings")?;
@@ -83,6 +69,10 @@ impl Basalt {
 impl Engine for Basalt {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn version(&self) -> &str {
+        &self.release.version
     }
 
     fn context_length(&self) -> Option<u32> {
@@ -280,7 +270,7 @@ mod tests {
         }
         for bad in [
             RECIPE.replace(&format!("file = \"{file}\""), ""),
-            RECIPE.replace("0.10.0", "latest"),
+            RECIPE.replace("latest", "unsupported"),
             RECIPE.replace("int8", "--other"),
             RECIPE.replace("8192", "0"),
             RECIPE.replace("8192", "1048577"),

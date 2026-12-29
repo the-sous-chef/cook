@@ -116,6 +116,7 @@ struct Reply {
     warnings: Vec<String>,
     #[serde(rename = "engine")]
     _engine: Option<String>,
+    engine_version: Option<String>,
     #[serde(rename = "source")]
     _source: Option<String>,
     #[serde(rename = "download_bytes")]
@@ -229,6 +230,12 @@ impl Registry {
         let mut update = None;
         let (recipe, bundle, explanation, warnings) = if let Some(reply) = reply {
             let offered = selection.load(&reply.bundle)?;
+            if let Some(version) = &reply.engine_version {
+                ensure!(
+                    version == offered.engine.version(),
+                    "Registry engine version disagrees with the cookbook"
+                );
+            }
             let changed =
                 installed.filter(|old| old.version != offered.version || old.id != offered.id);
             if changed.is_some() && matches!(intent, Intent::Pull) {
@@ -314,6 +321,16 @@ fn describe_update(current: &Recipe, new: &Recipe) -> String {
     let new_engine = new.engine.name();
     if old_engine != new_engine {
         return format!("The default engine for {name} changed from {old_engine} to {new_engine}.");
+    }
+    if current.engine.version() != new.engine.version() {
+        return format!(
+            "A new cookbook version for {name} updates {new_engine} from {} to {}.",
+            current.engine.version(),
+            new.engine.version()
+        );
+    }
+    if current.engine.project().cache_key() != new.engine.project().cache_key() {
+        return format!("A new cookbook version for {name} updates the {new_engine} runtime.");
     }
     if let (Some(old), Some(new)) = (
         &current.model.metadata.quantization,

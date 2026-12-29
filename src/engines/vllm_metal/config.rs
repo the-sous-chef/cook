@@ -14,21 +14,34 @@ impl VllmMetal {
         server: toml::Table,
     ) -> Result<Self> {
         let mut parent: toml::Value = toml::from_str(ENGINE)?;
-        let mut settings = take_server_settings(&mut parent)?;
+        let mut settings = take_settings(&mut parent, "server")?;
+        let mut defaults = take_settings(&mut parent, "runtime")?;
         if let Some(contents) = parent_override {
             let mut local: toml::Value =
                 toml::from_str(&contents).with_context(|| format!("Invalid {FILE}"))?;
-            let overrides = take_server_settings(&mut local)?;
+            let overrides = take_settings(&mut local, "server")?;
+            // The same validated wheel and Python pins may come from the
+            // paired engine or an explicit model recipe. Never merge them.
+            defaults = take_settings(&mut local, "runtime")?;
             ensure!(
                 local == parent,
-                "{FILE} may only override [tool.cook.server]; engine sources and security settings are protected"
+                "{FILE} engine sources and security settings are protected"
             );
             settings.extend(overrides);
         }
 
-        let runtime: Runtime = runtime
-            .try_into()
-            .context("Invalid vLLM runtime settings")?;
+        let runtime: Runtime =
+            if runtime.is_empty() || runtime.get(NAME).is_some_and(toml::Value::is_str) {
+                let reviewed: Runtime = defaults
+                    .try_into()
+                    .context("Missing or invalid vLLM-Metal engine runtime")?;
+                crate::runtime::check_version(NAME, &runtime, &reviewed.metal.version)?;
+                reviewed
+            } else {
+                runtime
+                    .try_into()
+                    .context("Invalid vLLM runtime settings")?
+            };
         let target = crate::requirements::Target::read(&parent)?;
         runtime.validate(target.macos_floor()?)?;
         settings.extend(server);
@@ -124,16 +137,16 @@ enum PytorchIndex {
     NightlyCpu,
 }
 
-fn take_server_settings(parent: &mut toml::Value) -> Result<toml::Table> {
+fn take_settings(parent: &mut toml::Value, key: &str) -> Result<toml::Table> {
     let settings = parent
         .get_mut("tool")
         .and_then(|tool| tool.get_mut("cook"))
         .and_then(toml::Value::as_table_mut)
-        .and_then(|cook| cook.remove("server"));
+        .and_then(|cook| cook.remove(key));
     match settings {
         Some(toml::Value::Table(table)) => Ok(table),
         None => Ok(toml::Table::new()),
-        Some(_) => bail!("Engine server defaults must be a table"),
+        Some(_) => bail!("Engine {key} defaults must be a table"),
     }
 }
 
@@ -309,10 +322,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exact_wheels_match_latest_and_cannot_be_mixed_with_the_selector() -> Result<()> {
+        let mut parent: toml::Value = toml::from_str(ENGINE)?;
+        let mut pins = take_settings(&mut parent, "runtime")?;
+        let resolve = |parent, runtime| VllmMetal::resolve(parent, runtime, toml::Table::new());
+        let latest = resolve(None, toml::toml! { vllm-metal = "latest" })?;
+        // Fully pinned recipes are self-contained, even with an engine
+        // cookbook that has no default wheel selection.
+        let no_default = toml::to_string(&parent)?;
+        let pinned = resolve(Some(no_default.clone()), pins.clone())?;
+        assert_eq!(latest.project, pinned.project);
+        assert!(resolve(Some(no_default), toml::Table::new()).is_err());
+        pins.insert("vllm-metal".into(), "latest".into());
+        assert!(resolve(None, pins).is_err());
+        let bad = ENGINE.replace("cp312-cp312", "cp313-cp313");
+        assert!(resolve(Some(bad), toml::Table::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn wheel_must_fit_the_parent_platform_even_at_minor_versions() {
-        let mut child: toml::Value =
-            toml::from_str(include_str!("../../../cookbooks/models/lfm3/lfm3.toml")).unwrap();
-        let runtime = child["runtime"].as_table_mut().unwrap();
+        let mut parent: toml::Value = toml::from_str(ENGINE).unwrap();
+        let runtime = parent["tool"]["cook"]["runtime"].as_table_mut().unwrap();
         let wheel = &mut runtime["vllm-metal"]["wheel"];
         *wheel = wheel.as_str().unwrap().replace("15_0", "15_1").into();
         let error = VllmMetal::resolve(None, runtime.clone(), toml::Table::new())

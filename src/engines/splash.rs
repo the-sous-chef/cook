@@ -14,12 +14,6 @@ pub(super) const FILE: &str = "splash.toml";
 pub(super) const ENGINE: &str = include_str!("../../cookbooks/engines/splash.toml");
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Runtime {
-    splash: String,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Server {
     max_context: u32,
@@ -37,15 +31,7 @@ impl Splash {
         runtime: toml::Table,
         server: toml::Table,
     ) -> Result<Self> {
-        let (release, target) = Release::reviewed("Splash", ENGINE, parent)?;
-        let runtime: Runtime = runtime
-            .try_into()
-            .context("Invalid Splash runtime settings")?;
-        ensure!(
-            runtime.splash == release.version,
-            "Unsupported Splash version. Expected {}",
-            release.version
-        );
+        let (release, target) = Release::reviewed(NAME, ENGINE, parent, &runtime)?;
         let server: Server = server
             .try_into()
             .context("Invalid Splash server settings")?;
@@ -64,6 +50,10 @@ impl Splash {
 impl Engine for Splash {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn version(&self) -> &str {
+        &self.release.version
     }
 
     fn context_length(&self) -> Option<u32> {
@@ -244,7 +234,7 @@ mod tests {
         let recipe = models.join("small.toml");
         let good = include_str!("../../cookbooks/models/qwen4/qwen4-splash.toml");
         for invalid in [
-            good.replace("1.8.2", "latest"),
+            good.replace("latest", "unsupported"),
             good.replace("32768", "0"),
             good.replace("32768", "1048577"),
             good.replace("[draft]", "[other]"),

@@ -30,6 +30,10 @@ impl Engine for VllmMetal {
         NAME
     }
 
+    fn version(&self) -> &str {
+        &self.runtime.metal.version
+    }
+
     fn context_length(&self) -> Option<u32> {
         self.server.max_model_len
     }

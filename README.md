@@ -48,6 +48,11 @@ After a successful update, Cook removes replaced weights, drafts and engine
 runtimes once no installed model or active job needs them. Cook keeps
 earlier cookbook versions.
 
+The model recipes follow the [reviewed engine release](docs/cookbook.md#runtime-pins)
+with `latest`. Compatible recipes share one installation. For example,
+Qwen3 and Qwen4 Unsloth use the same llama.cpp build on a Mac. Compare
+`engine_version` and `runtime_key` in `cook models --json`.
+
 To [test a local cookbook](docs/cookbook.md#run-a-local-cookbook), pass the
 model file directly to `cook up`. Cook skips the registry, downloads any
 missing weights and starts the model. The filename supplies the model name.

@@ -244,6 +244,7 @@ struct ModelRecipe {
     requirements: Requirements,
     model: Model,
     draft: Option<Source>,
+    #[serde(default)]
     runtime: toml::Table,
     #[serde(default)]
     server: toml::Table,
@@ -743,6 +744,37 @@ mod tests {
     const ENGINE: &str = include_str!("../cookbooks/engines/vllm-metal.toml");
     const ENGINE_FILE: &str = "vllm-metal.toml";
     const ENGINE_DIR: &str = "cookbooks/engines";
+
+    #[test]
+    fn latest_omitted_and_exact_releases_share_the_same_installation() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut runtimes = std::collections::HashMap::new();
+        let unsloth = include_str!("../cookbooks/models/qwen4/qwen4-unsloth.toml");
+        for &(id, text) in BUNDLED.iter().chain(&[("qwen4-unsloth", unsloth)]) {
+            let name = id.parse().unwrap();
+            let load = |model: &str| Recipe::parse(&name, id, model, Parent::Local(home.path()));
+            let selected = load(text)?;
+            let engine = selected.engine.name();
+            let release = selected.engine.version();
+            assert_ne!(release, "latest");
+            let mut child: toml::Table = toml::from_str(text)?;
+            let key = engine.replace('.', "-");
+            assert_eq!(child["runtime"][&key].as_str(), Some("latest"));
+            child.remove("runtime");
+            for variant in [toml::to_string(&child)?, text.replace("latest", release)] {
+                let other = load(&variant)?;
+                assert_ne!(selected.version, other.version);
+                assert_eq!(other.engine.version(), release);
+                assert_eq!(other.engine.project(), selected.engine.project());
+            }
+            assert!(load(&text.replace("latest", "not-reviewed")).is_err());
+            let cache = selected.engine.project().cache_key();
+            if let Some(earlier) = runtimes.insert(engine, cache.clone()) {
+                assert_eq!(earlier, cache);
+            }
+        }
+        Ok(())
+    }
 
     fn arguments(recipe: &Recipe, home: &Path) -> Vec<String> {
         let runtime = Environment {

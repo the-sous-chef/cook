@@ -19,13 +19,14 @@ pub(crate) struct Project {
 }
 
 impl Project {
-    /// These engines accept only the reviewed project and one fixed version.
+    /// Read the concrete version from the approved project for both the
+    /// environment identity and the installed package check.
     pub fn reviewed(
         engine: &str,
         bundled: &str,
         parent: Option<String>,
-        version: &str,
-    ) -> Result<(Self, crate::requirements::Target)> {
+        request: &toml::Table,
+    ) -> Result<(Self, crate::requirements::Target, String)> {
         let mut project: toml::Value = toml::from_str(bundled)?;
         if let Some(local) = parent {
             ensure!(
@@ -33,14 +34,14 @@ impl Project {
                 "{engine} engine sources and security settings are protected"
             );
         }
-        let expected = project["tool"]["cook"]["version"].as_str().unwrap();
-        ensure!(
-            version == expected,
-            "Unsupported {engine} version. Expected {expected}"
-        );
+        let version = project["tool"]["cook"]["version"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        crate::runtime::check_version(engine, request, &version)?;
         let target = crate::requirements::Target::read(&project)?;
         project["tool"].as_table_mut().unwrap().remove("cook");
-        Ok((Self::new(engine, version, &project)?, target))
+        Ok((Self::new(engine, &version, &project)?, target, version))
     }
 
     pub fn new(engine: &str, version: &str, project: &toml::Value) -> Result<Self> {

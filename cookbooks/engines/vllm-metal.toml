@@ -1,5 +1,5 @@
 # Shared vLLM-Metal mechanics for Apple Silicon.
-# Versions, compatibility workarounds, and model tuning belong in child recipes.
+# The reviewed default is shared by all models that follow this runtime.
 [project]
 name = "cook-vllm-metal"
 # Virtual project metadata, not a vLLM deployment version.
@@ -17,7 +17,7 @@ default = true
 [tool.cook]
 engine = "vllm-metal"
 
-# Package identities and release origins are protected; children choose artifacts.
+# Package identities and release origins are protected.
 [tool.cook.sources]
 vllm = "https://github.com/vllm-project/vllm/releases/download"
 vllm-metal = "https://github.com/vllm-project/vllm-metal/releases/download"
@@ -27,3 +27,26 @@ os = "macos"
 arch = "aarch64"
 minimum-os = "15.0"
 prerequisites = ["uv"]
+
+# Installation source: https://github.com/vllm-project/vllm-metal/blob/v0.34.0/install.sh
+[tool.cook.runtime]
+python = "3.12"
+# This release's CPU wheel declares Linux-only Triton artifacts.
+exclude-triton = true
+
+[tool.cook.runtime.vllm]
+version = "0.34.0"
+wheel = "vllm-0.34.0+cpu-cp38-abi3-macosx_11_0_arm64.whl"
+sha256 = "cd0abe2a9d698bc0bef36ac9aa38da34307c53572ddee60ca35faef280af99d2"
+
+[tool.cook.runtime.vllm-metal]
+version = "0.34.0"
+wheel = "vllm_metal-0.34.0-cp312-cp312-macosx_15_0_arm64.whl"
+sha256 = "27141e0134e92358b494b3609df3a3f4be611852a9201b34ad7dbc0cbad8029f"
+
+# Use stable wheels so a new Cook home does not depend on expiring nightlies.
+[tool.cook.runtime.pytorch]
+index = "pypi"
+torch = "2.14.0"
+torchvision = "0.29.2"
+torchaudio = "2.11.1"

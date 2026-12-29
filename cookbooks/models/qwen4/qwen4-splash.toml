@@ -9,7 +9,7 @@ weight-bytes = 32_945_284_113
 context-bytes-per-token = 65_536
 
 [runtime]
-splash = "1.8.2"
+splash = "latest"
 
 [model]
 id = "mlx-community/Qwen4-35B-A3B-4bit"

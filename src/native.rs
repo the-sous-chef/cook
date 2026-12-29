@@ -37,6 +37,7 @@ impl Release {
         engine: &str,
         definition: &str,
         parent: Option<String>,
+        request: &toml::Table,
     ) -> Result<(Self, Target)> {
         let bundled: toml::Value = toml::from_str(definition)?;
         if let Some(local) = parent {
@@ -53,7 +54,9 @@ impl Release {
                 .get(std::env::consts::ARCH)
                 .with_context(|| format!("No {engine} release for {}", std::env::consts::ARCH))?
         };
-        Ok((release.clone().try_into()?, Target::read(&bundled)?))
+        let release: Self = release.clone().try_into()?;
+        crate::runtime::check_version(engine, request, &release.version)?;
+        Ok((release, Target::read(&bundled)?))
     }
 
     pub fn cache_key(&self) -> String {

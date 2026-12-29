@@ -89,6 +89,8 @@ impl Cook {
 #[ignore = "runs real LFM3 inference and may download model weights and a Python runtime"]
 async fn macos_lfm3() -> Result<()> {
     let recipe: toml::Value = toml::from_str(include_str!("../cookbooks/models/lfm3/lfm3.toml"))?;
+    let engine: toml::Value = toml::from_str(include_str!("../cookbooks/engines/vllm-metal.toml"))?;
+    let runtime = &engine["tool"]["cook"]["runtime"];
     for (program, args) in [
         (
             "sysctl",
@@ -103,8 +105,8 @@ async fn macos_lfm3() -> Result<()> {
     }
     eprintln!(
         "cookbooks/models/lfm3/lfm3.toml, vLLM {}, vLLM-Metal {}, {} at {}",
-        recipe["runtime"]["vllm"]["version"],
-        recipe["runtime"]["vllm-metal"]["version"],
+        runtime["vllm"]["version"],
+        runtime["vllm-metal"]["version"],
         recipe["model"]["id"],
         recipe["model"]["revision"]
     );

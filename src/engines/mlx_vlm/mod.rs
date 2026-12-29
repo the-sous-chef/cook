@@ -20,12 +20,6 @@ const SERVER: &str = concat!(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct Runtime {
-    mlx_vlm: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Server {
     max_context: u32,
 }
@@ -43,10 +37,7 @@ impl MlxVlm {
         runtime: toml::Table,
         server: toml::Table,
     ) -> Result<Self> {
-        let runtime: Runtime = runtime
-            .try_into()
-            .context("Invalid MLX-VLM runtime settings")?;
-        let (project, target) = uv::Project::reviewed(NAME, ENGINE, parent, &runtime.mlx_vlm)?;
+        let (project, target, version) = uv::Project::reviewed(NAME, ENGINE, parent, &runtime)?;
         let server: Server = server
             .try_into()
             .context("Invalid MLX-VLM server settings")?;
@@ -57,7 +48,7 @@ impl MlxVlm {
         Ok(Self {
             target,
             project,
-            version: runtime.mlx_vlm,
+            version,
             max_context: server.max_context,
         })
     }
@@ -66,6 +57,10 @@ impl MlxVlm {
 impl Engine for MlxVlm {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn version(&self) -> &str {
+        &self.version
     }
 
     fn context_length(&self) -> Option<u32> {
@@ -175,7 +170,7 @@ mod tests {
         let name = "custom".parse().unwrap();
         let path = models.join("custom.toml");
         for invalid in [
-            RECIPE.replace("0.8.6", "latest"),
+            RECIPE.replace("latest", "unsupported"),
             RECIPE.replace("32768", "0"),
             RECIPE.replace("32768", "1048577"),
             RECIPE.replace("[runtime]", "[runtime]\nurl = 'https://example.com'"),

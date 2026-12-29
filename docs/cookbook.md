@@ -79,17 +79,12 @@ The vLLM-Metal files divide responsibilities as follows.
 
 | Parent | Child |
 | --- | --- |
-| Engine identity, Apple Silicon target and minimum macOS version | Python version and model resource requirements |
-| Approved vLLM and vLLM-Metal release origins | Exact release versions, wheel filenames, and SHA-256 hashes |
-| Default PyPI index and isolated uv project | Optional PyTorch version overrides and approved index selection |
-| Optional server defaults | Release-specific workarounds such as the Triton exclusion |
-| Known vLLM execution handler and security boundary | Model revision, context, memory use, and reasoning parser |
-| | Model identity, license, dates, modalities, capabilities, limits, and supported APIs |
+| Engine identity, target and approved package sources | Model revision, metadata and resource requirements |
+| Shared Python, wheel and PyTorch pins under `[tool.cook.runtime]` | `vllm-metal = "latest"` or a complete compatible set of pins |
+| Optional server defaults | Context, memory use and reasoning parser |
 
-The parent's `project.version` is virtual uv project metadata, not an engine
-version. There are no Python, vLLM, Metal, or PyTorch deployment pins in the
-parent. Security policy lives in the known engine handler and is enforced
-independently of the selected release versions.
+The parent's `project.version` identifies the local uv project. The
+Metal wheel version identifies the engine release.
 
 ## Recipe versions
 
@@ -228,7 +223,8 @@ before any weights or runtimes download. RAM estimates remain advisory.
 
 The JSON response contains the model group in `model`, the filename
 stem in `recipe`, the 40-digit Git commit in `catalog_revision` and the
-combined `version`. Both `cookbook.model` and `cookbook.engine` contain
+combined `version`. Cook checks the reported `engine_version` against the
+release resolved from the files. Both `cookbook.model` and `cookbook.engine` contain
 the exact `toml` string and its lowercase `sha256` hex digest. Cook and
 its controller verify both files, the version and the usual engine
 restrictions. The reported commit is metadata supplied by the source.
@@ -252,8 +248,33 @@ and engine are available. `pull` prepares only the recipe and weights.
 
 ## Runtime pins
 
-The vLLM-Metal child declares its exact combination in `[runtime]`, `[runtime.vllm]`,
-`[runtime.vllm-metal]`, and optionally `[runtime.pytorch]`. Each engine package
+Use `latest` to follow the reviewed build in the paired engine file.
+Omitting `[runtime]` has the same effect.
+
+```toml
+extends = "llama.cpp.toml"
+
+[runtime]
+llama-cpp = "latest"
+```
+
+Cook resolves the release for the host architecture from that pair.
+It never searches upstream for a newer build. The exact engine file is
+part of the recipe version, so a historical `@version` keeps its original
+release. A named `run` or `up` reports changes. Use `pull` to adopt the new
+pair. The next load installs the runtime only if needed.
+
+For an explicit compatibility requirement, replace `latest` with the
+exact reviewed version. A mismatch fails before installation. Native
+archives and the MLX-VLM and LiteRT-LM projects must still match a
+definition supported by the installed Cook build. Updating those protected
+definitions requires an updated Cook binary.
+
+The [vLLM-Metal parent](../cookbooks/engines/vllm-metal.toml) contains
+the complete tested environment. A model can instead supply its own
+complete combination in `[runtime]`, `[runtime.vllm]`,
+`[runtime.vllm-metal]` and optionally `[runtime.pytorch]`. Cook rejects
+mixing a selector with individual overrides. Each engine package
 has a version, wheel basename, and SHA-256 hash. Cook constructs download URLs
 under the parent's approved GitHub release origins. The child cannot supply
 arbitrary source URLs, package names, commands, or Python modules.
@@ -263,8 +284,8 @@ release, Apple Silicon target, and selected Python ABI; the engine parent's mini
 macOS version cannot be below the wheel requirements. Optional PyTorch pins
 are limited to torch, torchvision, and torchaudio with `pypi` or `nightly-cpu`
 index selection. The nightly index is explicit and unavailable to other
-packages. Installed vLLM and Metal versions are checked against the child's
-pins before startup, rather than against versions hard-coded in Cook.
+packages. Cook checks the installed vLLM and Metal versions against the
+resolved pins before startup.
 
 A different set of pins selects a different cached runtime without rebuilding
 Cook. Recipe authors must choose a compatible, supported combination. If a
@@ -291,8 +312,9 @@ lowercase letters, digits, periods, hyphens, and underscores. Cook reserves
 
 For vLLM-Metal, all server fields are optional. Cook uses the value in the model recipe
 first. If the recipe omits the field, Cook checks `[tool.cook.server]`
-in the local parent file. All other sections of the local parent file must
-match the parent file that comes with Cook.
+in the local parent file. Cook validates `[tool.cook.runtime]` using the
+same rules as explicit model pins. All other sections must match the
+parent file that comes with Cook.
 
 | Server setting | Accepted values |
 | --- | --- |
@@ -397,8 +419,8 @@ with `uv` and managed Python 3.12. Cook runs `basalt doctor` before loading
 the model. An embedded adapter serves Basalt's API on the private Unix
 socket and reports readiness when the model has loaded.
 
-For vLLM-Metal, Cook combines the common engine mechanics with validated child pins into a
-private cached `pyproject.toml` and runs uv on the user's machine. A private
+For vLLM-Metal, Cook writes the shared or explicitly pinned dependencies
+to a private cached `pyproject.toml` and runs uv on the user's machine. A private
 `uv.toml` supplies the approved indexes instead of discovering unrelated uv
 configuration. Model identity and serving overrides do not affect installation.
 
@@ -624,6 +646,7 @@ The native `GET /models` endpoint returns an array of model records in that same
 | `recipe_version` | Full [recipe version](#recipe-versions) recorded for this entry, or null if unknown. |
 | `running_version` | Version serving requests, or null when no worker is ready. It can differ from `recipe_version` after a pull. |
 | `runtime_key` | Cache key for the installed recipe's engine environment, when known. A pull can record this before the first load prepares the runtime. |
+| `engine_version` | Exact engine release selected by the installed recipe, when known. Two models share an installation when their runtime keys match. |
 | `custom_source` | True for a [registry recipe](#custom-recipe-sources) or a [cookbook loaded by path](#run-a-local-cookbook). |
 | `created` | When this model was first cached locally, as Unix seconds. |
 | `updated` | When cached artifacts or selected model metadata last changed, as Unix seconds. |

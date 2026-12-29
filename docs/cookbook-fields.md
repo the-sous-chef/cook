@@ -7,8 +7,8 @@ Each model pairs a recipe with an engine definition.
 
 | File | Purpose |
 | --- | --- |
-| [`cookbooks/models/lfm3/lfm3.toml`](../cookbooks/models/lfm3/lfm3.toml) | The model recipe selects the model and the software versions. It also sets limits for the server. |
-| [`cookbooks/engines/vllm-metal.toml`](../cookbooks/engines/vllm-metal.toml) | The parent file defines the engine, the platform, and the package sources. It can also set server defaults. |
+| [`cookbooks/models/lfm3/lfm3.toml`](../cookbooks/models/lfm3/lfm3.toml) | The model follows the shared vLLM-Metal release and sets server limits. |
+| [`cookbooks/engines/vllm-metal.toml`](../cookbooks/engines/vllm-metal.toml) | The parent defines the platform, package sources, Python version, wheels and PyTorch pins. It can also set server defaults. |
 | [`cookbooks/models/qwen3/qwen3.toml`](../cookbooks/models/qwen3/qwen3.toml) | The recipe selects a single GGUF file, llama.cpp build, and context. |
 | [`cookbooks/engines/llama.cpp.toml`](../cookbooks/engines/llama.cpp.toml) | The parent pins the Apple Silicon release of llama.cpp and its checksum. |
 | [`cookbooks/models/qwen4/qwen4-splash.toml`](../cookbooks/models/qwen4/qwen4-splash.toml) | The recipe selects the target, draft, Splash version, and context. |
@@ -55,7 +55,8 @@ the full model path, such as `cook up ./models/lfm3/lfm3.toml`.
 
 - A local `models/lfm3/lfm3.toml` replaces the entire model recipe. A file with only a
   `[server]` section is incomplete.
-- A local `engines/vllm-metal.toml` can change only `[tool.cook.server]`. All
+- A local `engines/vllm-metal.toml` can set `[tool.cook.server]` and a
+  complete validated `[tool.cook.runtime]`. All
   [other sections](#protected-parent-fields) must match the parent file that
   comes with Cook.
 
@@ -209,7 +210,7 @@ or omit it if unknown. Run `cook up ./small.toml` to load it.
 extends = "llama.cpp.toml"
 
 [runtime]
-llama-cpp = "b13468"
+llama-cpp = "latest"
 
 [model]
 id = "Qwen/Qwen3-0.6B-GGUF"
@@ -225,7 +226,7 @@ max-context = 8192
 
 | Required field | Accepted value |
 | --- | --- |
-| `runtime.llama-cpp` | The build in the bundled parent, currently [`b13468`](https://github.com/ggml-org/llama.cpp/releases/tag/b13468) |
+| `runtime.llama-cpp` | `"latest"` or the reviewed build, currently [`b13468`](https://github.com/ggml-org/llama.cpp/releases/tag/b13468) |
 | `model.id`, `model.revision` | Repository and commit as described under [model files](#model-files) |
 | `model.file` | Repository-relative path to the GGUF or its first shard. Use up to 200 ASCII characters including `/` separators and the `.gguf` suffix. Each component starts with a letter or digit and may contain letters, digits, periods, hyphens and underscores. Consecutive periods are forbidden. |
 | `server.max-context` | 1 to 1048576 tokens shared by the input and answer. Choose a size that fits the model and available memory. |
@@ -265,7 +266,7 @@ or later. Install `uv` for Cook's private Python 3.12 environment.
 | Required field | Accepted value |
 | --- | --- |
 | `extends` | `"litert-lm.toml"` |
-| `runtime.litert-lm` | `"0.22.0.dev20261225"` |
+| `runtime.litert-lm` | `"latest"` or `"0.22.0.dev20261225"` |
 | `model.file` | One `.litertlm` filename in the repository root. Use up to 200 ASCII letters, digits, underscores, hyphens and periods. Start with a letter or digit and avoid consecutive periods. |
 | `server.max-context` | 1 to 1,048,576 tokens, subject to the model's context capacity. Both Qwen4 recipes use 32,768. |
 
@@ -299,7 +300,7 @@ and libstdc++ with `GLIBCXX_3.4.32`. Cook clears `LD_LIBRARY_PATH`.
 | Field | Accepted value |
 | --- | --- |
 | `extends` | `"basalt.toml"` |
-| `runtime.basalt` | `"0.10.0"` |
+| `runtime.basalt` | `"latest"` or `"0.10.0"` |
 | `model.file` | A single Basalt v2 pack in the repository root. Use up to 200 ASCII characters including the `.basalt` suffix. Start with a letter or digit. Letters, digits, underscores, hyphens and periods are allowed. Consecutive periods are forbidden. |
 | `server.max-context` | Required token limit from 1 to 1,048,576. The bundled recipe uses 8,192. |
 | `server.kv` | Optional KV cache precision. Choose `"int8"`, `"fp16"` or `"nvfp4"`. The bundled recipe uses `"int8"`. |
@@ -316,7 +317,7 @@ must match the [bundled parent](../cookbooks/engines/mlx-vlm.toml).
 | Required field | Accepted value |
 | --- | --- |
 | `extends` | `"mlx-vlm.toml"` |
-| `runtime.mlx-vlm` | `"0.8.6"` |
+| `runtime.mlx-vlm` | `"latest"` or `"0.8.6"` |
 | `model.id`, `model.revision` | A pinned 4-bit affine MLX Qwen4-35B-A3B safetensors snapshot with tokenizer files and `chat_template.jinja` |
 | `server.max-context` | 1 to 1,048,576 tokens for the prompt and answer together. The bundled recipe uses 32,768. |
 
@@ -335,7 +336,7 @@ URL and SHA-256 checksum in `[tool.cook.release]`.
 
 | Field | Accepted value |
 | --- | --- |
-| `runtime.splash` | The reviewed release version, currently `"1.8.2"` |
+| `runtime.splash` | `"latest"` or `"1.8.2"` |
 | `model.id`, `model.revision` | Target repository and immutable revision |
 | `draft.id`, `draft.revision` | A separate repository and revision following the same [source rules](#model-files) |
 | `server.max-context` | 1 to 1048576 tokens, configured at 32768 in the bundled recipe |
@@ -389,6 +390,17 @@ recipe. The LFM3 chat template enables thinking by default.
 
 ## Runtime
 
+For every engine, `"latest"` selects the reviewed release in the paired
+engine file. It is the default if you omit `[runtime]`. Use the exact
+release only when a recipe requires that version. Cook rejects a mismatched
+pin. See [runtime pins](cookbook.md#runtime-pins) for update behavior.
+
+LFM3 uses `vllm-metal = "latest"`. The following fields describe the
+complete environment under `[tool.cook.runtime]` in the engine file.
+To supply a different tested environment in a model file, replace the
+selector with the whole configuration under `[runtime]`, including its
+nested tables. Partial overrides are invalid.
+
 The vLLM-Metal runtime is the Python environment that runs the engine. Cook uses
 `uv` to install Python and the packages. A change to a server field does
 not require a new runtime.
@@ -404,7 +416,7 @@ The `[runtime]` section contains these fields.
 
 ### Engine packages
 
-The recipe requires `[runtime.vllm]` and `[runtime.vllm-metal]`. The first
+An explicit environment requires `[runtime.vllm]` and `[runtime.vllm-metal]`. The first
 section selects vLLM. The second section selects the Metal plugin for
 Apple Silicon.
 
@@ -533,9 +545,8 @@ the catalog shows the smaller of that limit and the server limit.
 
 ## Protected parent fields
 
-Cook rejects changes to these fields in a local vLLM-Metal parent file. The
-[server settings](#server-settings) are the only fields that you can change
-in that file.
+Cook protects the following vLLM-Metal parent fields independently of
+the [server settings](#server-settings) and [runtime pins](#runtime).
 
 | Section | Field | Meaning |
 | --- | --- | --- |

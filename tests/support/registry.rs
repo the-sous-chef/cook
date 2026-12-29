@@ -273,11 +273,23 @@ async fn runtime_update_waits_for_the_last_worker_and_installed_model() {
         assert!(fixture.up("lfm3").await.status.success());
         let runtime = fixture.runtime();
         let home = fixture.home.path();
-        let recipe = home.join("cookbooks/models/lfm3/lfm3.toml");
-        fs::write(&recipe, CHILD.replace("2.14.0", "2.14.1")).unwrap();
+        // Only the engine cookbook changed. The installed pair still describes
+        // the previous exact release until a successful pull.
+        let parent = home.join("cookbooks/engines/vllm-metal.toml");
+        fs::write(&parent, ENGINE.replace("0.34.0", "0.35.0")).unwrap();
+        let check = fixture.up("lfm3").await;
+        assert!(check.status.success(), "{check:?}");
+        let notice = String::from_utf8_lossy(&check.stderr);
+        assert!(
+            notice.contains("vllm-metal from 0.34.0 to 0.35.0")
+                && notice.contains("cook pull lfm3"),
+            "{notice}"
+        );
+        assert_eq!(fixture.catalog().await[0]["engine_version"], "0.34.0");
         let pull = fixture.run("pull").await;
         assert!(pull.status.success(), "{pull:?}");
         let catalog = fixture.catalog().await;
+        assert_eq!(catalog[0]["engine_version"], "0.35.0");
         let next = home
             .join("runtimes")
             .join(catalog[0]["runtime_key"].as_str().unwrap());
@@ -286,6 +298,14 @@ async fn runtime_update_waits_for_the_last_worker_and_installed_model() {
         if shared {
             // A different, stopped model can adopt the old runtime before shutdown.
             fixture.alias("shared");
+            let mut pinned: toml::Value = toml::from_str(CHILD).unwrap();
+            let original: toml::Value = toml::from_str(ENGINE).unwrap();
+            pinned["runtime"] = original["tool"]["cook"]["runtime"].clone();
+            fs::write(
+                home.join("cookbooks/models/shared/shared.toml"),
+                toml::to_string(&pinned).unwrap(),
+            )
+            .unwrap();
             let alias = fixture
                 .server_command("pull")
                 .arg("shared")
@@ -327,10 +347,14 @@ async fn cleanup_preserves_another_registry_default_and_skips_unexpected_files()
     pull(&second).await;
     fixture.add_small_recipe();
     let models = home.join("cookbooks/models");
-    let small = fs::read_to_string(models.join("small/small.toml")).unwrap();
-    fs::write(
+    fs::copy(
+        models.join("small/small.toml"),
         models.join("lfm3/lfm3.toml"),
-        small.replace("2.14.0", "2.14.1"),
+    )
+    .unwrap();
+    fs::write(
+        home.join("cookbooks/engines/vllm-metal.toml"),
+        ENGINE.replace("2.14.0", "2.14.1"),
     )
     .unwrap();
     pull(&fixture.registry).await;
@@ -506,6 +530,8 @@ async fn invalid_custom_responses_never_fall_back_to_a_bundled_recipe() {
     changed["cookbook"]["model"]["toml"] = json!(format!("{CHILD}\n"));
     let mut wrong_version = valid.clone();
     wrong_version["version"] = json!("sha256:invalid");
+    let mut wrong_engine = valid.clone();
+    wrong_engine["engine_version"] = json!("latest");
     let unsafe_parent = bundle(
         CHILD,
         &format!("{ENGINE}\n[unapproved]\ncommand='unknown'\n"),
@@ -523,13 +549,14 @@ async fn invalid_custom_responses_never_fall_back_to_a_bundled_recipe() {
         (200, "lfm3", wrong_id.to_string(), "recipe ID"),
         (200, "lfm3", changed.to_string(), "TOML hash"),
         (200, "lfm3", wrong_version.to_string(), "recipe version"),
+        (200, "lfm3", wrong_engine.to_string(), "engine version"),
         (
             200,
             "lfm3@000000000000",
             valid.to_string(),
             "version mismatch",
         ),
-        (200, "lfm3", unsafe_parent.to_string(), "server"),
+        (200, "lfm3", unsafe_parent.to_string(), "protected"),
     ] {
         let result = request(&fixture, "pull", name, status, &body).await;
         assert!(!result.status.success(), "{result:?}");

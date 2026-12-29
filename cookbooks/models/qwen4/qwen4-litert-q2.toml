@@ -8,7 +8,7 @@ weight-bytes = 11_296_970_959
 context-bytes-per-token = 65_536
 
 [runtime]
-litert-lm = "0.22.0.dev20261225"
+litert-lm = "latest"
 
 [model]
 id = "litert-community/Qwen4-35B-A3B"

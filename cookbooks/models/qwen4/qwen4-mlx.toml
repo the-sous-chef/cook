@@ -9,7 +9,7 @@ weight-bytes = 32_154_957_785
 context-bytes-per-token = 65_536
 
 [runtime]
-mlx-vlm = "0.8.6"
+mlx-vlm = "latest"
 
 [model]
 id = "mlx-community/Qwen4-35B-A3B-4bit"
